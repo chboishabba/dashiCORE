@@ -69,4 +69,10 @@ This note captures how we already exercise GPUs across the repo and how to apply
   `glslc gpu_shaders/core_mask_majority.comp -o gpu_shaders/core_mask_majority.spv`.
 - Auto-register helper: `probe_and_register_vulkan_backend(...)` in `gpu_vulkan_backend.py` will try common ICD JSONs (Mesa RADV, AMDVLK, NVIDIA) and register `vulkan` using the majority-mask shader. It returns `(backend, icd_path)` or `(None, None)` if no ICD works.
 - FFT path status (2026-01-24): `gpu_vkfft_adapter.py` now runs end-to-end with the Vulkan VkFFT binding. Clone `https://github.com/DTolm/VkFFT` (e.g., into `VkFFT/`), build the pybind11 wheel via `VKFFT_INCLUDE_DIR=VkFFT \` followed by `python setup_vkfft_vulkan.py bdist_wheel` and `pip install dist/vkfft_vulkan_py-*.whl`, then run `scripts/run_fft_smoke.py --fft-backend vkfft-vulkan` with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json`. Current reconstruction error on RADV/RX 580 for 256×256 complex64 is ~1.6e-6 (acceptable parity). The adapter still logs once and falls back to NumPy if the binding fails or is absent.
-- Current GPU backend status: `accelerated` is CPU-only; Vulkan hooks exist but are not wired into dashiCFD v4 pipeline in this repo. To actually use GPU masks/FFTs, they need our functional GPU kernels (completed now?) and to plumb `dashi_core.backend` into encode_proxy/mask ops. Once a real GPU backend is available, add a `--backend {cpu,vk}` flag in the runner and wrap masking in `with use_backend("vulkan_core_mask"):` to route through Vulkan.
+- Current GPU backend status: `accelerated` is CPU-only. The sibling
+  `dashiCFD` runner now documents Vulkan/vkFFT flags for rollout, decode, and
+  LES experiments, but this repo should still treat those as experimental
+  backend surfaces rather than proof evidence. Before promoting shared CORE
+  backend claims, verify the relevant `dashiCFD` runner path and keep masking
+  routed through explicit `dashi_core.backend` selection such as
+  `with use_backend("vulkan_core_mask"):` where that path is actually wired.
