@@ -54,3 +54,16 @@ device-resident candidate traversal, not a general live-history proof.
    device launch count with learning throughput.
 5. Optimize selected coalesced ports and tiled contractions from
    measured physical work. No universal speedup claim, no CI.
+
+## RX580 physical feedback and recovery
+Operator f6110b90 physical Vulkan tests 3/3 passed. CFFI interior limit
+view invalidated during real 12-layer model allocation. Monolithic CS
+at B4 T63 triggered gfx and compute queue ring timeout. 953efc46 /
+503011c7 prefer dedicated compute and copy required limit fields into
+owned Python values; device-loss teardown preserves originating error.
+85ab6d61 adds physical GC/churn and queue test. Native rerun unpaid.
+LeechTransformer PR5 076f6620 now records bounded layer and recurrence
+tile submissions, complete device-resident boundaries, no interior
+host transfers; measured >0.5s segment refuses progress. This is
+not a proof of TDR avoidance. Actual sustained 900 training tok/s
+is the controlling LILA admission, not measured core throughput.
