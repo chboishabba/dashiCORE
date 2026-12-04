@@ -12,7 +12,8 @@ initialized by the shader. A partial write must use rw and a prior value.
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib, math, struct, time, tempfile, threading
+import hashlib, math, struct, time, tempfile, threading, warnings
+from types import SimpleNamespace
 import numpy as np
 from gpu_common_methods import compile_shader, resolve_shader, resolve_spv
 from gpu_vulkan_dispatcher import (
@@ -81,7 +82,12 @@ class ResidentStream:
             if props.deviceType not in (vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU):
                 raise ValueError("physical GPU required; no software fallback")
             if vendor_id is not None and props.vendorID!=vendor_id:raise ValueError("registered GPU vendor mismatch")
-            self.limits=props.limits
+            # Python Vulkan returns CFFI interior views. Copy all used
+            # fields while the owning VkPhysicalDeviceProperties is live.
+            self.limits=SimpleNamespace(**{n:int(getattr(props.limits,n)) for n in (
+                "maxStorageBufferRange","maxPerStageDescriptorStorageBuffers",
+                "maxDescriptorSetStorageBuffers","maxPushConstantsSize")},
+                maxComputeWorkGroupCount=tuple(int(props.limits.maxComputeWorkGroupCount[i]) for i in range(3)))
             self.device_info=dict(vendor_id=int(props.vendorID),device_id=int(props.deviceID),
                 device_name=str(props.deviceName),device_type=int(props.deviceType))
         except BaseException:
@@ -89,7 +95,11 @@ class ResidentStream:
             self.handles.close();self.closed=True;raise
 
     def __enter__(self):return self
-    def __exit__(self,*exc):self.close()
+    def __exit__(self,*exc):
+        try:self.close()
+        except Exception as e:
+            if exc[0] is None:raise
+            warnings.warn("resident cleanup after original failure: "+repr(e),RuntimeWarning)
     def _active(self):
         if self.closed or self.poisoned:raise RuntimeError("closed or failed resident stream")
         if threading.get_ident()!=self.thread:raise RuntimeError("resident queue is single-owner/thread")
@@ -227,9 +237,18 @@ class ResidentStream:
         if self.closed:return
         if threading.get_ident()!=self.thread:raise RuntimeError("resident queue is single-owner/thread")
         # Do not free potentially in-flight resources on a failed wait.
-        vk.vkDeviceWaitIdle(self.device)
-        for destroy in reversed(self.destroy):destroy()
-        self.handles.close();self.compiled.cleanup();self.closed=True
+        lost=getattr(vk,"VkErrorDeviceLost",())
+        try:vk.vkDeviceWaitIdle(self.device)
+        except lost:self.poisoned=True
+        # Device loss permits destruction; other failed waits do not.
+        errors=[]
+        for destroy in reversed(self.destroy):
+            try:destroy()
+            except Exception as e:errors.append(e)
+        try:self.handles.close()
+        except Exception as e:errors.append(e)
+        finally:self.compiled.cleanup();self.closed=True
+        if errors:raise RuntimeError("resident cleanup failed") from errors[0]
 
 @dataclass(frozen=True)
 class Program:
