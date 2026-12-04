@@ -48,6 +48,7 @@ def validate_plan(sizes, stages, uploads, downloads):
         if (len(s.groups)!=3 or any(type(n) is not int or n<1 for n in s.groups)
                 or not isinstance(s.push,bytes) or len(s.push)%4 or not s.ports):
             raise ValueError("explicit compute dispatch layout")
+        if any(not isinstance(p,Port) for p in s.ports):raise ValueError("explicit storage ports")
         names=[p.name for p in s.ports]
         if len(names)!=len(set(names)) or not set(names)<=set(sizes):
             raise ValueError("use one binding per buffer; declare rw instead of alias")
@@ -64,13 +65,15 @@ class ResidentStream:
         _require_vk()
         if type(max_allocation_bytes) is not int or max_allocation_bytes<=0:
             raise ValueError("explicit stream allocation budget")
+        directory=None if shader_dir is None else Path(shader_dir).resolve(strict=True)
+        if directory is not None and not directory.is_dir():raise ValueError("shader directory")
         self.handles=create_vulkan_handles(VulkanDispatchConfig(device_index=device_index,memory_mode="device_local"))
         self.device=self.handles.device;self.queue=self.handles.queue
         self.cap=max_allocation_bytes;self.allocated=0;self.slots={};self.staging={}
         self.initialized=set();self.destroy=[];self.programs=[];self.closed=False;self.poisoned=False
         self.submissions=0;self.uploaded=0;self.downloaded=0;self.dispatches=0
         self.pipeline_cache={};self.thread=threading.get_ident()
-        self.shader_dir=None if shader_dir is None else Path(shader_dir).resolve(strict=True)
+        self.shader_dir=directory
         self.compiled=None
         try:
             self.compiled=tempfile.TemporaryDirectory(prefix="dashi-spv-stream-")
@@ -269,3 +272,43 @@ class Program:
             submit_to_fence_seconds=wait,wall_seconds=time.perf_counter()-tic,
             cumulative_submits=o.submissions,cumulative_dispatches=o.dispatches,
             cumulative_uploaded_bytes=o.uploaded,cumulative_downloaded_bytes=o.downloaded)
+
+
+class FiniteMapStream:
+    """Exact reusable ordered finite-index consumer; no host history loop.
+
+    The complete table is validated at the explicit upload boundary.
+    The next tile consumes resident endpoint state. Intermediate trace
+    readback is optional, and endpoint can be downloaded independently.
+    """
+    def __init__(self,stream,batch,tile,states,*,name="finite"):
+        if any(type(v) is not int or v<1 for v in (batch,tile,states)):
+            raise ValueError("positive finite map dimensions")
+        if batch*tile*states>=2**32:raise ValueError("uint32 shader index extent")
+        self.stream=stream;self.B=batch;self.T=tile;self.K=states
+        self.map=name+"_maps";self.state=name+"_state";self.trace=name+"_trace"
+        stream.buffer(self.map,(batch,tile,states),np.uint32)
+        stream.buffer(self.state,(batch,),np.uint32)
+        stream.buffer(self.trace,(batch,tile),np.uint32)
+        self.load_program=stream.record((),uploads=(self.state,))
+        stage=Stage("stream_finite_maps",(Port(self.map,"r"),Port(self.state,"rw"),Port(self.trace,"w")),
+            ((batch+63)//64,1,1),uints(batch,tile,states))
+        self.full=stream.record((stage,),uploads=(self.map,),downloads=(self.trace,))
+        self.endpoint_only=stream.record((stage,),uploads=(self.map,))
+        self.read_program=stream.record((),downloads=(self.state,))
+
+    def load(self,start):
+        if not isinstance(start,np.ndarray) or start.shape!=(self.B,) or start.dtype!=np.uint32 or np.any(start>=self.K):
+            raise ValueError("actual finite map initial state")
+        return self.load_program.run({self.state:start})[1]
+
+    def push(self,maps,*,trace=True):
+        if (not isinstance(maps,np.ndarray) or maps.shape!=(self.B,self.T,self.K)
+            or maps.dtype!=np.uint32 or np.any(maps>=self.K)):
+            raise ValueError("actual complete finite map tile")
+        out,q=(self.full if trace else self.endpoint_only).run({self.map:maps})
+        return out.get(self.trace),q
+
+    def endpoint(self):
+        out,q=self.read_program.run()
+        return out[self.state],q
