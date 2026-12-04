@@ -121,8 +121,12 @@ def _pick_compute_queue_family(physical_device, preferred: Optional[int] = None)
         props = queue_families[preferred]
         if props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT:
             return preferred
+    if preferred is None:
+        for idx, props in enumerate(queue_families):
+            if props.queueCount and props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT and not props.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT:
+                return idx
     for idx, props in enumerate(queue_families):
-        if props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT:
+        if props.queueCount and props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT:
             return idx
     raise RuntimeError("No compute-capable queue family found")
 
