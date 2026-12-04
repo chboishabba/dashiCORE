@@ -20,6 +20,24 @@ class StreamPlan(unittest.TestCase):
 
 @unittest.skipIf(vk is None,"Vulkan bindings unavailable")
 class NativeStream(unittest.TestCase):
+    def test_owned_vulkan_limits_and_queue(self):
+        import gc
+        with ResidentStream(max_allocation_bytes=16*1024**2,vendor_id=0x1002) as s:
+            expected=(s.limits.maxStorageBufferRange,s.limits.maxComputeWorkGroupCount)
+            self.assertIsInstance(expected[0],int)
+            self.assertIsInstance(expected[1],tuple)
+            gc.collect()
+            for i in range(32):
+                # Exercise CFFI allocator churn after properties owner dies.
+                vk.vkGetPhysicalDeviceProperties(s.handles.physical_device)
+            gc.collect()
+            self.assertEqual(expected,(s.limits.maxStorageBufferRange,s.limits.maxComputeWorkGroupCount))
+            self.assertGreater(expected[0],0)
+            families=vk.vkGetPhysicalDeviceQueueFamilyProperties(s.handles.physical_device)
+            dedicated=[i for i,p in enumerate(families) if p.queueCount and
+                p.queueFlags & vk.VK_QUEUE_COMPUTE_BIT and not p.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT]
+            if dedicated:self.assertIn(s.handles.queue_family_index,dedicated)
+
     def test_real_dependency_and_program_replay(self):
         D=8;eye=np.eye(D,dtype=np.float32);bias=np.ones(D,dtype=np.float32)
         with ResidentStream(max_allocation_bytes=16*1024**2,vendor_id=0x1002) as s:
