@@ -12,7 +12,7 @@ initialized by the shader. A partial write must use rw and a prior value.
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib, math, struct, time
+import hashlib, math, struct, time, tempfile, threading
 import numpy as np
 from gpu_common_methods import compile_shader, resolve_shader, resolve_spv
 from gpu_vulkan_dispatcher import (
@@ -37,7 +37,7 @@ def uints(*values):
 
 def validate_plan(sizes, stages, uploads, downloads):
     """Return required preexisting buffers and buffers initialized by program."""
-    if not stages or len(uploads)!=len(set(uploads)) or len(downloads)!=len(set(downloads)):
+    if (not (stages or uploads or downloads) or len(uploads)!=len(set(uploads)) or len(downloads)!=len(set(downloads))):
         raise ValueError("nonempty explicit stream program and unique boundary ports")
     if not set(uploads+downloads)<=set(sizes):
         raise ValueError("unknown boundary port")
@@ -60,7 +60,7 @@ def validate_plan(sizes, stages, uploads, downloads):
     return frozenset(required),frozenset(initialized)
 
 class ResidentStream:
-    def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None):
+    def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None, shader_dir=None):
         _require_vk()
         if type(max_allocation_bytes) is not int or max_allocation_bytes<=0:
             raise ValueError("explicit stream allocation budget")
@@ -69,8 +69,11 @@ class ResidentStream:
         self.cap=max_allocation_bytes;self.allocated=0;self.slots={};self.staging={}
         self.initialized=set();self.destroy=[];self.programs=[];self.closed=False;self.poisoned=False
         self.submissions=0;self.uploaded=0;self.downloaded=0;self.dispatches=0
-        self.pipeline_cache={}
+        self.pipeline_cache={};self.thread=threading.get_ident()
+        self.shader_dir=None if shader_dir is None else Path(shader_dir).resolve(strict=True)
+        self.compiled=None
         try:
+            self.compiled=tempfile.TemporaryDirectory(prefix="dashi-spv-stream-")
             props=vk.vkGetPhysicalDeviceProperties(self.handles.physical_device)
             if props.deviceType not in (vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU):
                 raise ValueError("physical GPU required; no software fallback")
@@ -79,12 +82,14 @@ class ResidentStream:
             self.device_info=dict(vendor_id=int(props.vendorID),device_id=int(props.deviceID),
                 device_name=str(props.deviceName),device_type=int(props.deviceType))
         except BaseException:
+            if self.compiled is not None:self.compiled.cleanup()
             self.handles.close();self.closed=True;raise
 
     def __enter__(self):return self
     def __exit__(self,*exc):self.close()
     def _active(self):
         if self.closed or self.poisoned:raise RuntimeError("closed or failed resident stream")
+        if threading.get_ident()!=self.thread:raise RuntimeError("resident queue is single-owner/thread")
 
     def _allocate(self,n,flags,usage):
         # Reuse original memory selector and allocator, charge actual Vulkan
@@ -130,8 +135,15 @@ class ResidentStream:
                 self.limits.maxDescriptorSetStorageBuffers)
                 or len(stage.push)>self.limits.maxPushConstantsSize):
             raise ValueError("native descriptor or push limit")
-        source=resolve_shader(stage.shader);spv=resolve_spv(stage.shader)
-        compile_shader(source,spv);code=spv.read_bytes()
+        source=resolve_shader(stage.shader) if self.shader_dir is None else self.shader_dir/(stage.shader+".comp")
+        # Compile source bytes into a fresh private cache (no stale .spv
+        # selected by mtime, no generated binary in a source checkout).
+        source_bytes=source.read_bytes()
+        source_hash=hashlib.sha256(source_bytes).hexdigest()
+        private=Path(self.compiled.name)/(source_hash+".comp")
+        spv=private.with_suffix(".spv")
+        private.write_bytes(source_bytes)
+        compile_shader(private,spv);code=spv.read_bytes()
         bindings=[vk.VkDescriptorSetLayoutBinding(binding=i,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptorCount=1,stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(len(stage.ports))]
         layout=self._own(vk.vkCreateDescriptorSetLayout,vk.vkDestroyDescriptorSetLayout,
@@ -146,7 +158,7 @@ class ResidentStream:
         pipe=vk.vkCreateComputePipelines(self.device,vk.VK_NULL_HANDLE,1,
             [vk.VkComputePipelineCreateInfo(stage=si,layout=pl)],None)[0]
         self.destroy.append(lambda:vk.vkDestroyPipeline(self.device,pipe,None))
-        result=(layout,pl,pipe,hashlib.sha256(source.read_bytes()).hexdigest(),hashlib.sha256(code).hexdigest())
+        result=(layout,pl,pipe,source_hash,hashlib.sha256(code).hexdigest())
         self.pipeline_cache[key]=result;return result
 
     def _descriptor(self,layout,ports):
@@ -210,10 +222,11 @@ class ResidentStream:
 
     def close(self):
         if self.closed:return
+        if threading.get_ident()!=self.thread:raise RuntimeError("resident queue is single-owner/thread")
         # Do not free potentially in-flight resources on a failed wait.
         vk.vkDeviceWaitIdle(self.device)
         for destroy in reversed(self.destroy):destroy()
-        self.handles.close();self.closed=True
+        self.handles.close();self.compiled.cleanup();self.closed=True
 
 @dataclass(frozen=True)
 class Program:
