@@ -5,7 +5,7 @@ Cyclic projection implicit; ramified arbitrary character quotient uses
 explicit checked CSR address chart, not full per-frequency phase masks.
 """
 from dataclasses import dataclass
-from math import gcd
+from math import gcd,lcm
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly,MAX_N
 from gpu_dashi_ntt import check_field
@@ -29,6 +29,7 @@ class Quotient:
     reps:tuple
     fibres:tuple
     chars:tuple
+    lattice:tuple=()
     @property
     def q(self):return len(self.reps)
     @property
@@ -44,28 +45,38 @@ def cyclic_quotient(n,ks):
 def ramified_quotient(ks):
     ks=tuple(tuple(k) for k in ks)
     if not ks or any(len(k)!=2 or any(not isinstance(v,(int,np.integer)) for v in k) or not 0<=k[0]<M or not 0<=k[1]<N for k in ks):raise ValueError("Smith dual coordinates")
-    # Generate the exact dual subgroup; redundant requested rows need no
-    # additional signature coordinate. At most nine independent extensions.
-    span={(0,0)};gens=[]
-    for u,v in ks:
-        h=(int(u),int(v))
-        if h in span:continue
-        gens.append(h);cosets=[];a=b=0
-        while True:
-            a=(a+h[0])%M;b=(b+h[1])%N
-            if (a,b) in span:break
-            cosets.append((a,b))
-        span=span|{((x+a)%M,(y+b)%N) for x,y in span for a,b in cosets}
-    groups={};seen=set()
-    for j in range(SIZE):
-        b=smith_chart(j)
-        if b in seen:raise AssertionError("Smith chart collision")
-        seen.add(b);key=tuple(pairing(h,b) for h in gens)
-        groups.setdefault(key,[]).append(j)
-    fibres=tuple(tuple(v) for _,v in sorted(groups.items()))
-    reps=tuple(smith_chart(v[0]) for v in fibres)
-    if len(fibres)!=len(span) or any(len(v)*len(fibres)!=SIZE for v in fibres):raise AssertionError("annihilator size")
-    return Quotient("ramified",N,SIZE,reps,fibres,ks)
+    # Kernel lattice in Z^2: (a,0),(b,c), 0<=b<a.
+    a=lcm(*(M//gcd(M,int(u)) for u,v in ks))
+    bc=next((b,c) for c in range(1,N+1) for b in range(a)
+            if all(pairing(h,(b,c))==0 for h in ks))
+    b,c=bc
+    if M%a or N%c or (N//c*b)%a:raise AssertionError("period lattice")
+    reps=tuple((x,y) for y in range(c) for x in range(a))
+    divisor=gcd(N,*(v for u,w in ks for v in (3*int(u),int(w))))
+    return Quotient("ramified",N//divisor,SIZE,reps,(),ks,(a,b,c))
+
+def inverse_smith(x,y):
+    """Successive lambda division with deterministic lift, modulo lambda^9."""
+    if not 0<=x<M or not 0<=y<N:raise ValueError("Smith address")
+    out=0;w=1
+    for _ in range(9):
+        t=y%3;out+=t*w;w*=3
+        yy=(x-t)%M;x=(yy-(y-t)//3)%M;y=yy
+    return out
+
+def quotient_address(q,j):
+    if not 0<=j<q.size:raise ValueError("source address")
+    if q.kind=="cyclic":return j%q.q
+    x,y=smith_chart(j);a,b,c=q.lattice
+    t,y0=divmod(y,c);x0=(x-t*b)%a
+    return y0*a+x0
+
+def relative_address(q,y,z):
+    if not 0<=y<q.q or not 0<=z<q.s:raise ValueError("relative address")
+    if q.kind=="cyclic":return y+q.q*z
+    a,b,c=q.lattice;x0,y0=q.reps[y];j,i=divmod(z,M//a)
+    return inverse_smith((x0+i*a+j*b)%M,y0+j*c)
+
 
 def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded chunk")
@@ -77,7 +88,7 @@ def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
     # Roots are Montgomery encoded, inputs and coarse sums canonical.
     roots=readonly(np.array([pow(z,j,p)*(R%p)%p for j in range(q.order)],dtype=np.uint32))
     layout=[p,chunk,int(cyclic),S]
-    if not cyclic:layout.extend(j for row in q.fibres for j in row)
+    if not cyclic:layout.extend(q.lattice)
     meta=[p,-pow(p,-1,R)%R,q.order,int(cyclic),parts]
     if cyclic:meta.extend(q.chars)
     else:
@@ -92,14 +103,14 @@ def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
 def aggregate(q,x,p):
     if len(x)!=q.size or any(not 0<=int(v)<p for v in x):raise ValueError("canonical input")
     if q.kind=="cyclic":return [sum(map(int,x[y::q.q]))%p for y in range(q.q)]
-    return [sum(int(x[j]) for j in row)%p for row in q.fibres]
+    return [sum(int(x[relative_address(q,y,z)]) for z in range(q.s))%p for y in range(q.q)]
 
 def evaluate(q,a,p):
     if len(a)!=q.q:raise ValueError("coarse shape")
     g=check_field(p)
     if (p-1)%q.order:raise ValueError("field lacks root")
     z=pow(g,(p-1)//q.order,p)
-    return np.array([sum(int(v)*pow(z,(h*b)%q.order if q.kind=="cyclic" else pairing(h,b),p) for v,b in zip(a,q.reps))%p for h in q.chars],dtype=np.uint32)
+    return np.array([sum(int(v)*pow(z,(h*b)%q.order if q.kind=="cyclic" else pairing(h,b)//(N//q.order),p) for v,b in zip(a,q.reps))%p for h in q.chars],dtype=np.uint32)
 
 def ramified_conductor_mask(r):
     if not isinstance(r,int) or not 0<=r<=9:raise ValueError("ramified depth")
@@ -107,3 +118,51 @@ def ramified_conductor_mask(r):
     for _ in range(r):
         a=(a[1]%M,3*(a[1]-a[0])%N);b=(b[1]%M,3*(b[1]-b[0])%N)
     return tuple((u,v) for u in range(M) for v in range(N) if pairing((u,v),a)==pairing((u,v),b)==0)
+
+class ExtensionCache:
+    """Canonical field-valued cache in original cyclic or ramified chart.
+
+    Reference retained quotient/refinement; native batch receiver separate.
+    """
+    def __init__(self,q,x,p):
+        check_field(p)
+        if (p-1)%q.order:raise ValueError("root")
+        a=np.asarray(x)
+        if a.shape!=(q.size,) or not np.issubdtype(a.dtype,np.integer) or np.any(a<0) or np.any(a>=p):raise ValueError("canonical source")
+        self.q=q;self.p=p;self._source=a.astype(np.uint32).copy()
+        self._coarse=aggregate(q,self._source,p);self.generation=0
+    def coarse(self):return tuple(self._coarse)
+    def advance(self,edits,expected_generation):
+        if self.generation!=expected_generation:raise ValueError("stale generation")
+        rows=[];delta={};seen=set()
+        for j,old,new in edits:
+            if any(not isinstance(v,(int,np.integer)) for v in (j,old,new)) or not 0<=j<self.q.size or j in seen or not 0<=old<self.p or not 0<=new<self.p or old==new:raise ValueError("invalid edit")
+            j,old,new=map(int,(j,old,new))
+            if int(self._source[j])!=old:raise ValueError("wrong predecessor")
+            seen.add(j);y=quotient_address(self.q,j);delta[y]=(delta.get(y,0)+new-old)%self.p;rows.append((j,new))
+        for y,d in delta.items():self._coarse[y]=(self._coarse[y]+d)%self.p
+        for j,v in rows:self._source[j]=v
+        self.generation+=1
+        return tuple((y,d) for y,d in sorted(delta.items()) if d)
+    def refine(self,ks,expected_generation):
+        if self.generation!=expected_generation:raise ValueError("stale generation")
+        q=self.q
+        if q.kind=="cyclic":
+            old=tuple(k*(q.size//q.q) for k in q.chars)
+            new=cyclic_quotient(q.size,old+tuple(ks))
+        else:new=ramified_quotient(q.chars+tuple(ks))
+        if (self.p-1)%new.order:raise ValueError("refinement lacks root")
+        if new.q==q.q:
+            # Same partition but requested frequencies can change.
+            if new!=q:self.q=new;self.generation+=1
+            return
+        children=[[] for _ in range(q.q)]
+        for y in range(new.q):children[quotient_address(q,relative_address(new,y,0))].append(y)
+        out=[0]*new.q
+        for p,ys in enumerate(children):
+            if len(ys)*q.q!=new.q:raise AssertionError("nonuniform refinement")
+            for y in ys[:-1]:
+                out[y]=sum(int(self._source[relative_address(new,y,z)]) for z in range(new.s))%self.p
+            out[ys[-1]]=(self._coarse[p]-sum(out[y] for y in ys[:-1]))%self.p
+        self.q=new;self._coarse=out;self.generation+=1
+    def selected(self):return evaluate(self.q,self._coarse,self.p)

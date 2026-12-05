@@ -59,6 +59,8 @@ class ResidentFibreCache:
         if f==self.cache.fibre:return
         # CPU exact split and explicit seed; not device-only refinement.
         if self._query is not None:self._query.close();self._query=None;self._query_key=None
+        new_capacity=a.size+1+2*self.capacity
+        if 12*(self.r.p.capacity+new_capacity)+2*(self.r.p.metadata_bytes+4)>self.limit:raise ValueError("refinement peak workspace")
         new=self._seed(a)
         self.r.close();self.r=new;self.cache.fibre=f;self.cache._coarse=a;self.cache.generation+=1
     def read(self):
