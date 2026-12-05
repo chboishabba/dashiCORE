@@ -14,8 +14,8 @@ uint mont(uint a,uint b){
 }
 uint exponent(uint k,uint y){
  if(meta[3]==0u){
-  uint u=meta[5u+2u*k],v=meta[6u+2u*k],off=5u+2u*p.K+2u*y;
-  return ((3u*u*meta[off]+v*meta[off+1u])%243u)/(243u/meta[2]);
+  uint u=meta[5u+2u*k],v=meta[6u+2u*k],a=meta[4];
+  return ((3u*u*(y%a)+v*(y/a))%243u)/(243u/meta[2]);
  }
  uint a=meta[5u+k],b=y,m=meta[2];
  if(m<=65535u)return a*b%m;
@@ -25,7 +25,7 @@ uint exponent(uint k,uint y){
 void main(){
  uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,v=0u;
  for(uint y=lane;y<p.Q;y+=64u){
-  uint a=0u;for(uint j=0u;j<p.parts;++j)a=addmod(a,src[y*p.parts+j]);
+  uint a=src[y];
   v=addmod(v,mont(a,roots[exponent(k,y)]));
  }
  sums[lane]=v;barrier();

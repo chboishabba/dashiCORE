@@ -1,11 +1,11 @@
 """Common character quotient for cyclic and original ramified Smith carriers.
 
 Positive exponent finite-field Fourier. No tensor digitwise addition.
-Cyclic projection implicit; ramified arbitrary character quotient uses
-explicit checked CSR address chart, not full per-frequency phase masks.
+Both cyclic and ramified projections have implicit relative addresses.
+No per-source address atlas or per-frequency phase mask.
 """
 from dataclasses import dataclass
-from math import gcd,lcm
+from math import gcd
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly,MAX_N
 from gpu_dashi_ntt import check_field
@@ -46,10 +46,12 @@ def ramified_quotient(ks):
     ks=tuple(tuple(k) for k in ks)
     if not ks or any(len(k)!=2 or any(not isinstance(v,(int,np.integer)) for v in k) or not 0<=k[0]<M or not 0<=k[1]<N for k in ks):raise ValueError("Smith dual coordinates")
     # Kernel lattice in Z^2: (a,0),(b,c), 0<=b<a.
-    a=lcm(*(M//gcd(M,int(u)) for u,v in ks))
-    bc=next((b,c) for c in range(1,N+1) for b in range(a)
-            if all(pairing(h,(b,c))==0 for h in ks))
-    b,c=bc
+    a,b,c=1,0,1
+    for u,v in ks:
+        A=pairing((int(u),int(v)),(a,0));B=pairing((int(u),int(v)),(b,c))
+        g=gcd(N,A);d=N//g;j=g//gcd(g,B)
+        i=0 if d==1 else (-(B*j//g)*pow(A//g,-1,d))%d
+        b=(a*i+b*j)%(a*d);a*=d;c*=j
     if M%a or N%c or (N//c*b)%a:raise AssertionError("period lattice")
     reps=tuple((x,y) for y in range(c) for x in range(a))
     divisor=gcd(N,*(v for u,w in ks for v in (3*int(u),int(w))))
@@ -89,13 +91,14 @@ def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
     roots=readonly(np.array([pow(z,j,p)*(R%p)%p for j in range(q.order)],dtype=np.uint32))
     layout=[p,chunk,int(cyclic),S]
     if not cyclic:layout.extend(q.lattice)
-    meta=[p,-pow(p,-1,R)%R,q.order,int(cyclic),parts]
+    meta=[p,-pow(p,-1,R)%R,q.order,int(cyclic),1 if cyclic else q.lattice[0]]
     if cyclic:meta.extend(q.chars)
     else:
         meta.extend(v for row in q.chars for v in row)
-        meta.extend(v for row in q.reps for v in row)
-    ops=(Op("extension_project",Q*parts,(Q,S,parts,0),readonly(np.array(layout,dtype=np.uint32))),
-         Op("extension_consume",K,(Q,K,parts,0),roots,readonly(np.array(meta,dtype=np.uint32))))
+    ops=[Op("extension_project",Q*parts,(Q,S,parts,0),readonly(np.array(layout,dtype=np.uint32)))]
+    if parts>1:ops.append(Op("extension_join",Q,(Q,parts,p,0),readonly(np.array([0],dtype=np.uint32))))
+    ops.append(Op("extension_consume",K,(Q,K,1,0),roots,readonly(np.array(meta,dtype=np.uint32))))
+    ops=tuple(ops)
     out=NativePlan(q.size,np.dtype("uint32"),False,ops,"extension-fibre-mask",p,K)
     if 12*out.capacity+2*out.metadata_bytes>workspace_limit:raise ValueError("extension workspace")
     return out

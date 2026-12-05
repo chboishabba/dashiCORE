@@ -38,6 +38,7 @@ def main():
                 if r:np.testing.assert_array_equal(r.read(),c.coarse());checks+=c.coarse().size
                 ks=[0,1,8]+[9*sum(v*3**i for i,v in enumerate(row))+4 for row in c.fibre.rows]
                 np.testing.assert_array_equal(c.selected(ks),[direct(x,k) for k in ks]);checks+=2*len(ks)
+                if r:np.testing.assert_array_equal(r.selected(ks),c.selected(ks));checks+=2*len(ks)
         if r:r.close()
     if args.gpu:h.close()
     print("PASS",checks,"cache/refinement comparisons")
