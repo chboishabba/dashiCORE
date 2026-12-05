@@ -38,7 +38,7 @@ def main():
             r=ResidentFourier(h,plan);y,_=r.run_io(x)
             assert np.array_equal(y,expected);r.close();checks+=1
     for p in PAPER9:
-        for d in range(6):
+        for d in range(7):
             x=[(rng.randrange(p),rng.randrange(p)) for _ in range(3**d)]
             words=pack_pairs(x,p)
             for inv in (False,True):
@@ -65,7 +65,7 @@ def main():
             plan=compile_cyclic(n,p,spectrum,schedule)
             want=np.array([sum(int(a[j])*int(b[(k-j)%n]) for j in range(n))%p for k in range(n)],dtype=np.uint32)
             run(plan,a,want,lambda _,x:emulate_cyclic(n,p,x,spectrum,schedule))
-    for d in (0,1,2,3,4,6,9):
+    for d in (0,1,2,3,4,6,9,12):
         n=3**d;a=np.array([rng.randrange(-1,2) for _ in range(n)],dtype=np.int32)
         ks=tuple(dict.fromkeys((n-1,0,n//2)))
         plan=compile_packed_tensor(d,ks);x=pack_trits(a)
