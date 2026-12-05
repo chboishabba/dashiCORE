@@ -13,12 +13,8 @@ from gpu_dashi_ntt import check_field
 
 M,N=81,243
 SIZE=M*N
-def smith_chart(n):
-    if not 0<=n<SIZE:raise ValueError("ramified digit address")
-    x=y=0;a=b=1
-    for _ in range(9):
-        t=n%3;n//=3;x+=t*a;y+=t*b;a,b=b%M,3*(b-a)%N
-    return x%M,y%N
+from gpu_dashi_ramified_digits import smith_chart,inverse_smith
+
 def pairing(h,b):
     return (3*h[0]*b[0]+h[1]*b[1])%N
 
@@ -56,15 +52,6 @@ def ramified_quotient(ks):
     reps=tuple((x,y) for y in range(c) for x in range(a))
     divisor=gcd(N,*(v for u,w in ks for v in (3*int(u),int(w))))
     return Quotient("ramified",N//divisor,SIZE,reps,(),ks,(a,b,c))
-
-def inverse_smith(x,y):
-    """Successive lambda division with deterministic lift, modulo lambda^9."""
-    if not 0<=x<M or not 0<=y<N:raise ValueError("Smith address")
-    out=0;w=1
-    for _ in range(9):
-        t=y%3;out+=t*w;w*=3
-        yy=(x-t)%M;x=(yy-(y-t)//3)%M;y=yy
-    return out
 
 def quotient_address(q,j):
     if not 0<=j<q.size:raise ValueError("source address")
