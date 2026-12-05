@@ -110,7 +110,7 @@ class ResidentFourier:
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
-        if any(op.kind=="packed_eisenstein" for op in p.ops) and props.maxComputeSharedMemorySize<512:
+        if any(op.kind in ("packed_eisenstein","rank20_eisenstein") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)
@@ -214,6 +214,9 @@ class ResidentFourier:
             raise ValueError("explicit input shape, dtype and layout required")
         if self.p.modulus is not None and np.any(x>=self.p.modulus):
             raise ValueError("noncanonical residue input")
+        if self.p.algorithm=="rank20-selected-tensor":
+            from gpu_dashi_rank20 import validate_rank20
+            validate_rank20(x)
         _write_buffer(self.d,self.io[1],x)
         t=self._submit(self.upload_cmd);self._loaded=True;self._ran=False
         return t
@@ -243,6 +246,9 @@ class ResidentFourier:
             raise ValueError("explicit input shape, dtype and layout required")
         if self.p.modulus is not None and np.any(x>=self.p.modulus):
             raise ValueError("noncanonical residue input")
+        if self.p.algorithm=="rank20-selected-tensor":
+            from gpu_dashi_rank20 import validate_rank20
+            validate_rank20(x)
         _write_buffer(self.d,self.io[1],x)
         self._loaded=False;self._ran=False;self._batch=True
         commands=[self.upload_cmd]
