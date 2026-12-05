@@ -14,11 +14,12 @@ from gpu_common_methods import compile_shader,resolve_shader,resolve_spv
 class ResidentFourier:
     # Constructor failure after uncertain submission must retain all borrowed owners.
     _quarantine=[]
-    def __init__(self,handles,plan,*,_metadata_owner=None,_device_bindings=None):
+    def __init__(self,handles,plan,*,_metadata_owner=None,_device_bindings=None,timing=False):
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
         self.h=handles;self.p=plan;self.d=handles.device
+        self.timing=bool(timing);self.query_pool=None;self.last_gpu_ms=None
         self._cleanup=[];self._pending=False;self._poisoned=False;self._closed=False
         self._loaded=False;self._ran=False;self._batch=False
         self._metadata_owner=_metadata_owner;self._borrowers=0;self._borrowed=False
@@ -230,6 +231,16 @@ class ResidentFourier:
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT)
             vk.vkEndCommandBuffer(upload);self._submit(upload)
         self.compute=self._command();self._begin(self.compute)
+        if self.timing:
+            families=vk.vkGetPhysicalDeviceQueueFamilyProperties(self.h.physical_device)
+            self.timestamp_bits=int(families[self.h.queue_family_index].timestampValidBits)
+            self.timestamp_period=float(props.timestampPeriod)
+            if not 1<=self.timestamp_bits<=64 or not np.isfinite(self.timestamp_period) or self.timestamp_period<=0:
+                raise ValueError("queue timestamp unsupported")
+            self.query_pool=self._own(vk.vkCreateQueryPool(d,vk.VkQueryPoolCreateInfo(sType=vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                queryType=vk.VK_QUERY_TYPE_TIMESTAMP,queryCount=2),None),vk.vkDestroyQueryPool)
+            vk.vkCmdResetQueryPool(self.compute,self.query_pool,0,2)
+            vk.vkCmdWriteTimestamp(self.compute,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,self.query_pool,0)
         if self._device_bindings:
             self._barrier(self.compute,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT,
@@ -245,6 +256,8 @@ class ResidentFourier:
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT,
                 vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+        if self.query_pool is not None:
+            vk.vkCmdWriteTimestamp(self.compute,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,self.query_pool,1)
         vk.vkEndCommandBuffer(self.compute)
         self.final=final
         self._record_io()
@@ -306,8 +319,17 @@ class ResidentFourier:
         if not self._loaded or self._ran: raise RuntimeError("upload fresh input before execute")
         if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         t=0 if self.compute is None else self._submit(self.compute)
+        self.last_gpu_ms=self._read_gpu_ms(t) if self.query_pool is not None else None
         self._ran=True
         return t
+
+    def _read_gpu_ms(self,wall_ms):
+        if wall_ms*1e6>=self.timestamp_period*(1<<self.timestamp_bits):
+            raise RuntimeError("ambiguous timestamp wrap")
+        ticks=vk.ffi.new("uint64_t[2]")
+        vk.vkGetQueryPoolResults(self.d,self.query_pool,0,2,16,ticks,8,vk.VK_QUERY_RESULT_64_BIT)
+        delta=(int(ticks[1])-int(ticks[0]))&((1<<self.timestamp_bits)-1)
+        return delta*self.timestamp_period/1e6
 
     def download(self):
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")

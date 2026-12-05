@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--fp64",action="store_true")
     ap.add_argument("--prime-algorithm",choices=("auto","bluestein","rader"),default="auto")
     ap.add_argument("--host-kernel-setup",action="store_true",help="explicit legacy setup control")
+    ap.add_argument("--gpu-timestamps",action="store_true",help="strict same-queue TOP/BOTTOM timestamps")
     args=ap.parse_args()
     if args.repeats<3:raise ValueError("at least three repeats")
     dtype=np.complex128 if args.fp64 else np.complex64
@@ -36,18 +37,18 @@ def main():
     rng=np.random.default_rng(369)
     # Intentionally no automatic fallback/cleanup on uncertain GPU retirement:
     # failed process emits no successful benchmark result.
-    v=VkFFTExecutor(handles=h,fft_backend="vkfft-vulkan",strict=True,timing_enabled=False)
+    v=VkFFTExecutor(handles=h,fft_backend="vkfft-vulkan",strict=True,timing_enabled=args.gpu_timestamps)
     for n in args.sizes:
         x=(rng.normal(size=n)+1j*rng.normal(size=n)).astype(dtype)
         for inv in (False,True):
             compiler=compile_plan if args.host_kernel_setup else lambda *a,**kw:prepare_native_plan(h,*a,**kw)
             p,compile_ms=ms(compiler,n,inv,dtype,lambda n,i:rust_schedule(args.rust,n,i),fuse=not args.unfused,global_fusion=not args.local_fusion,prime_algorithm=args.prime_algorithm)
-            d=ResidentFourier(h,p)
-            arr=x.reshape(1,n) # same 1D transform via existing fft2 ABI
+            d=ResidentFourier(h,p,timing=args.gpu_timestamps)
+            arr=x # literal 1D VkFFT plan, not a two-axis singleton shape
             vp,v_setup=ms(v._get_plan,arr,"ifft" if inv else "fft")
             if vp is None or vp.backend!="vulkan" or vp.key.dtype!=np.dtype(dtype):
                 raise RuntimeError("incorrect comparator backend or precision")
-            dt=[];vt=[];du=[];vu=[];dd=[];vd=[];dw=[];vw=[]
+            dt=[];vt=[];du=[];vu=[];dd=[];vd=[];dw=[];vw=[];dg=[];vg=[]
             for rep in range(args.repeats+1):
                 _,u=ms(d.upload,x); _,t=ms(d.execute); (got,_),r=ms(d.download)
                 # Explicit comparator phases, same input and output on every repetition.
@@ -60,6 +61,9 @@ def main():
                 if rep:
                     dt.append(t);vt.append(t2);du.append(u);vu.append(u2);dd.append(r);vd.append(r2)
                     dw.append(u+t+r);vw.append(u2+t2+r2)
+                    if args.gpu_timestamps:
+                        if d.last_gpu_ms is None:raise RuntimeError("DASHI timestamp unavailable")
+                        dg.append(d.last_gpu_ms);vg.append(v.get_last_timings()["vkfft_gpu_time_ms"])
             print(json.dumps({"n":n,"inverse":inv,"algorithm":p.algorithm,"dtype":str(np.dtype(dtype)),
                 "device":args.device,"fused_stages":sum(op.kind in ("fused","tiled") for op in p.ops),"global_tiled_groups":sum(op.kind=="tiled" for op in p.ops),"dispatches":len(p.ops),"fusion_enabled":not args.unfused,"dashi_setup_ms":compile_ms+d.setup_ms,"vkfft_setup_ms":v_setup,
                 "dashi_compute_submit_wall_ms":median(dt),"vkfft_compute_submit_wall_ms":median(vt),
@@ -67,7 +71,7 @@ def main():
                 "dashi_download_ms":median(dd),"vkfft_download_ms":median(vd),
                 "dashi_total_ms":median(dw),"vkfft_total_ms":median(vw),
                 "dashi_relative_l2_last":e,"vkfft_relative_l2_last":e2,
-                "repeats":args.repeats,"backend":"vulkan","timing":"host wall; no GPU timestamp claim"}),flush=True)
+                "repeats":args.repeats,"backend":"vulkan","vkfft_temp":"library-managed", "dashi_gpu_ms":median(dg) if dg else None,"vkfft_gpu_ms":median(vg) if vg else None,"timing":"same-queue TOP/BOTTOM GPU timestamps and host wall" if args.gpu_timestamps else "host wall; no GPU timestamp claim"}),flush=True)
             d.close()
             v.close() # release baseline per case, no cumulative unbounded plan cache
     h.close()

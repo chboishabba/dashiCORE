@@ -11,6 +11,8 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <chrono>
+#include <cmath>
 #include <limits>
 #include <cstring>
 #include <stdexcept>
@@ -56,6 +58,10 @@ struct PyVkFFTPlan {
     VkFFTLaunchParams launch{};
     bool inited{false};
     bool uncertain_retirement{false};
+    VkCommandBuffer plain_cmd{}, timed_cmd{};
+    VkQueryPool query_pool{};
+    uint32_t valid_bits{};
+    double timestamp_period{};
 
     PyVkFFTPlan(uint64_t physical_device_h,
                 uint64_t device_h,
@@ -128,6 +134,9 @@ struct PyVkFFTPlan {
 
     ~PyVkFFTPlan() {
         if (uncertain_retirement) return; // retain until device recovery; no unsafe free
+        if (plain_cmd) vkFreeCommandBuffers(device, command_pool, 1, &plain_cmd);
+        if (timed_cmd) vkFreeCommandBuffers(device, command_pool, 1, &timed_cmd);
+        if (query_pool) vkDestroyQueryPool(device, query_pool, nullptr);
         if (inited) {
             deleteVkFFT(&app);
             inited = false;
@@ -138,153 +147,84 @@ struct PyVkFFTPlan {
         }
     }
 
-    void exec() {
-        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ai.commandPool = command_pool;
-        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = 1;
-
-        VkCommandBuffer cmd{};
-        if (vkAllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS) {
-            throw std::runtime_error("vkAllocateCommandBuffers failed");
-        }
-
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
-            throw std::runtime_error("vkBeginCommandBuffer failed");
-        }
-
-        launch.commandBuffer = &cmd;
-        vkfft_check(VkFFTAppend(&app, inverse_flag, &launch), "VkFFTAppend");
-
-        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-            throw std::runtime_error("vkEndCommandBuffer failed");
-        }
-
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-
-        // Reset fence in case exec() is called multiple times.
+    void record(bool timed) {
         if (uncertain_retirement) throw std::runtime_error("VkFFT plan poisoned");
-        if (vkResetFences(device, 1, &fence) != VK_SUCCESS) throw std::runtime_error("vkResetFences failed");
-        uncertain_retirement = true;
-        if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) {
-            throw std::runtime_error("vkQueueSubmit failed");
+        VkCommandBuffer& cmd = timed ? timed_cmd : plain_cmd;
+        if (cmd) return;
+        if (timed) {
+            uint32_t count=0;
+            vkGetPhysicalDeviceQueueFamilyProperties(physical_device,&count,nullptr);
+            std::vector<VkQueueFamilyProperties> qprops(count);
+            vkGetPhysicalDeviceQueueFamilyProperties(physical_device,&count,qprops.data());
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(physical_device,&props);
+            valid_bits=queue_family_index<count?qprops[queue_family_index].timestampValidBits:0;
+            timestamp_period=props.limits.timestampPeriod;
+            if (!valid_bits || valid_bits>64 || !(timestamp_period>0) || !std::isfinite(timestamp_period))
+                throw std::runtime_error("queue timestamp unsupported");
+            VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qp.queryType=VK_QUERY_TYPE_TIMESTAMP; qp.queryCount=2;
+            if (vkCreateQueryPool(device,&qp,nullptr,&query_pool)!=VK_SUCCESS)
+                throw std::runtime_error("vkCreateQueryPool failed");
         }
-
-        if (vkWaitForFences(device, 1, &fence, VK_TRUE, 90000000000ULL) != VK_SUCCESS) {
-            throw std::runtime_error("VkFFT fence did not retire");
+        try {
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool=command_pool; ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount=1;
+            if (vkAllocateCommandBuffers(device,&ai,&cmd)!=VK_SUCCESS)
+                throw std::runtime_error("vkAllocateCommandBuffers failed");
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            // Reuse only after a successful fence; not ONE_TIME_SUBMIT.
+            if (vkBeginCommandBuffer(cmd,&bi)!=VK_SUCCESS)
+                throw std::runtime_error("vkBeginCommandBuffer failed");
+            if (timed) {
+                vkCmdResetQueryPool(cmd,query_pool,0,2);
+                vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,query_pool,0);
+            }
+            launch.commandBuffer=&cmd;
+            vkfft_check(VkFFTAppend(&app,inverse_flag,&launch),"VkFFTAppend");
+            if (timed) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,query_pool,1);
+            if (vkEndCommandBuffer(cmd)!=VK_SUCCESS) throw std::runtime_error("vkEndCommandBuffer failed");
+        } catch (...) {
+            if (cmd) vkFreeCommandBuffers(device,command_pool,1,&cmd);
+            cmd=VK_NULL_HANDLE;
+            if (timed && query_pool) {vkDestroyQueryPool(device,query_pool,nullptr);query_pool=VK_NULL_HANDLE;}
+            throw;
         }
-        uncertain_retirement = false;
-
-        vkFreeCommandBuffers(device, command_pool, 1, &cmd);
     }
+
+    double submit(bool timed) {
+        record(timed);
+        VkCommandBuffer cmd=timed?timed_cmd:plain_cmd;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount=1;si.pCommandBuffers=&cmd;
+        if (vkResetFences(device,1,&fence)!=VK_SUCCESS) throw std::runtime_error("vkResetFences failed");
+        auto start=std::chrono::steady_clock::now();
+        uncertain_retirement=true;
+        if (vkQueueSubmit(queue,1,&si,fence)!=VK_SUCCESS) throw std::runtime_error("VkFFT submit uncertain");
+        if (vkWaitForFences(device,1,&fence,VK_TRUE,90000000000ULL)!=VK_SUCCESS)
+            throw std::runtime_error("VkFFT fence did not retire");
+        uncertain_retirement=false;
+        return std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-start).count();
+    }
+
+    void exec() {submit(false);}
 
     double exec_timed() {
-        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ai.commandPool = command_pool;
-        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = 1;
-
-        VkCommandBuffer cmd{};
-        if (vkAllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS) {
-            throw std::runtime_error("vkAllocateCommandBuffers failed");
-        }
-
-        VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qp.queryCount = 2;
-        VkQueryPool query_pool{};
-        if (vkCreateQueryPool(device, &qp, nullptr, &query_pool) != VK_SUCCESS) {
-            vkFreeCommandBuffers(device, command_pool, 1, &cmd);
-            throw std::runtime_error("vkCreateQueryPool failed");
-        }
-
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
-            vkDestroyQueryPool(device, query_pool, nullptr);
-            vkFreeCommandBuffers(device, command_pool, 1, &cmd);
-            throw std::runtime_error("vkBeginCommandBuffer failed");
-        }
-
-        vkCmdResetQueryPool(cmd, query_pool, 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool, 0);
-
-        launch.commandBuffer = &cmd;
-        vkfft_check(VkFFTAppend(&app, inverse_flag, &launch), "VkFFTAppend");
-
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, 1);
-        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-            vkDestroyQueryPool(device, query_pool, nullptr);
-            vkFreeCommandBuffers(device, command_pool, 1, &cmd);
-            throw std::runtime_error("vkEndCommandBuffer failed");
-        }
-
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-
-        if (uncertain_retirement) throw std::runtime_error("VkFFT plan poisoned");
-        if (vkResetFences(device, 1, &fence) != VK_SUCCESS) throw std::runtime_error("vkResetFences failed");
-        uncertain_retirement = true;
-        if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) {
-            throw std::runtime_error("vkQueueSubmit failed; retirement uncertain");
-        }
-
-        if (vkWaitForFences(device, 1, &fence, VK_TRUE, 90000000000ULL) != VK_SUCCESS) {
-            throw std::runtime_error("VkFFT fence did not retire");
-        }
-        uncertain_retirement = false;
-
-        uint64_t ts[2] = {0, 0};
-        VkResult qr = vkGetQueryPoolResults(
-            device,
-            query_pool,
-            0,
-            2,
-            sizeof(ts),
-            ts,
-            sizeof(uint64_t),
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        vkDestroyQueryPool(device, query_pool, nullptr);
-        vkFreeCommandBuffers(device, command_pool, 1, &cmd);
-        if (qr != VK_SUCCESS) {
-            return 0.0;
-        }
-
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(physical_device, &props);
-        double period = static_cast<double>(props.limits.timestampPeriod);
-        if (period <= 0.0) {
-            return 0.0;
-        }
-
-        uint32_t count = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, nullptr);
-        std::vector<VkQueueFamilyProperties> qprops(count);
-        vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, qprops.data());
-        uint32_t valid_bits = 0;
-        if (queue_family_index < count) {
-            valid_bits = qprops[queue_family_index].timestampValidBits;
-        }
-        uint64_t mask = valid_bits > 0 && valid_bits < 64 ? ((1ULL << valid_bits) - 1ULL) : 0ULL;
-        uint64_t t0 = ts[0];
-        uint64_t t1 = ts[1];
-        uint64_t delta = 0;
-        if (mask) {
-            delta = (t1 - t0) & mask;
-        } else if (t1 >= t0) {
-            delta = t1 - t0;
-        }
-        return (delta * period) / 1e6;
+        double wall_ns=submit(true);
+        uint64_t ts[2]={};
+        if (vkGetQueryPoolResults(device,query_pool,0,2,sizeof(ts),ts,sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)
+            throw std::runtime_error("VkFFT timestamp unavailable after fence");
+        if (wall_ns>=std::ldexp(timestamp_period,valid_bits))
+            throw std::runtime_error("ambiguous VkFFT timestamp wrap");
+        uint64_t mask=valid_bits==64?~uint64_t(0):(uint64_t(1)<<valid_bits)-1;
+        return double((ts[1]-ts[0])&mask)*timestamp_period/1e6;
     }
+
 };
 
 PYBIND11_MODULE(vkfft_vulkan_py, m) {
-    m.attr("strict_contract_version") = 2;
+    m.attr("strict_contract_version") = 3;
     py::class_<PyVkFFTPlan>(m, "VkFFTPlan")
         .def(py::init([](py::object physical_device,
                          py::object device,

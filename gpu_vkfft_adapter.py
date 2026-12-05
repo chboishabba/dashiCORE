@@ -134,7 +134,7 @@ class VkFFTExecutor:
         self.handles = handles
         self.strict = bool(strict)
         self._strict_poisoned = False
-        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=2):
+        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=3):
             raise RuntimeError("rebuild checked VkFFT Vulkan binding for strict comparison")
         if self.strict and fft_backend != "vkfft-vulkan":
             raise ValueError("strict comparison requires explicit Vulkan VkFFT")
@@ -314,10 +314,13 @@ class VkFFTExecutor:
             device_buffer, device_memory = self.handles.create_buffer(
                 bytes_len, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
             )
-            # Scratch buffer (device-local) reused per plan
-            scratch_buffer, scratch_memory = self.handles.create_buffer(
-                bytes_len, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-            )
+            # VkFFT owns the actual intermediate allocation in strict mode.
+            # Bluestein can need a logical carrier larger than arr.nbytes.
+            scratch_buffer=scratch_memory=None
+            if not self.strict:
+                scratch_buffer, scratch_memory = self.handles.create_buffer(
+                    bytes_len, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                )
             # Host-visible staging for IO
             staging_buffer, staging_memory = _create_buffer(
                 self.handles.device,
@@ -329,7 +332,7 @@ class VkFFTExecutor:
 
             if vkfft_vulkan_py is not None:
                 buffer_size = plan_bytes = bytes_len
-                scratch_size = bytes_len
+                scratch_size = 0 if self.strict else bytes_len
                 app = vkfft_vulkan_py.VkFFTPlan(
                     physical_device=self._as_u64(self.handles.physical_device),
                     device=self._as_u64(self.handles.device),
@@ -340,9 +343,9 @@ class VkFFTExecutor:
                     scratch_size_bytes=scratch_size,
                     dims=list(arr.shape),
                     buffer=self._as_u64(device_buffer),
-                    scratch_buffer=self._as_u64(scratch_buffer),
+                    scratch_buffer=None if scratch_buffer is None else self._as_u64(scratch_buffer),
                     inverse=direction == "ifft",
-                    **({"double_precision":arr.dtype==np.dtype("complex128")} if getattr(vkfft_vulkan_py,"strict_contract_version",0)==2 else {}),
+                    **({"double_precision":arr.dtype==np.dtype("complex128")} if getattr(vkfft_vulkan_py,"strict_contract_version",0)>=2 else {}),
                 )
             else:
                 cfg = {
@@ -476,6 +479,11 @@ class VkFFTExecutor:
         self._timing_reset()
         if self.strict and self._strict_poisoned: raise RuntimeError("strict plan poisoned")
         if hasattr(app, "exec"):
+            if self.strict and self.timing_enabled:
+                # No retry or alternate path after a timing/retirement error.
+                try:self._timing_last["vkfft_gpu_time_ms"] = float(app.exec_timed())
+                except BaseException:self._strict_poisoned=True;raise
+                return
             if hasattr(app, "exec_timed") and self.timing_enabled and not self.strict:
                 try:
                     self._timing_last["vkfft_gpu_time_ms"] = float(app.exec_timed())
@@ -613,8 +621,9 @@ class VkFFTExecutor:
             return
         vk.vkDestroyBuffer(self.handles.device, ctx.device_buffer, None)  # type: ignore[arg-type]
         vk.vkFreeMemory(self.handles.device, ctx.device_memory, None)  # type: ignore[arg-type]
-        vk.vkDestroyBuffer(self.handles.device, ctx.scratch_buffer, None)  # type: ignore[arg-type]
-        vk.vkFreeMemory(self.handles.device, ctx.scratch_memory, None)  # type: ignore[arg-type]
+        if ctx.scratch_buffer is not None:
+            vk.vkDestroyBuffer(self.handles.device, ctx.scratch_buffer, None)
+            vk.vkFreeMemory(self.handles.device, ctx.scratch_memory, None)
         vk.vkDestroyBuffer(self.handles.device, ctx.staging_buffer, None)  # type: ignore[arg-type]
         vk.vkFreeMemory(self.handles.device, ctx.staging_memory, None)  # type: ignore[arg-type]
 
