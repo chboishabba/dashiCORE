@@ -14,46 +14,12 @@ from gpu_dashi_extension_fibre import (ExtensionCache,cyclic_quotient,ramified_q
     quotient_address,relative_address,extension_consumer)
 
 def _table(x):return readonly(np.array(x,dtype=np.uint32))
-def _payload(p):return 12*p.capacity+2*p.metadata_bytes
+def _payload(p):
+    if p.algorithm=="device-refine":return 4*p.ops[0].n+2*p.metadata_bytes
+    if p.algorithm in ("cached-fibre-query","cached-extension-query"):return 8*p.result_n+2*p.metadata_bytes
+    return 12*p.capacity+2*p.metadata_bytes
 
-def child_layout(mapping,parents):
-    children=[[] for _ in range(parents)]
-    for y,p in enumerate(mapping):
-        if not 0<=int(p)<parents:raise ValueError("invalid parent chart")
-        children[int(p)].append(y)
-    if any(not v for v in children) or len({len(v) for v in children})!=1:raise ValueError("nonuniform nested quotient")
-    omitted=np.zeros(len(mapping),dtype=np.uint32)
-    offsets=[0];siblings=[]
-    for ys in children:
-        omitted[ys[-1]]=1;siblings.extend(ys);offsets.append(len(siblings))
-    # Per-child parent and omission flag, then CSR of quotient children only.
-    return omitted, [int(v) for v in mapping]+list(map(int,omitted))+offsets+siblings
-
-def refinement_plan(old,new,p,chunk=256):
-    if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded refinement chunk")
-    if new.q<=old.q or new.q%old.q:raise ValueError("strict nested quotient")
-    lanes=1 if p else 9
-    if p:
-        mapping=[quotient_address(old,relative_address(new,y,0)) for y in range(new.q)]
-        S=new.s
-        layout=[p,chunk,int(new.kind=="cyclic"),S]
-        if new.kind!="cyclic":layout.extend(new.lattice)
-        # fixed 7 words before omission flags
-        layout.extend([0]*(7-len(layout)))
-        kind="refine_field_project";lut=None
-    else:
-        mapping=parent_map(old,new);S=new.size
-        layout=[len(new.pivots),len(new.free),0,0,chunk]
-        layout.extend(3**i for i in new.free)
-        for j,row in zip(new.pivots,new.rows):layout.extend((3**j,*signed_digits(rank(row[i] for i in new.free))))
-        kind="refine_tensor_project";lut=decode_table()
-    Q=new.q;parts=(S+chunk-1)//chunk
-    omitted,finish=child_layout(mapping,old.q)
-    layout.extend(map(int,omitted))
-    a=Op(kind,Q*parts*lanes,(old.q,Q,S,parts),_table(layout),lut)
-    b=Op("refine_finish",Q*lanes,(Q,parts,lanes,p),_table(finish))
-    # input descriptor is borrowed; local scratch only stores partial sums.
-    return NativePlan(1,np.dtype("uint32"),False,(a,b),"device-refine",output_n=Q*lanes)
+from gpu_dashi_refinement_plan import refinement_plan
 
 class ResidentFibreCache:
     def __init__(self,handles,depth,source,high=(0,),capacity=256,workspace_limit=256<<20):

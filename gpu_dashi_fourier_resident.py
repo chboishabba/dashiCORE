@@ -139,8 +139,24 @@ class ResidentFourier:
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)
         self.fence=self._own(vk.vkCreateFence(d,vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),None),vk.vkDestroyFence)
         size=p.capacity*p.dtype.itemsize
-        self.buffers=[self._buffer(size),self._buffer(size)]
-        self.io=self._buffer(size,True)
+        # Specialized private graphs have no need for unused local input/staging.
+        self._direct_query=(p.algorithm in ("cached-fibre-query","cached-extension-query") and
+            len(p.ops)==1 and set(self._device_bindings)=={(0,0)} and p.ops[0].n==p.result_n)
+        self._refine_graph=(p.algorithm=="device-refine" and len(p.ops)==2 and
+            set(self._device_bindings)=={(0,0),(1,1),(1,3)})
+        if self._direct_query:
+            owner,index,nbytes=self._device_bindings[0,0]
+            result=p.result_n*p.dtype.itemsize
+            self.buffers=[owner.buffers[index],self._buffer(result)]
+            self._buffer_sizes=[nbytes,result];self.io=self._buffer(result,True)
+        elif self._refine_graph:
+            owner,index,nbytes=self._device_bindings[0,0]
+            partial=p.ops[0].n*p.dtype.itemsize
+            self.buffers=[owner.buffers[index],self._buffer(partial)]
+            self._buffer_sizes=[nbytes,partial];self.io=None
+        else:
+            self.buffers=[self._buffer(size),self._buffer(size)]
+            self._buffer_sizes=[size,size];self.io=self._buffer(size,True)
         if not p.ops:
             self.final=0; self.compute=None
             self._record_io()
@@ -187,7 +203,7 @@ class ResidentFourier:
             return metadata[key]
         for i,(op,ds) in enumerate(zip(p.ops,sets)):
             a=table(op.table);b=table(op.phase) if op.phase is not None else a
-            infos=[(self.buffers[i%2][0],size),(self.buffers[(i+1)%2][0],size),a,b]
+            infos=[(self.buffers[i%2][0],self._buffer_sizes[i%2]),(self.buffers[(i+1)%2][0],self._buffer_sizes[(i+1)%2]),a,b]
             for j in range(4):
                 if (i,j) in self._device_bindings:
                     owner,index,nbytes=self._device_bindings[i,j]
@@ -223,11 +239,15 @@ class ResidentFourier:
     def _record_io(self):
         n=self.p.n*self.p.dtype.itemsize
         result_bytes=self.p.result_n*self.p.dtype.itemsize
-        self.upload_cmd=self._command();self._begin(self.upload_cmd)
-        self._copy(self.upload_cmd,self.io[0],self.buffers[0][0],n)
-        self._barrier(self.upload_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT)
-        vk.vkEndCommandBuffer(self.upload_cmd)
+        if self._refine_graph:
+            self.upload_cmd=None;self.download_cmd=None;return
+        self.upload_cmd=None
+        if not self._direct_query:
+            self.upload_cmd=self._command();self._begin(self.upload_cmd)
+            self._copy(self.upload_cmd,self.io[0],self.buffers[0][0],n)
+            self._barrier(self.upload_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT)
+            vk.vkEndCommandBuffer(self.upload_cmd)
         self.download_cmd=self._command();self._begin(self.download_cmd)
         # The staging buffer was read by upload and is now overwritten by
         # download. Include the transfer read->write dependency even for N=1.

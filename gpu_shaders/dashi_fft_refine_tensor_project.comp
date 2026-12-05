@@ -33,10 +33,9 @@ uint address(uint y,uint z){
  return b;
 }
 void main(){
- uint y=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x;
+ uint slot=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x;
  uint chunk=meta[4],start=part*chunk,end=min(start+chunk,p.S);
- uint off=5u+meta[1]+3u*meta[0];
- if(meta[off+y]!=0u)end=start;
+ uint off=5u+meta[1]+3u*meta[0],y=meta[off+slot];
  int a[9];for(uint j=0u;j<9u;++j)a[j]=0;
  for(uint z=start+lane;z<end;z+=64u){
   uint b=address(y,z),rank=(ranks[b>>1u]>>((b&1u)*15u))&32767u;
@@ -51,5 +50,5 @@ void main(){
   if(lane<step)for(uint j=0u;j<9u;++j)sums[64u*j+lane]+=sums[64u*j+lane+step];
   barrier();
  }
- if(lane<9u)dst[(y*p.parts+part)*9u+lane]=sums[64u*lane];
+ if(lane<9u)dst[(slot*p.parts+part)*9u+lane]=sums[64u*lane];
 }

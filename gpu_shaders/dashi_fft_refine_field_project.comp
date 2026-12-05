@@ -22,13 +22,12 @@ uint addressOf(uint y,uint z){
  return inverseSmith((y%a+i*a+j*b)%81u,y/a+j*c);
 }
 void main(){
- uint y=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x;
+ uint slot=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x,y=meta[7u+slot];
  uint start=part*meta[1],end=min(start+meta[1],p.S),v=0u;
- if(meta[7u+y]!=0u)end=start;
  for(uint j=start+lane;j<end;j+=64u){
   uint address=addressOf(y,j);v=addmod(v,src[address]);
  }
  sums[lane]=v;barrier();
  for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]=addmod(sums[lane],sums[lane+s]);barrier();}
- if(lane==0u)dst[y*p.parts+part]=sums[0];
+ if(lane==0u)dst[slot*p.parts+part]=sums[0];
 }
