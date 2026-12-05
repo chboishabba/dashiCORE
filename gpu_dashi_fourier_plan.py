@@ -157,7 +157,8 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
-    if op.kind=="fibre_project":return op.params[1]
+    if op.kind=="fibre_project":return op.params[1]*op.params[3]
+    if op.kind=="fibre_join":return (op.params[0]+63)//64
     if op.kind=="fibre_consume":return op.params[1]
     if op.kind=="dual_crt_group":
         return (op.params[0]//2+63)//64

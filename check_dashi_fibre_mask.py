@@ -20,7 +20,7 @@ def main():
         families=[(0,),tuple(9*j+i for j in high for i in (0,1,4)),tuple(dict.fromkeys((0,9*h0+1,9*(blocks-1)+4)))]
         x=pack_geometric(rng.integers(-1,2,n,dtype=np.int8))
         for ks in families:
-            p,f=compile_fibre(d,ks)
+            p,f=compile_fibre(d,ks,chunk=64)
             seen=set()
             for y in range(f.q):
                 for z in range(f.size):
@@ -29,6 +29,8 @@ def main():
             assert seen==set(range(blocks))
             want=emulate_geometric(compile_geometric(d,ks),x)
             np.testing.assert_array_equal(emulate_fibre(p,f,x),want);count+=len(want)
+            p2,_=compile_fibre(d,ks,chunk=4096)
+            np.testing.assert_array_equal(emulate_fibre(p2,f,x),want);count+=len(want)
             if args.gpu:
                 r=ResidentFourier(h,p);got,_=r.run_io(x);r.close()
                 np.testing.assert_array_equal(got,want);count+=len(want)

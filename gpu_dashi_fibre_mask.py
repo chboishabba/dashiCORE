@@ -65,7 +65,8 @@ def common_fibre(d,high):
     pivots=tuple(sorted(basis))
     return Fibre(d,tuple(tuple(basis[j]) for j in pivots),pivots,tuple(j for j in range(d) if j not in basis))
 
-def compile_fibre(depth,indices,workspace_limit=256<<20):
+def compile_fibre(depth,indices,workspace_limit=256<<20,*,chunk=256):
+    if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded fibre chunk")
     if not isinstance(depth,int) or not 2<=depth<=12:raise ValueError("tensor depth")
     ks=tuple(indices);n=3**depth
     if not ks or len(ks)>65535 or any(not isinstance(k,(int,np.integer)) or not 0<=k<n for k in ks) or len(set(ks))!=len(ks):
@@ -75,27 +76,34 @@ def compile_fibre(depth,indices,workspace_limit=256<<20):
     # Metadata: rank, free count, number of local masks; free positional
     # weights; pivot positional weights and signed masks on free digits;
     # local phase-class masks. No per-original-address table.
-    meta=[len(f.pivots),len(f.free),L]
+    parts=(f.size+chunk-1)//chunk
+    if Q*parts>65535:raise ValueError("fibre dispatch bound")
+    meta=[len(f.pivots),len(f.free),L,parts,chunk]
     meta.extend(3**i for i in f.free)
     for j,row in zip(f.pivots,f.rows):
         meta.extend((3**j,*signed_digits(rank(row[i] for i in f.free))))
     for low in lows:meta.extend(low_masks(low))
     consumer=[v for k in ks for v in (lows.index(k%9),*signed_digits(f.coefficients(k//9)))]
     lut=decode_table()
-    ops=(Op("fibre_project",2*L*Q,(blocks,Q,f.size,L),readonly(np.array(meta,dtype=np.uint32)),lut),
-         Op("fibre_consume",2*len(ks),(Q,len(ks),L,0),readonly(np.array(consumer,dtype=np.uint32)),lut))
+    ops=[Op("fibre_project",2*L*Q*parts,(blocks,Q,f.size,parts),readonly(np.array(meta,dtype=np.uint32)),lut)]
+    if parts>1:
+        ops.append(Op("fibre_join",2*L*Q,(L*Q,parts,0,0),readonly(np.array([0],dtype=np.uint32))))
+    ops.append(Op("fibre_consume",2*len(ks),(Q,len(ks),L,0),readonly(np.array(consumer,dtype=np.uint32)),lut))
+    ops=tuple(ops)
     p=NativePlan((blocks+1)//2,np.dtype("uint32"),False,ops,"coarse-fine-mask",output_n=2*len(ks))
     if 12*p.capacity+2*p.metadata_bytes>workspace_limit:raise ValueError("fibre workspace")
     return p,f
 
 def emulate_fibre(plan,f,x):
-    a,b=plan.ops;blocks,Q,S,L=a.params
+    a,b=plan.ops[0],plan.ops[-1];blocks,Q,S,parts=a.params
+    L=int(a.table[2]);chunk=int(a.table[4])
     ranks=unpack_c9_rank(x,blocks)
     trits=((ranks[:,None]//np.array([3**j for j in range(9)],dtype=np.uint32))%3).astype(np.int64)-1
-    coarse=np.zeros((Q,9),dtype=np.int64)
+    partial=np.zeros((Q,parts,9),dtype=np.int64)
     for y in range(Q):
-        for z in range(S):coarse[y]+=trits[f.reopen(y,z)]
-    off=3+len(f.free)+3*len(f.pivots)
+        for z in range(S):partial[y,z//chunk]+=trits[f.reopen(y,z)]
+    coarse=partial.sum(axis=1)
+    off=5+len(f.free)+3*len(f.pivots)
     pairs=np.empty((L,Q,2),dtype=np.int64)
     for i,(m0,m1) in enumerate(a.table[off:].reshape(-1,2)):
         c0=coarse[:,[j for j in range(9) if int(m0)>>j&1]].sum(axis=1)
