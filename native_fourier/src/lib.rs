@@ -1,0 +1,146 @@
+//! Native stage descriptors for the extension-aware DFT receiver.
+//! This crate does not submit Vulkan commands. No GPU fallback is provided.
+//! Original mathematical receiver: dashi_agda PR #1576.
+pub const MAX_N: u32 = 65535;
+pub const MAX_RADIX: u32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage {
+    pub n: u32,
+    pub span: u32,
+    pub radix: u32,
+    pub normalize: u32,
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    pub n: u32,
+    pub gather: Vec<u32>,
+    pub stages: Vec<Stage>,
+    pub inverse: bool,
+}
+
+impl Plan {
+    pub fn new(n: u32, radices: &[u32], inverse: bool) -> Result<Self, &'static str> {
+        if n == 0 || n > MAX_N { return Err("unsupported length"); }
+        let mut product = 1u32;
+        for &r in radices {
+            if !(2..=MAX_RADIX).contains(&r) { return Err("unsupported radix"); }
+            product = product.checked_mul(r).ok_or("factor overflow")?;
+        }
+        if product != n { return Err("factor product mismatch"); }
+        fn visit(out: &mut Vec<u32>, base: u32, stride: u32, rs: &[u32]) {
+            if let Some((&r, rest)) = rs.split_first() {
+                for j in 0..r { visit(out, base+j*stride, stride*r, rest); }
+            } else { out.push(base); }
+        }
+        let mut gather = Vec::with_capacity(n as usize);
+        visit(&mut gather, 0, 1, radices);
+        let mut stages = Vec::with_capacity(radices.len());
+        let mut span = 1;
+        for &radix in radices.iter().rev() {
+            span *= radix;
+            stages.push(Stage { n, span, radix, normalize: u32::from(inverse && span == n) });
+        }
+        Ok(Self { n, gather, stages, inverse })
+    }
+
+    /// Host-generated phase table; not an error-certified phase producer.
+    /// Direction is explicit, normalization is applied only at the final inverse stage.
+    pub fn roots64(&self) -> Vec<[f64; 2]> {
+        let sign = if self.inverse { 1.0 } else { -1.0 };
+        (0..self.n).map(|k| {
+            let a = sign * std::f64::consts::TAU * (k as f64) / self.n as f64;
+            [a.cos(), a.sin()]
+        }).collect()
+    }
+    pub fn roots32(&self) -> Vec<[f32; 2]> {
+        self.roots64().into_iter().map(|v| [v[0] as f32, v[1] as f32]).collect()
+    }
+}
+
+/// Explicit proxy weights. The native stage cost depends on radix and full
+/// live array, not a measured GPU time. No hidden dispatch or buffer fallback.
+#[derive(Clone, Copy)]
+pub struct Weights { pub arithmetic: u64, pub movement: u64, pub dispatch: u64 }
+
+pub fn choose_radices(n: u32, w: Weights) -> Result<Vec<u32>, &'static str> {
+    if n == 0 || n > MAX_N { return Err("unsupported length"); }
+    if w.arithmetic == 0 && w.movement == 0 && w.dispatch == 0 {
+        return Err("empty cost model");
+    }
+    let mut best: Vec<Option<(u128, Vec<u32>)>> = vec![None; n as usize + 1];
+    best[1] = Some((0, Vec::new()));
+    for m in 2..=n {
+        if n % m != 0 { continue; }
+        for r in 2..=MAX_RADIX.min(m) {
+            if m % r != 0 { continue; }
+            if let Some((prev, rs)) = best[(m/r) as usize].as_ref() {
+                // r complex products, r-1 adds, r input reads + one output write.
+                // root table reads charged separately as r more elements.
+                let work = n as u128 * ((2*r-1) as u128 * w.arithmetic as u128
+                    + (2*r+1) as u128 * w.movement as u128) + w.dispatch as u128;
+                let cost = *prev + work;
+                let mut candidate = rs.clone();
+                candidate.push(r);
+                let replace = best[m as usize].as_ref().map_or(true, |(c, old)|
+                    cost < *c || (cost == *c && candidate.as_slice() < old.as_slice()));
+                if replace { best[m as usize] = Some((cost, candidate)); }
+            }
+        }
+    }
+    best[n as usize].take().map(|(_,rs)| rs).ok_or("no supported radix schedule")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn mul(a:[f64;2],b:[f64;2])->[f64;2] {
+        [a[0]*b[0]-a[1]*b[1], a[0]*b[1]+a[1]*b[0]]
+    }
+    fn check(n:u32, rs:&[u32], inverse:bool) {
+        let p=Plan::new(n,rs,inverse).unwrap();
+        let root=p.roots64();
+        let x:Vec<_>=(0..n).map(|i| [((i*7+2)%13) as f64, ((i*3+1)%11) as f64]).collect();
+        let mut indices=p.gather.clone();indices.sort_unstable();
+        assert_eq!(indices,(0..n).collect::<Vec<_>>());
+        let mut data:Vec<_>=p.gather.iter().map(|&j| x[j as usize]).collect();
+        for s in p.stages {
+            let m=s.span/s.radix;
+            let mut out=vec![[0.0;2];n as usize];
+            for i in 0..n {
+                let base=i/s.span*s.span;let k=i%s.span;
+                for j in 0..s.radix {
+                    let v=mul(data[(base+j*m+k%m) as usize],root[(j*k*(n/s.span)%n) as usize]);
+                    out[i as usize][0]+=v[0];out[i as usize][1]+=v[1];
+                }
+                if s.normalize!=0 { for v in &mut out[i as usize] {*v/=n as f64;} }
+            }
+            data=out;
+        }
+        for k in 0..n {
+            let mut expected=[0.0;2];
+            for j in 0..n {
+                let v=mul(x[j as usize],root[(j*k%n) as usize]);
+                expected[0]+=v[0];expected[1]+=v[1];
+            }
+            if inverse { for v in &mut expected {*v/=n as f64;} }
+            for c in 0..2 { assert!((data[k as usize][c]-expected[c]).abs()<1e-8); }
+        }
+    }
+    #[test] fn original_cyclic_output() {
+        for rs in [vec![],vec![3],vec![2,3],vec![3,2],vec![3,3,3],vec![5,3,2],vec![13,3],vec![3,13],vec![16,5]] {
+            let n=rs.iter().product();
+            check(n,&rs,false);check(n,&rs,true);
+        }
+    }
+    #[test] fn checked_plan_selection() {
+        let w=Weights{arithmetic:1,movement:1,dispatch:100};
+        let rs=choose_radices(19683,w).unwrap();
+        assert_eq!(rs.iter().product::<u32>(),19683);
+        assert!(Plan::new(19683,&rs,false).is_ok());
+        assert!(choose_radices(17,w).is_err());
+        assert!(Plan::new(9,&[3,2],false).is_err());
+    }
+}
