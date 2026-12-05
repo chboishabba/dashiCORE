@@ -15,6 +15,11 @@ def refinement_plan(old,new,p,chunk=256):
     if new.q<=old.q or new.q%old.q:raise ValueError("strict nested quotient")
     lanes=1 if p else 9
     if p:
+        if old.kind!=new.kind or old.size!=new.size:raise ValueError("different extension carrier")
+        if old.kind=="ramified":
+            from gpu_dashi_smith_kernel import contains_lattice
+            if not contains_lattice(old.lattice,new.lattice):raise ValueError("non-nested Smith kernel")
+        elif old.kind!="cyclic":raise ValueError("unknown extension carrier")
         mapping=[quotient_address(old,relative_address(new,y,0)) for y in range(new.q)]
         S=new.s
         layout=[p,chunk,int(new.kind=="cyclic"),S]

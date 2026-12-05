@@ -6,7 +6,7 @@ No per-source address atlas or per-frequency phase mask.
 """
 from dataclasses import dataclass
 from math import gcd
-from gpu_dashi_congruence_kernel import congruence_kernel
+from gpu_dashi_smith_kernel import kernel_chain
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly,MAX_N
 from gpu_dashi_ntt import check_field
@@ -42,13 +42,7 @@ def cyclic_quotient(n,ks):
 def ramified_quotient(ks):
     ks=tuple(tuple(k) for k in ks)
     if not ks or any(len(k)!=2 or any(not isinstance(v,(int,np.integer)) for v in k) or not 0<=k[0]<M or not 0<=k[1]<N for k in ks):raise ValueError("Smith dual coordinates")
-    # Kernel lattice in Z^2: (a,0),(b,c), 0<=b<a.
-    a,b,c=1,0,1
-    for u,v in ks:
-        A=pairing((int(u),int(v)),(a,0));B=pairing((int(u),int(v)),(b,c))
-        k=congruence_kernel(N,A,B)
-        b=(a*k.shear+b*k.m)%(a*k.d);a*=k.d;c*=k.m
-    if M%a or N%c or (N//c*b)%a:raise AssertionError("period lattice")
+    (a,b,c),_=kernel_chain(M,N,tuple((int(u),int(v)) for u,v in ks))
     reps=tuple((x,y) for y in range(c) for x in range(a))
     divisor=gcd(N,*(v for u,w in ks for v in (3*int(u),int(w))))
     return Quotient("ramified",N//divisor,SIZE,reps,(),ks,(a,b,c))

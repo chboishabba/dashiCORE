@@ -30,7 +30,7 @@ class ResidentFourier:
         for (stage,binding),(owner,index,nbytes) in self._device_bindings.items():
             if (not 0<=stage<len(plan.ops) or not 0<=binding<4 or owner.h is not handles or
                 owner._closed or owner._pending or owner._poisoned or owner._batch or index not in (0,1) or
-                not 0<nbytes<=owner.p.capacity*owner.p.dtype.itemsize):
+                not 0<nbytes<=owner._buffer_sizes[index]):
                 raise ValueError("invalid resident graph binding")
             if owner not in self._device_owners:self._device_owners.append(owner)
         if _metadata_owner is not None and self._device_bindings:raise ValueError("combined metadata/device borrowing unsupported")
