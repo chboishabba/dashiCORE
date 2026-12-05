@@ -75,13 +75,8 @@ class ResidentFibreCache:
         if self.failed or self.r._closed or self.r._pending or self.r._poisoned:raise RuntimeError("cache unavailable")
     def advance(self,edits,expected_generation):
         self._available();rows,delta=self.cache.prepare(edits,expected_generation)
-        changed={}
-        if self.modulus:
-            for j,v in rows:changed[j]=v
-        else:
-            for b,l,v in rows:
-                j=b//2;shift=15*(b%2)
-                changed[j]=changed.get(j,int(self.words[j]))+((v-int(self.cache._source[b,l]))*3**l<<shift)
+        from gpu_dashi_refinement_layout import changed_source_words
+        changed=changed_source_words(self.words,self.cache._source.reshape(-1),rows,self.modulus)
         cap=self.capacity
         if max(len(delta),len(changed))>cap:raise ValueError("bounded edit capacity")
         w=np.zeros(2+4*cap,dtype=np.uint32);w[:2]=(len(delta),len(changed))

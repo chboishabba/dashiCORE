@@ -8,21 +8,7 @@ from gpu_dashi_rank20 import decode_table
 from gpu_dashi_extension_fibre import quotient_address,relative_address
 
 def _table(x):return readonly(np.array(x,dtype=np.uint32))
-def child_layout(mapping,parents):
-    children=[[] for _ in range(parents)]
-    for y,p in enumerate(mapping):
-        if not 0<=int(p)<parents:raise ValueError("invalid parent chart")
-        children[int(p)].append(y)
-    if any(not v for v in children) or len({len(v) for v in children})!=1:raise ValueError("nonuniform nested quotient")
-    omitted=np.zeros(len(mapping),dtype=np.uint32)
-    offsets=[0];siblings=[]
-    for ys in children:
-        omitted[ys[-1]]=1;siblings.extend(ys);offsets.append(len(siblings))
-    active=[y for y in range(len(mapping)) if not omitted[y]]
-    slots=[0xffffffff]*len(mapping)
-    for i,y in enumerate(active):slots[y]=i
-    # Per-child parent and packed partial slot, then CSR of quotient children only.
-    return active, [int(v) for v in mapping]+slots+offsets+siblings
+from gpu_dashi_refinement_layout import child_layout
 
 def refinement_plan(old,new,p,chunk=256):
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded refinement chunk")
