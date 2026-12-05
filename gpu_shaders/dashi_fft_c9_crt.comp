@@ -1,0 +1,43 @@
+#version 450
+// Original C9, not C3 x C3. Fixed kernel CRT in 3+6 base-field words.
+// Montgomery operation from Paper9, same canonical u32 range contract.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=3) readonly buffer Metadata { uint meta[]; };
+layout(push_constant) uniform Params { uint n; uint reserved0; uint reserved1; uint reserved2; } p;
+uint mont(uint x,uint y){
+ uint hi,lo,qhi,qlo,c;
+ umulExtended(x,y,hi,lo);uint q=lo*meta[1];
+ umulExtended(q,meta[0],qhi,qlo);uint zero=uaddCarry(lo,qlo,c);
+ uint t=hi+qhi+c;return t>=meta[0]?t-meta[0]:t;
+}
+uint addmod(uint a,uint b){uint s=a+b;return s>=meta[0]?s-meta[0]:s;}
+uint submod(uint a,uint b){return a>=b?a-b:a+meta[0]-b;}
+uvec2 pairadd(uvec2 a,uvec2 b){return uvec2(addmod(a.x,b.x),addmod(a.y,b.y));}
+uvec2 rotate(uvec2 v){return uvec2(submod(0u,v.y),submod(v.x,v.y));}
+// Kernel coordinates are Montgomery encoded and include 1/3.
+// Input coordinates remain ordinary residues.
+uvec2 pairmul(uvec2 a,uvec2 b){
+ uint t0=mont(a.x,b.x),t1=mont(a.y,b.y);
+ uint t2=mont(addmod(a.x,a.y),addmod(b.x,b.y));
+ return uvec2(submod(t0,t1),submod(submod(t2,t0),addmod(t1,t1)));
+}
+void main(){
+ uint r=gl_GlobalInvocationID.x;
+ if(r>=3u)return;
+ uint C=0u;uvec2 F=uvec2(0u);
+ for(uint i=0u;i<3u;++i){
+  uint j=(r+3u-i)%3u;
+  uint a=src[i],b=src[i+3u],c=src[i+6u];
+  uint s=addmod(addmod(a,b),c);
+  C=addmod(C,mont(s,meta[2u+3u*j]));
+  uvec2 z=pairmul(uvec2(submod(a,c),submod(b,c)),uvec2(meta[3u+3u*j],meta[4u+3u*j]));
+  // X^3=omega on the fine factor; preserve cyclic carry.
+  if(i>r)z=rotate(z);
+  F=pairadd(F,z);
+ }
+ dst[r]=submod(addmod(C,addmod(F.x,F.x)),F.y);
+ dst[r+3u]=addmod(submod(C,F.x),addmod(F.y,F.y));
+ dst[r+6u]=submod(submod(C,F.x),F.y);
+}
