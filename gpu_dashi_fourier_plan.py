@@ -164,6 +164,8 @@ def dispatch_groups(op):
         return (op.params[0]+63)//64
     if op.kind=="c9_rank_bounded":
         return (op.params[0]+63)//64
+    if op.kind=="ntt_two_forward":
+        return 2*tiled_geometry(op)[3]
     if op.kind=="c9_rank":
         return (op.params[0]+63)//64
     if op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta"):

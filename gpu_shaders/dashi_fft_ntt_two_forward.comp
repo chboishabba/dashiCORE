@@ -1,0 +1,69 @@
+#version 450
+// Montgomery body transported from Paper9 limb_ntt_butterfly_u32.comp,
+// dashi_agda b5c35d7043b6ad689f2f89865aa841b36c1c1d4a,
+// blob 677e0de6be90f216b9c14b9b4141a4c737dc3921; only parameter addressing changed.
+// Admitted odd prime p<2^31, canonical residues; no shaderInt64.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Roots { uint roots[]; };
+layout(std430,set=0,binding=3) readonly buffer Metadata { uint meta[]; };
+layout(push_constant) uniform Params { uint n; uint m; uint packed; uint flags; } p;
+shared uint a[256];
+shared uint b[256];
+uint mont(uint x,uint y){
+ uint hi,lo,qhi,qlo,c;
+ umulExtended(x,y,hi,lo);uint q=lo*meta[1];
+ umulExtended(q,meta[0],qhi,qlo);uint zero=uaddCarry(lo,qlo,c);
+ uint t=hi+qhi+c;return t>=meta[0]?t-meta[0]:t;
+}
+uint addmod(uint x,uint y){uint z=x+y;return z>=meta[0]?z-meta[0]:z;}
+uint radix(uint h){return 1u+((p.packed>>(4u*h))&15u);}
+void main(){
+ uint count=p.flags&7u,R=1u;
+ for(uint h=0u;h<count;++h)R*=radix(h);
+ uint B=min(p.m,256u/R),chunks=(p.m+B-1u)/B;
+ uint groups=(p.n/(p.m*R))*chunks;
+ uint operand=gl_WorkGroupID.x/groups,gid=gl_WorkGroupID.x%groups;
+ uint base=(gid/chunks)*p.m*R,k0=(gid%chunks)*B;
+ uint lane=gl_LocalInvocationID.x;
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B,v=0u;
+  if(k<p.m){
+   uint address=base+j*p.m+k;
+   if((p.flags&256u)!=0u){
+    uint jsrc=meta[4u+address];
+    uint la=meta[4u+p.n],lb=meta[5u+p.n];
+    uint len=operand==0u?la:lb,offset=operand==0u?0u:la;
+    if(jsrc<len)v=mont(src[offset+jsrc],meta[2]);
+   }else v=src[operand*p.n+address];
+  }
+  a[i]=v;
+ }
+ barrier();
+ uint span=1u;
+ for(uint h=0u;h<count;++h){
+  uint r=radix(h);span*=r;uint prev=span/r;
+  for(uint i=lane;i<R*B;i+=64u){
+   uint j=i/B,k=k0+i%B,l=j%span,off=(j/span)*span,sum=0u;
+   if(k<p.m){
+    uint fullK=l*p.m+k;
+    for(uint t=0u;t<r;++t){
+     uint q=(off+t*prev+l%prev)*B+i%B;
+     uint v=(h&1u)==0u?a[q]:b[q];
+     sum=addmod(sum,mont(v,roots[(t*fullK*(p.n/(p.m*span)))%p.n]));
+    }
+   }
+   if((h&1u)==0u)b[i]=sum;else a[i]=sum;
+  }
+  barrier();
+ }
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B;
+  if(k<p.m){
+   uint v=(count&1u)==0u?a[i]:b[i];
+   // Ordinary scale (1 forward, invN inverse) decodes Montgomery at final boundary.
+   dst[operand*p.n+base+j*p.m+k]=(p.flags&512u)!=0u?mont(v,meta[3]):v;
+  }
+ }
+}

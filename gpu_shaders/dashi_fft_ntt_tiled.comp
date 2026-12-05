@@ -31,7 +31,13 @@ void main(){
    uint address=base+j*p.m+k;
    if((p.flags&256u)!=0u){
     uint jsrc=meta[4u+address];
-    if((p.flags&2048u)!=0u){
+    if((p.flags&8192u)!=0u){
+     // Two forward spectra, each still Montgomery encoded.
+     v=mont(src[jsrc],src[p.n+jsrc]);
+    }else if((p.flags&16384u)!=0u){
+     uint q=meta[4u+p.n+jsrc];
+     if(q!=0xffffffffu)v=mont(src[q],meta[2]);
+    }else if((p.flags&2048u)!=0u){
      // Logical input shorter than binary transform; do not read unwritten padding.
      if(jsrc<meta[4u+p.n])v=mont(src[jsrc],meta[2]);
     }else{
@@ -66,7 +72,12 @@ void main(){
   if(k<p.m){
    uint v=(count&1u)==0u?a[i]:b[i];
    // Ordinary scale (1 forward, invN inverse) decodes Montgomery at final boundary.
-   dst[base+j*p.m+k]=(p.flags&512u)!=0u?mont(v,meta[3]):v;
+   uint address=base+j*p.m+k;
+   if((p.flags&32768u)!=0u){
+    uint q=meta[4u+p.n+address];
+    // v is Montgomery; kernel coefficient is ordinary. Product decodes.
+    if(q!=0xffffffffu)dst[q]=mont(v,meta[4u+2u*p.n+q]);
+   }else dst[address]=(p.flags&512u)!=0u?mont(v,meta[3]):v;
   }
  }
 }
