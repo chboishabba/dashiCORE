@@ -12,7 +12,7 @@ from gpu_vulkan_dispatcher import vk, HOST_VISIBLE_COHERENT, _write_buffer, _rea
 from gpu_common_methods import compile_shader,resolve_shader,resolve_spv
 
 class ResidentFourier:
-    def __init__(self,handles,plan,*,_metadata_owner=None):
+    def __init__(self,handles,plan,*,_metadata_owner=None,_device_bindings=None):
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
@@ -21,6 +21,18 @@ class ResidentFourier:
         self._loaded=False;self._ran=False;self._batch=False
         self._metadata_owner=_metadata_owner;self._borrowers=0;self._borrowed=False
         self._metadata={}
+        # Private trusted graph bindings: (stage,binding) -> (owner,buffer index,byte range).
+        # Only explicit internal commands may submit these plans; normal upload/run_io refuses.
+        self._device_bindings=dict(_device_bindings or {})
+        self._device_owners=[]
+        for (stage,binding),(owner,index,nbytes) in self._device_bindings.items():
+            if (not 0<=stage<len(plan.ops) or not 0<=binding<4 or owner.h is not handles or
+                owner._closed or owner._pending or owner._poisoned or owner._batch or index not in (0,1) or
+                not 0<nbytes<=owner.p.capacity*owner.p.dtype.itemsize):
+                raise ValueError("invalid resident graph binding")
+            if owner not in self._device_owners:self._device_owners.append(owner)
+        if _metadata_owner is not None and self._device_bindings:raise ValueError("combined metadata/device borrowing unsupported")
+        for owner in self._device_owners:owner._borrowers+=1
         if _metadata_owner is not None:
             if (_metadata_owner.h is not handles or _metadata_owner.p is not plan or
                 _metadata_owner._closed or _metadata_owner._pending or _metadata_owner._poisoned or
@@ -68,6 +80,8 @@ class ResidentFourier:
     def _enqueue(self,commands):
         if self._pending or self._poisoned or self._closed:
             raise RuntimeError("resident plan cannot submit")
+        if any(o._closed or o._pending or o._poisoned or o._batch for o in self._device_owners):
+            raise RuntimeError("borrowed device owner unavailable")
         if not commands: raise ValueError("empty submission")
         vk.vkResetFences(self.d,1,[self.fence])
         self._pending=True
@@ -112,9 +126,9 @@ class ResidentFourier:
                 raise ValueError("fused LDS resource limit exceeded")
         if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta","spectral_successor") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
-        if any(op.kind=="fibre_project" for op in p.ops) and props.maxComputeSharedMemorySize<2304:
+        if any(op.kind in ("fibre_project","refine_tensor_project") for op in p.ops) and props.maxComputeSharedMemorySize<2304:
             raise ValueError("coarse fibre projection LDS limit")
-        if any(op.kind in ("fibre_consume","fibre_cached_consume","extension_project","extension_consume") for op in p.ops) and props.maxComputeSharedMemorySize<512:
+        if any(op.kind in ("fibre_consume","fibre_cached_consume","extension_project","extension_consume","refine_field_project") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("coarse fibre consumer LDS limit")
         if any(op.kind=="swar_phase" for op in p.ops) and props.maxComputeSharedMemorySize<2048:
             raise ValueError("SWAR phase pipeline LDS limit")
@@ -171,6 +185,10 @@ class ResidentFourier:
         for i,(op,ds) in enumerate(zip(p.ops,sets)):
             a=table(op.table);b=table(op.phase) if op.phase is not None else a
             infos=[(self.buffers[i%2][0],size),(self.buffers[(i+1)%2][0],size),a,b]
+            for j in range(4):
+                if (i,j) in self._device_bindings:
+                    owner,index,nbytes=self._device_bindings[i,j]
+                    infos[j]=(owner.buffers[index][0],nbytes)
             writes=[vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 dstSet=ds,dstBinding=j,descriptorCount=1,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=buf,offset=0,range=n)]) for j,(buf,n) in enumerate(infos)]
@@ -180,6 +198,10 @@ class ResidentFourier:
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT)
             vk.vkEndCommandBuffer(upload);self._submit(upload)
         self.compute=self._command();self._begin(self.compute)
+        if self._device_bindings:
+            self._barrier(self.compute,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT,
+                vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
         for op,ds in zip(p.ops,sets):
             vk.vkCmdBindPipeline(self.compute,vk.VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[op.kind])
             vk.vkCmdBindDescriptorSets(self.compute,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,[ds],0,None)
@@ -215,6 +237,7 @@ class ResidentFourier:
         vk.vkEndCommandBuffer(self.download_cmd)
 
     def upload(self,x):
+        if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
@@ -243,6 +266,7 @@ class ResidentFourier:
         return t
 
     def execute(self):
+        if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if not self._loaded or self._ran: raise RuntimeError("upload fresh input before execute")
         if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         t=0 if self.compute is None else self._submit(self.compute)
@@ -250,6 +274,7 @@ class ResidentFourier:
         return t
 
     def download(self):
+        if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if not self._ran or self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("no completed result")
         t=self._submit(self.download_cmd)
         return _read_buffer(self.d,self.io[1],(self.p.result_n,),self.p.dtype),t
@@ -261,6 +286,7 @@ class ResidentFourier:
         recording/submitting its commands again, or releasing any resources.
         Queue access is externally synchronized, as with the original owner.
         """
+        if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if self._pending or self._batch or self._poisoned or self._closed:
             raise RuntimeError("slot not available")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
@@ -317,6 +343,8 @@ class ResidentFourier:
         self._cleanup.clear();self._closed=True
         if self._borrowed:
             self._metadata_owner._borrowers-=1;self._borrowed=False
+        for owner in self._device_owners:owner._borrowers-=1
+        self._device_owners.clear()
 
 
 class FourierPipeline:
