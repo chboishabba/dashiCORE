@@ -112,6 +112,8 @@ class ResidentFourier:
                 raise ValueError("fused LDS resource limit exceeded")
         if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
+        if any(op.kind=="swar_phase" for op in p.ops) and props.maxComputeSharedMemorySize<2048:
+            raise ValueError("SWAR phase pipeline LDS limit")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)
         self.fence=self._own(vk.vkCreateFence(d,vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),None),vk.vkDestroyFence)
@@ -212,7 +214,7 @@ class ResidentFourier:
         if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
-        if self.p.modulus is not None and np.any(x>=self.p.modulus):
+        if self.p.modulus is not None and self.p.algorithm!="packed-dense-tensor" and np.any(x>=self.p.modulus):
             raise ValueError("noncanonical residue input")
         if self.p.algorithm=="rank20-selected-tensor":
             from gpu_dashi_rank20 import validate_rank20
@@ -223,6 +225,9 @@ class ResidentFourier:
         if self.p.algorithm=="geometric-selected-tensor":
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[1])
+        if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded"):
+            from gpu_dashi_c9_rank import validate_c9_rank
+            validate_c9_rank(x,self.p.ops[0].params[0])
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)
@@ -253,7 +258,7 @@ class ResidentFourier:
             raise RuntimeError("slot not available")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
-        if self.p.modulus is not None and np.any(x>=self.p.modulus):
+        if self.p.modulus is not None and self.p.algorithm!="packed-dense-tensor" and np.any(x>=self.p.modulus):
             raise ValueError("noncanonical residue input")
         if self.p.algorithm=="rank20-selected-tensor":
             from gpu_dashi_rank20 import validate_rank20
@@ -264,6 +269,9 @@ class ResidentFourier:
         if self.p.algorithm=="geometric-selected-tensor":
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[1])
+        if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded"):
+            from gpu_dashi_c9_rank import validate_c9_rank
+            validate_c9_rank(x,self.p.ops[0].params[0])
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)

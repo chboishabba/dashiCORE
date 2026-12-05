@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint ranks[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uvec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Masks { uvec2 masks[]; };
+layout(std430,set=0,binding=3) readonly buffer Decode { uint lut[]; };
+layout(push_constant) uniform Params { uint blocks; uint modulus; uint a; uint b; } p;
+// Original Pack5 decode; nine-trit input rank and signed SWAR.
+uvec2 decode9(uint rank){
+ uint lo=lut[rank%243u],hi=lut[rank/243u];
+ uint s=((lo&31u)|((hi&31u)<<5u))&511u;
+ return uvec2(s,((lo>>5u)|((hi>>5u)<<5u))&s);
+}
+int signedSum(uvec2 a,uint mask){
+ uint s=a.x&mask;return 2*bitCount(s&a.y)-bitCount(s);
+}
+ivec2 localPair(uvec2 a,uint m0,uint m1){
+ int c0=signedSum(a,m0),c1=signedSum(a,m1);
+ int c2=signedSum(a,511u)-c0-c1;
+ return ivec2(c0-c2,c1-c2);
+}
+
+uint canon(int x){return x<0?p.modulus-uint(-x):uint(x);}
+void main(){
+ uint i=gl_GlobalInvocationID.x;if(i>=p.blocks)return;
+ uint rank=(ranks[i>>1u]>>((i&1u)*15u))&32767u;uvec2 a=decode9(rank);
+ for(uint f=0u;f<9u;++f){
+  ivec2 v=localPair(a,masks[f].x,masks[f].y);
+  dst[9u*i+f]=uvec2(canon(v.x),canon(v.y));
+ }
+}

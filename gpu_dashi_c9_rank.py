@@ -59,3 +59,18 @@ def emulate_c9_rank(plan,x):
         b=np.array([0 if not (int(s)>>j&1) else (1 if int(p)>>j&1 else -1) for j in range(9)],dtype=np.int32)
         out.append(a@b)
     return np.asarray(out,dtype=np.int32).reshape(-1).view(np.uint32)
+
+def compile_c9_bounded(kernel,batch,workspace_limit=256<<20):
+    """Same literal C9 outputs, independent base19 chunks of 5 and 4.
+    Each coefficient in [-9,9]; 39 logical chunk bits, 2 u32 physical.
+    """
+    from dataclasses import replace
+    p=compile_c9_rank(kernel,batch,workspace_limit)
+    op=replace(p.ops[0],kind="c9_rank_bounded",n=2*batch)
+    return replace(p,ops=(op,),algorithm="c9-rank-bounded",output_n=2*batch)
+
+def unpack_bounded_result(words,batch):
+    if words.dtype!=np.uint32 or words.shape!=(2*batch,):raise ValueError("bounded output layout")
+    if np.any(words[:batch]>=19**5) or np.any(words[batch:]>=19**4):raise ValueError("unused output rank")
+    return np.concatenate([(words[:batch,None]//np.array([19**j for j in range(5)],dtype=np.uint32)%19),
+                           (words[batch:,None]//np.array([19**j for j in range(4)],dtype=np.uint32)%19)],axis=1).astype(np.int32)-9

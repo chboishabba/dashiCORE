@@ -155,6 +155,15 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="swar_phase":
+        blocks,k,chunk,groups=op.params
+        return ((k+3)//4)*groups
+    if op.kind=="swar_phase_reduce":
+        return op.params[0]
+    if op.kind=="packed_tensor_first":
+        return (op.params[0]+63)//64
+    if op.kind=="c9_rank_bounded":
+        return (op.params[0]+63)//64
     if op.kind=="c9_rank":
         return (op.params[0]+63)//64
     if op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta"):
