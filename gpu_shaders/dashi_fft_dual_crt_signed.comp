@@ -24,8 +24,8 @@ void main(){
  uint d=b>=a?b-a:b+p1-a;uint h,l,c;
  umulExtended(p0,mont(d,meta[1]),h,l);
  l=uaddCarry(l,a,c);h+=c;
- uvec2 z=uvec2(l,h),modulus=uvec2(meta[2],meta[3]),half=uvec2(meta[4],meta[5]);
- bool neg=gt(z,half);uvec2 magnitude=neg?sub(modulus,z):z;
+ uvec2 z=uvec2(l,h),modulus=uvec2(meta[2],meta[3]),halfMod=uvec2(meta[4],meta[5]);
+ bool neg=gt(z,halfMod);uvec2 magnitude=neg?sub(modulus,z):z;
  if(gt(magnitude,uvec2(pc.boundLo,pc.boundHi)))refused|=4u;
  uvec2 outv=neg?negate(magnitude):magnitude;
  coefficient[k]=uvec4(outv,refused,0u);
