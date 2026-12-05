@@ -35,6 +35,7 @@ class VulkanDispatchConfig:
     device_index: int = 0
     queue_family_index: Optional[int] = None
     memory_mode: str = "host_visible"  # "host_visible" (zero-copy) or "device_local" (staged, VRAM-resident)
+    shader_float64: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class VulkanHandles:
     allocator: Optional[object] = None
     owns_device: bool = True
     owns_instance: bool = True
+    shader_float64_enabled: bool = False
 
     def create_buffer(self, size: int, usage: int, required_flags: int):
         return _create_buffer(self.device, self.mem_props, size, usage, required_flags)
@@ -103,7 +105,7 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
         raise RuntimeError("No Vulkan physical devices found")
     physical_device = physical_devices[cfg.device_index]
     queue_family_index = _pick_compute_queue_family(physical_device, cfg.queue_family_index)
-    device, queue = _create_device_and_queue(physical_device, queue_family_index)
+    device, queue = _create_device_and_queue(physical_device, queue_family_index, cfg.shader_float64)
     mem_props = vk.vkGetPhysicalDeviceMemoryProperties(physical_device)
     return VulkanHandles(
         instance=instance,
@@ -112,6 +114,7 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
         queue=queue,
         queue_family_index=queue_family_index,
         mem_props=mem_props,
+        shader_float64_enabled=cfg.shader_float64,
     )
 
 
@@ -198,7 +201,9 @@ def _ptr_to_int(ptr) -> int:
             raise TypeError("Cannot convert mapped pointer to address")
 
 
-def _create_device_and_queue(physical_device, queue_family_index: int):
+def _create_device_and_queue(physical_device, queue_family_index: int, shader_float64: bool = False):
+    if shader_float64 and not vk.vkGetPhysicalDeviceFeatures(physical_device).shaderFloat64:
+        raise RuntimeError("shaderFloat64 not supported")
     priorities = [1.0]
     queue_info = vk.VkDeviceQueueCreateInfo(
         sType=vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -210,7 +215,7 @@ def _create_device_and_queue(physical_device, queue_family_index: int):
         sType=vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         queueCreateInfoCount=1,
         pQueueCreateInfos=[queue_info],
-        pEnabledFeatures=vk.VkPhysicalDeviceFeatures(),
+        pEnabledFeatures=vk.VkPhysicalDeviceFeatures(shaderFloat64=shader_float64),
     )
     device = vk.vkCreateDevice(physical_device, device_info, None)
     queue = vk.vkGetDeviceQueue(device, queue_family_index, 0)

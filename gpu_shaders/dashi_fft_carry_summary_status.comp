@@ -1,0 +1,16 @@
+#version 450
+// Original Paper9 limb_carry_scan_u32.comp, commit b5c35d7043b6ad689f2f89865aa841b36c1c1d4a, blob 99ecc31119afa7919f701bd3d6cf726e17532d02.
+// Only refusal-bit product and descriptor routing transported.
+// Inclusive ordered prefix composition, ping-pong buffers; every
+// dispatch doubles the represented interval. Not a commutative sum.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer In { uvec4 old[]; };
+layout(std430,set=0,binding=1) writeonly buffer Out { uvec4 next[]; };
+layout(push_constant) uniform PC { uint n; uint stride; } pc;
+void main(){
+ uint i=gl_GlobalInvocationID.x;if(i>=pc.n)return;
+ uvec4 f=old[i];if(i<pc.stride){next[i]=f;return;}
+ uvec4 g=old[i-pc.stride];
+ uint bad=(f.y|g.y)&0x80000000u;
+ next[i]=uvec4(f.x,(f[1u+(g.y&3u)]&3u)|bad,f[1u+g.z]&3u,f[1u+g.w]&3u);
+}

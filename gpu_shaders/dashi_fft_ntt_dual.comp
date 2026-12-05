@@ -1,0 +1,110 @@
+#version 450
+// Montgomery body transported from Paper9 limb_ntt_butterfly_u32.comp,
+// dashi_agda b5c35d7043b6ad689f2f89865aa841b36c1c1d4a,
+// blob 677e0de6be90f216b9c14b9b4141a4c737dc3921; only parameter addressing changed.
+// Admitted odd prime p<2^31, canonical residues; no shaderInt64.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Roots { uint roots[]; };
+layout(std430,set=0,binding=3) readonly buffer Metadata { uint meta[]; };
+layout(push_constant) uniform Params { uint n; uint m; uint packed; uint flags; } p;
+shared uint a[256];
+shared uint b[256];
+uint fieldBase;
+uint mont(uint x,uint y){
+ uint hi,lo,qhi,qlo,c;
+ umulExtended(x,y,hi,lo);uint q=lo*meta[fieldBase+1u];
+ umulExtended(q,meta[fieldBase],qhi,qlo);uint zero=uaddCarry(lo,qlo,c);
+ uint t=hi+qhi+c;return t>=meta[fieldBase]?t-meta[fieldBase]:t;
+}
+uint addmod(uint x,uint y){uint z=x+y;return z>=meta[fieldBase]?z-meta[fieldBase]:z;}
+uint submod(uint x,uint y){return x>=y?x-y:x+meta[fieldBase]-y;}
+uint radix(uint h){return 1u+((p.packed>>(4u*h))&15u);}
+void main(){
+ uint count=p.flags&7u,R=1u;
+ for(uint h=0u;h<count;++h)R*=radix(h);
+ uint B=min(p.m,256u/R),chunks=(p.m+B-1u)/B;
+ uint groups=(p.n/(p.m*R))*chunks;
+ uint laneGroup=gl_WorkGroupID.x/groups,gid=gl_WorkGroupID.x%groups;
+ bool inverse=(p.flags&65536u)!=0u;
+ uint field=inverse?laneGroup:laneGroup/2u,operand=laneGroup%2u;
+ fieldBase=4u*field;
+ uint base=(gid/chunks)*p.m*R,k0=(gid%chunks)*B;
+ uint lane=gl_LocalInvocationID.x;
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B,v=0u;
+  if(k<p.m){
+   uint address=base+j*p.m+k;
+   if((p.flags&256u)!=0u){
+    uint jsrc=meta[8u+address];
+    if(inverse)v=mont(src[2u*field*p.n+jsrc],src[(2u*field+1u)*p.n+jsrc]);
+    else{
+     uint la=meta[8u+p.n],lb=meta[9u+p.n];
+     uint len=operand==0u?la:lb,offset=operand==0u?0u:la;
+     if(jsrc<len){
+      int x=int(src[offset+jsrc]);
+      uint canonical=x<0?meta[fieldBase]-uint(-x):uint(x);
+      v=mont(canonical,meta[fieldBase+2u]);
+     }
+    }
+   }else v=src[laneGroup*p.n+address];
+  }
+  a[i]=v;
+ }
+ barrier();
+ uint span=1u;
+ for(uint h=0u;h<count;++h){
+  uint r=radix(h);span*=r;uint prev=span/r;
+  if((p.flags&131072u)==0u&&(r==2u||r==3u||r==4u)){
+   for(uint i=lane;i<(R/r)*B;i+=64u){
+    uint j=i/B,k=k0+i%B,off=(j/prev)*span+j%prev;
+    uint q0=off*B+i%B,q1=q0+prev*B,q2=q1+prev*B,q3=q2+prev*B;
+    uint e=((j%prev)*p.m+k)*(p.n/(p.m*span));
+    uint x0=0u,x1=0u,x2=0u,x3=0u;
+    if(k<p.m){
+     x0=(h&1u)==0u?a[q0]:b[q0];x1=(h&1u)==0u?a[q1]:b[q1];
+     if(r>=3u)x2=(h&1u)==0u?a[q2]:b[q2];
+     if(r==4u)x3=(h&1u)==0u?a[q3]:b[q3];
+     if(e!=0u){
+      x1=mont(x1,roots[field*p.n+e]);
+      if(r>=3u)x2=mont(x2,roots[field*p.n+2u*e]);
+      if(r==4u)x3=mont(x3,roots[field*p.n+3u*e]);
+     }
+    }
+    uint y0,y1,y2=0u,y3=0u;
+    if(r==2u){y0=addmod(x0,x1);y1=submod(x0,x1);}
+    else if(r==3u){
+     uint t=mont(submod(x1,x2),roots[field*p.n+p.n/3u]);
+     y0=addmod(x0,addmod(x1,x2));y1=addmod(submod(x0,x2),t);y2=submod(submod(x0,x1),t);
+    }else{
+     uint s=addmod(x0,x2),t=submod(x0,x2),u=addmod(x1,x3);
+     uint v=mont(submod(x1,x3),roots[field*p.n+p.n/4u]);
+     y0=addmod(s,u);y1=addmod(t,v);y2=submod(s,u);y3=submod(t,v);
+    }
+    if((h&1u)==0u){b[q0]=y0;b[q1]=y1;if(r>=3u)b[q2]=y2;if(r==4u)b[q3]=y3;}
+    else{a[q0]=y0;a[q1]=y1;if(r>=3u)a[q2]=y2;if(r==4u)a[q3]=y3;}
+   }
+  }else for(uint i=lane;i<R*B;i+=64u){
+   uint j=i/B,k=k0+i%B,l=j%span,off=(j/span)*span,sum=0u;
+   if(k<p.m){
+    uint fullK=l*p.m+k;
+    for(uint t=0u;t<r;++t){
+     uint q=(off+t*prev+l%prev)*B+i%B;
+     uint v=(h&1u)==0u?a[q]:b[q];
+     sum=addmod(sum,mont(v,roots[field*p.n+(t*fullK*(p.n/(p.m*span)))%p.n]));
+    }
+   }
+   if((h&1u)==0u)b[i]=sum;else a[i]=sum;
+  }
+  barrier();
+ }
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B;
+  if(k<p.m){
+   uint v=(count&1u)==0u?a[i]:b[i];
+   // Ordinary scale (1 forward, invN inverse) decodes Montgomery at final boundary.
+   dst[laneGroup*p.n+base+j*p.m+k]=(p.flags&512u)!=0u?mont(v,meta[fieldBase+3u]):v;
+  }
+ }
+}

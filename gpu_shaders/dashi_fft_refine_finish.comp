@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Meta { uint meta[]; };
+layout(std430,set=0,binding=3) readonly buffer Parent { uint parent[]; };
+layout(push_constant) uniform Params { uint Q;uint parts;uint lanes;uint modulus; } p;
+uint add(uint a,uint b){uint v=a+b;return p.modulus!=0u&&v>=p.modulus?v-p.modulus:v;}
+uint sub(uint a,uint b){return p.modulus!=0u&&a<b?a+p.modulus-b:a-b;}
+uint joined(uint y,uint lane){uint v=0u;for(uint j=0u;j<p.parts;++j)v=add(v,src[(meta[p.Q+y]*p.parts+j)*p.lanes+lane]);return v;}
+void main(){
+ uint i=gl_GlobalInvocationID.x;if(i>=p.Q*p.lanes)return;
+ uint y=i/p.lanes,lane=i%p.lanes;
+ if(meta[p.Q+y]!=0xffffffffu){dst[i]=joined(y,lane);return;}
+ uint par=meta[y],off=2u*p.Q,first=meta[off+par],end=meta[off+par+1u];
+ // number of parents = Q/(uniform child count)
+ uint parents=p.Q/(end-first),base=off+parents+1u;
+ uint v=parent[par*p.lanes+lane];
+ for(uint j=first;j+1u<end;++j)v=sub(v,joined(meta[base+j],lane));
+ dst[i]=v;
+}

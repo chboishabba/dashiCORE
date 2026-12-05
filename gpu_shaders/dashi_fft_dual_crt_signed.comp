@@ -1,0 +1,32 @@
+#version 450
+// Paper9 exact two-prime CRT, centered signed coefficient receiver.
+// No shaderInt64. Fourth word reserved; refusal per output including padding.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Residues { uint x[]; };
+layout(std430,set=0,binding=1) writeonly buffer Out { uvec4 coefficient[]; };
+layout(std430,set=0,binding=2) readonly buffer Metadata { uint meta[]; };
+layout(push_constant) uniform PC { uint n;uint coeff;uint boundLo;uint boundHi; } pc;
+const uint p0=998244353u,p1=1004535809u;
+uint mont(uint a,uint b){
+ uint hi,lo,qhi,qlo,c;
+ umulExtended(a,b,hi,lo);uint q=lo*meta[0];
+ umulExtended(q,p1,qhi,qlo);uint zero=uaddCarry(lo,qlo,c);
+ uint v=hi+qhi+c;return v>=p1?v-p1:v;
+}
+bool gt(uvec2 a,uvec2 b){return a.y>b.y||(a.y==b.y&&a.x>b.x);}
+uvec2 sub(uvec2 a,uvec2 b){uint borrow;uint lo=usubBorrow(a.x,b.x,borrow);return uvec2(lo,a.y-b.y-borrow);}
+uvec2 negate(uvec2 a){uint carry;uint lo=uaddCarry(~a.x,1u,carry);return uvec2(lo,~a.y+carry);}
+void main(){
+ uint k=gl_GlobalInvocationID.x;if(k>=pc.n)return;
+ uint a=x[k],b=x[pc.n+k],refused=0u;
+ if(a>=p0||b>=p1){coefficient[k]=uvec4(0u,0u,1u,0u);return;}
+ if(k>=pc.coeff){coefficient[k]=uvec4(0u,0u,(a!=0u||b!=0u)?2u:0u,0u);return;}
+ uint d=b>=a?b-a:b+p1-a;uint h,l,c;
+ umulExtended(p0,mont(d,meta[1]),h,l);
+ l=uaddCarry(l,a,c);h+=c;
+ uvec2 z=uvec2(l,h),modulus=uvec2(meta[2],meta[3]),halfMod=uvec2(meta[4],meta[5]);
+ bool neg=gt(z,halfMod);uvec2 magnitude=neg?sub(modulus,z):z;
+ if(gt(magnitude,uvec2(pc.boundLo,pc.boundHi)))refused|=4u;
+ uvec2 outv=neg?negate(magnitude):magnitude;
+ coefficient[k]=uvec4(outv,refused,0u);
+}

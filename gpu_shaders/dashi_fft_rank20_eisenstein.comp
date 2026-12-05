@@ -1,0 +1,43 @@
+#version 450
+// Four exact Pack5 ranks per uint32: 20 trits in 32 bits.
+// Tensor character masks, not a cyclic Nth-root transform.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint words[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Phases { uint phases[]; };
+layout(std430,set=0,binding=3) readonly buffer Decode { uint decodeTable[]; };
+layout(push_constant) uniform Params { uint wordsN; uint n; uint count; uint reserved; } p;
+shared ivec2 sum[64];
+int signedSum(uint s,uint positive,uint mask){
+ uint active=s&mask;
+ return 2*bitCount(active&positive)-bitCount(active);
+}
+uvec2 unpack20(uint v){
+ uint s=0u,pos=0u;
+ for(uint j=0u;j<4u;++j){
+  uint entry=decodeTable[(v>>(8u*j))&255u];
+  s|=(entry&31u)<<(5u*j);
+  pos|=(entry>>5u)<<(5u*j);
+ }
+ return uvec2(s,pos);
+}
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ ivec2 accum=ivec2(0);
+ for(uint i=lane;i<p.wordsN;i+=64u){
+  uint remaining=p.n-20u*i;
+  uint valid=(1u<<min(20u,remaining))-1u;
+  uvec2 a=unpack20(words[i]),q=unpack20(phases[k*p.wordsN+i]);
+  uint s=a.x&valid,pos=a.y&s;
+  uint m0=q.x&~q.y&valid,m1=~q.x&valid;
+  int c0=signedSum(s,pos,m0),c1=signedSum(s,pos,m1);
+  int c2=signedSum(s,pos,valid)-c0-c1;
+  accum+=ivec2(c0-c2,c1-c2);
+ }
+ sum[lane]=accum;barrier();
+ for(uint step=32u;step>0u;step>>=1u){
+  if(lane<step)sum[lane]+=sum[lane+step];
+  barrier();
+ }
+ if(lane==0u)dst[k]=sum[0];
+}

@@ -1,0 +1,26 @@
+#version 450
+// Two independent nine-trit ranks in each uint32 (30 valid bits).
+// Original Pack5 LUT and SWAR sign correlation. No modulus or NTT.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint ranks[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Decode { uint lut[]; };
+layout(std430,set=0,binding=3) readonly buffer Kernel { uvec2 masks[]; };
+layout(push_constant) uniform Params { uint batch; uint a; uint b; uint c; } p;
+void main(){
+ uint i=gl_GlobalInvocationID.x;if(i>=p.batch)return;
+ uint rank=(ranks[i>>1u]>>((i&1u)*15u))&32767u;
+ uint lo=lut[rank%243u],hi=lut[rank/243u];
+ uint s=((lo&31u)|((hi&31u)<<5u))&511u;
+ uint pos=((lo>>5u)|((hi>>5u)<<5u))&s;
+ uint loRank=0u,hiRank=0u,place=1u;
+ for(uint k=0u;k<9u;++k){
+  if(k==5u)place=1u;
+  uvec2 m=masks[k];uint live=s&m.x;
+  uint opposite=(pos^m.y)&live;
+  uint v=uint(bitCount(live)-2*bitCount(opposite)+9);
+  if(k<5u)loRank+=place*v;else hiRank+=place*v;
+  place*=19u;
+ }
+ dst[i]=loRank;dst[p.batch+i]=hiRank;
+}

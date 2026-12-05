@@ -1,0 +1,79 @@
+#version 450
+// Original Montgomery tile geometry, variable-length shell jobs.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Roots { uint roots[]; };
+layout(std430,set=0,binding=3) readonly buffer Metadata { uint meta[]; };
+layout(push_constant) uniform Params { uint offset;uint jobs;uint groups;uint inverse; } p;
+shared uint a[256];shared uint b[256];
+uint mont(uint x,uint y){
+ uint hi,lo,qhi,qlo,c;umulExtended(x,y,hi,lo);uint q=lo*meta[1];
+ umulExtended(q,meta[0],qhi,qlo);uint z=uaddCarry(lo,qlo,c);
+ uint v=hi+qhi+c;return v>=meta[0]?v-meta[0]:v;
+}
+uint addmod(uint x,uint y){uint z=x+y;return z>=meta[0]?z-meta[0]:z;}
+uint submod(uint x,uint y){return x>=y?x-y:x+meta[0]-y;}
+void main(){
+ uint gid=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,d=p.offset,prior=0u;
+ for(uint j=0u;j<p.jobs;++j){if(gid<meta[d])break;prior=meta[d];d+=13u;}
+ uint g=meta[d+1u],L=meta[d+2u],m=meta[d+3u],packed=meta[d+4u],flags=meta[d+5u];
+ uint ro=meta[d+6u],go=meta[d+7u],fo=meta[d+8u],io=meta[d+9u],shell=meta[d+10u],C=meta[d+11u],scale=meta[d+12u];
+ uint laneGroup=(gid-prior)/g,tile=(gid-prior)%g;
+ bool iv=p.inverse!=0u;
+ uint start=(iv?io:fo)+laneGroup*L;
+ if((flags&1024u)!=0u){uint i=tile*64u+lane;if(i<L)dst[start+i]=src[start+i];return;}
+ uint count=flags&7u,R=1u;
+ for(uint h=0u;h<count;++h)R*=1u+((packed>>(4u*h))&15u);
+ uint B=min(m,256u/R),chunks=(m+B-1u)/B;
+ uint base=(tile/chunks)*m*R,k0=(tile%chunks)*B;
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B,v=0u;
+  if(k<m){
+   uint address=base+j*m+k;
+   if((flags&256u)!=0u){
+    uint q=meta[go+address];
+    if(iv)v=mont(src[fo+laneGroup*L+q],src[fo+(C+laneGroup)*L+q]);
+    else if(shell==0u)v=mont(src[(laneGroup/C)*meta[3]],meta[2]);
+    else if(q<shell){
+     uint o=laneGroup/C*meta[3],c=laneGroup%C;
+     uint u=src[o+shell+q],w=src[o+2u*shell+q];
+     v=mont(c==0u?u:c==1u?w:addmod(u,w),meta[2]);
+    }
+   }else v=src[start+address];
+  }
+  a[i]=v;
+ }
+ barrier();
+ uint span=1u;
+ for(uint h=0u;h<count;++h){
+  uint r=1u+((packed>>(4u*h))&15u);span*=r;uint prev=span/r;
+  if((flags&131072u)==0u&&(r==2u||r==3u||r==4u)){
+   for(uint i=lane;i<(R/r)*B;i+=64u){
+    uint j=i/B,k=k0+i%B,off=(j/prev)*span+j%prev,q0=off*B+i%B,q1=q0+prev*B,q2=q1+prev*B,q3=q2+prev*B;
+    uint e=((j%prev)*m+k)*(L/(m*span)),x0=0u,x1=0u,x2=0u,x3=0u;
+    if(k<m){
+     x0=(h&1u)==0u?a[q0]:b[q0];x1=(h&1u)==0u?a[q1]:b[q1];
+     if(r>=3u)x2=(h&1u)==0u?a[q2]:b[q2];if(r==4u)x3=(h&1u)==0u?a[q3]:b[q3];
+     if(e!=0u){x1=mont(x1,roots[ro+e]);if(r>=3u)x2=mont(x2,roots[ro+2u*e]);if(r==4u)x3=mont(x3,roots[ro+3u*e]);}
+    }
+    uint y0,y1,y2=0u,y3=0u;
+    if(r==2u){y0=addmod(x0,x1);y1=submod(x0,x1);}
+    else if(r==3u){uint t=mont(submod(x1,x2),roots[ro+L/3u]);y0=addmod(x0,addmod(x1,x2));y1=addmod(submod(x0,x2),t);y2=submod(submod(x0,x1),t);}
+    else{uint s=addmod(x0,x2),t=submod(x0,x2),u=addmod(x1,x3),v=mont(submod(x1,x3),roots[ro+L/4u]);y0=addmod(s,u);y1=addmod(t,v);y2=submod(s,u);y3=submod(t,v);}
+    if((h&1u)==0u){b[q0]=y0;b[q1]=y1;if(r>=3u)b[q2]=y2;if(r==4u)b[q3]=y3;}
+    else{a[q0]=y0;a[q1]=y1;if(r>=3u)a[q2]=y2;if(r==4u)a[q3]=y3;}
+   }
+  }else for(uint i=lane;i<R*B;i+=64u){
+   uint j=i/B,k=k0+i%B,l=j%span,off=j/span*span,v=0u;
+   if(k<m)for(uint t=0u;t<r;++t){uint q=(off+t*prev+l%prev)*B+i%B;
+    v=addmod(v,mont((h&1u)==0u?a[q]:b[q],roots[ro+t*(l*m+k)*(L/(m*span))%L]));}
+   if((h&1u)==0u)b[i]=v;else a[i]=v;
+  }
+  barrier();
+ }
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B;
+  if(k<m){uint v=(count&1u)==0u?a[i]:b[i];dst[start+base+j*m+k]=(flags&512u)!=0u?mont(v,scale):v;}
+ }
+}
