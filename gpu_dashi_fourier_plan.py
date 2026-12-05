@@ -33,7 +33,8 @@ class NativePlan:
         return max([self.n]+[op.n for op in self.ops])
     @property
     def metadata_bytes(self):
-        return sum(op.table.nbytes+(0 if op.phase is None else op.phase.nbytes) for op in self.ops)
+        tables={id(a):a for op in self.ops for a in (op.table,op.phase) if a is not None}
+        return sum(a.nbytes for a in tables.values())
 
 def readonly(a):
     a=np.ascontiguousarray(a)

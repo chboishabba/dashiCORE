@@ -593,9 +593,14 @@ class VkFFTExecutor:
         )
         fence_info = vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
         fence = vk.vkCreateFence(self.handles.device, fence_info, None)  # type: ignore[arg-type]
-        vk.vkQueueSubmit(self.handles.queue, 1, [submit_info], fence)  # type: ignore[arg-type]
-        vk.vkWaitForFences(self.handles.device, 1, [fence], vk.VK_TRUE, 0xFFFFFFFFFFFFFFFF)  # type: ignore[arg-type]
-        vk.vkDestroyFence(self.handles.device, fence, None)  # type: ignore[arg-type]
+        try:
+            vk.vkQueueSubmit(self.handles.queue, 1, [submit_info], fence)
+            vk.vkWaitForFences(self.handles.device, 1, [fence], vk.VK_TRUE, 90_000_000_000 if self.strict else 0xFFFFFFFFFFFFFFFF)
+        except BaseException:
+            if self.strict: self._strict_poisoned = True
+            raise  # uncertain retirement: do not destroy fence or free cmd
+        vk.vkDestroyFence(self.handles.device, fence, None)
+        vk.vkFreeCommandBuffers(self.handles.device, self._command_pool, 1, [cmd])
 
     def _destroy_plan_buffers(self, ctx: _PlanCtx) -> None:
         if ctx.backend != "vulkan":
