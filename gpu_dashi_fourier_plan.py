@@ -46,8 +46,10 @@ def readonly(a):
     a.setflags(write=False)
     return a
 
-def rust_schedule(binary,n,inverse):
-    result=subprocess.run([str(binary),str(n),"inverse" if inverse else "forward"],
+def rust_schedule(binary,n,inverse,radices=None):
+    args=[str(binary),str(n),"inverse" if inverse else "forward"]
+    if radices is not None:args.append(",".join(map(str,radices)))
+    result=subprocess.run(args,
                           check=True,capture_output=True,text=True,timeout=90)
     return json.loads(result.stdout)
 
