@@ -112,6 +112,10 @@ class ResidentFourier:
                 raise ValueError("fused LDS resource limit exceeded")
         if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta","spectral_successor") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
+        if any(op.kind=="fibre_project" for op in p.ops) and props.maxComputeSharedMemorySize<2304:
+            raise ValueError("coarse fibre projection LDS limit")
+        if any(op.kind=="fibre_consume" for op in p.ops) and props.maxComputeSharedMemorySize<512:
+            raise ValueError("coarse fibre consumer LDS limit")
         if any(op.kind=="swar_phase" for op in p.ops) and props.maxComputeSharedMemorySize<2048:
             raise ValueError("SWAR phase pipeline LDS limit")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
@@ -225,7 +229,7 @@ class ResidentFourier:
         if self.p.algorithm=="geometric-selected-tensor":
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[1])
-        if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded"):
+        if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded","coarse-fine-mask"):
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[0])
         if self.p.algorithm=="spectral-delta":
@@ -272,7 +276,7 @@ class ResidentFourier:
         if self.p.algorithm=="geometric-selected-tensor":
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[1])
-        if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded"):
+        if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded","coarse-fine-mask"):
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[0])
         if self.p.algorithm=="spectral-delta":
