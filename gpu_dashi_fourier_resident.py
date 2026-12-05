@@ -217,6 +217,8 @@ class ResidentFourier:
         if self.p.algorithm=="rank20-selected-tensor":
             from gpu_dashi_rank20 import validate_rank20
             validate_rank20(x)
+        if self.p.algorithm=="c9-rank15-batch" and np.any(x>=19683):
+            raise ValueError("unused C9 rank")
         _write_buffer(self.d,self.io[1],x)
         t=self._submit(self.upload_cmd);self._loaded=True;self._ran=False
         return t
@@ -249,6 +251,8 @@ class ResidentFourier:
         if self.p.algorithm=="rank20-selected-tensor":
             from gpu_dashi_rank20 import validate_rank20
             validate_rank20(x)
+        if self.p.algorithm=="c9-rank15-batch" and np.any(x>=19683):
+            raise ValueError("unused C9 rank")
         _write_buffer(self.d,self.io[1],x)
         self._loaded=False;self._ran=False;self._batch=True
         commands=[self.upload_cmd]

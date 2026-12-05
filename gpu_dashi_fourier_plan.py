@@ -155,6 +155,8 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="c9_rank":
+        return (op.params[0]+63)//64
     if op.kind in ("packed_eisenstein","rank20_eisenstein"):
         return op.params[2]
     if op.kind in ("tiled","ntt_tiled","eisenstein_tiled"):
