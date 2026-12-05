@@ -110,7 +110,7 @@ class ResidentFourier:
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
-        if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein") for op in p.ops) and props.maxComputeSharedMemorySize<512:
+        if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)
@@ -223,6 +223,9 @@ class ResidentFourier:
         if self.p.algorithm=="geometric-selected-tensor":
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[1])
+        if self.p.algorithm=="spectral-delta":
+            from gpu_dashi_spectral_delta import validate_delta_words
+            validate_delta_words(self.p,x)
         _write_buffer(self.d,self.io[1],x)
         t=self._submit(self.upload_cmd);self._loaded=True;self._ran=False
         return t
@@ -261,6 +264,9 @@ class ResidentFourier:
         if self.p.algorithm=="geometric-selected-tensor":
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[1])
+        if self.p.algorithm=="spectral-delta":
+            from gpu_dashi_spectral_delta import validate_delta_words
+            validate_delta_words(self.p,x)
         _write_buffer(self.d,self.io[1],x)
         self._loaded=False;self._ran=False;self._batch=True
         commands=[self.upload_cmd]
