@@ -157,6 +157,12 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="dual_crt_group":
+        return (op.params[0]//2+63)//64
+    if op.kind=="dual_crt_signed":
+        return (op.params[0]+63)//64
+    if op.kind=="ntt_dual":
+        return (2 if op.params[3]&65536 else 4)*tiled_geometry(op)[3]
     if op.kind=="batch_tiled":
         return (op.n//op.params[0])*tiled_geometry(op)[3]
     if op.kind=="swar_phase":

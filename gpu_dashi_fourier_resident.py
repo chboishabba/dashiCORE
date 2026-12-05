@@ -106,7 +106,7 @@ class ResidentFourier:
             groups=dispatch_groups(op)
             if groups>props.maxComputeWorkGroupCount[0]:
                 raise ValueError("plan dispatch count exceeds device limit")
-        if any(op.kind in ("fused","tiled","batch_tiled","ntt_tiled","ntt_two_forward","eisenstein_tiled") for op in p.ops):
+        if any(op.kind in ("fused","tiled","batch_tiled","ntt_tiled","ntt_two_forward","ntt_dual","eisenstein_tiled") for op in p.ops):
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
@@ -231,6 +231,9 @@ class ResidentFourier:
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)
+        if self.p.algorithm in ("dual-signed-product","dual-limb-product"):
+            from gpu_dashi_dual_product import validate_dual_input
+            validate_dual_input(self.p,x)
         _write_buffer(self.d,self.io[1],x)
         t=self._submit(self.upload_cmd);self._loaded=True;self._ran=False
         return t
@@ -275,6 +278,9 @@ class ResidentFourier:
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)
+        if self.p.algorithm in ("dual-signed-product","dual-limb-product"):
+            from gpu_dashi_dual_product import validate_dual_input
+            validate_dual_input(self.p,x)
         _write_buffer(self.d,self.io[1],x)
         self._loaded=False;self._ran=False;self._batch=True
         commands=[self.upload_cmd]
