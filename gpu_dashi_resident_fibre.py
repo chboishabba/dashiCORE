@@ -14,7 +14,7 @@ class ResidentFibreCache:
     def __init__(self,handles,depth,source,high=(0,),capacity=256,workspace_limit=256<<20):
         if not isinstance(capacity,int) or not 1<=capacity<=65535:raise ValueError("edit capacity")
         self.cache=FibreCache(depth,source,high);self.handles=handles;self.capacity=capacity;self.limit=workspace_limit;self.failed=False
-        self.r=self._seed(self.cache._coarse)
+        self.r=self._seed(self.cache._coarse);self._query=None;self._query_key=None
     def _seed(self,coarse):
         size=coarse.size;cap=self.capacity
         op=Op("fibre_edit",size,(size,cap,0,0),readonly(np.array([0],dtype=np.uint32)))
@@ -58,6 +58,7 @@ class ResidentFibreCache:
         f,a=self.cache.refined(high)
         if f==self.cache.fibre:return
         # CPU exact split and explicit seed; not device-only refinement.
+        if self._query is not None:self._query.close();self._query=None;self._query_key=None
         new=self._seed(a)
         self.r.close();self.r=new;self.cache.fibre=f;self.cache._coarse=a;self.cache.generation+=1
     def read(self):
@@ -65,4 +66,40 @@ class ResidentFibreCache:
         try:r._submit(r.read_cmd)
         except BaseException:self.failed=True;raise
         return _read_buffer(r.d,r.io[1],(self.cache._coarse.size,),np.dtype("uint32")).view(np.int32).reshape(-1,9)
-    def close(self):self.r.close()
+    def selected(self,indices):
+        """Native query from authoritative device cache, no host cache readback.
+        Reuse query owner across updates with same ordered consumer family.
+        Explicit device-to-device coarse copy is charged, not a dense source upload.
+        """
+        from gpu_dashi_swar_pipeline import low_masks,signed_digits
+        from gpu_dashi_rank20 import decode_table
+        ks=tuple(indices);self._available()
+        if not ks or len(ks)>65535 or any(not isinstance(k,(int,np.integer)) or not 0<=k<3**self.cache.depth for k in ks):raise ValueError("query")
+        key=(self.cache.fibre,ks)
+        if key!=self._query_key:
+            rows=[]
+            for k in ks:rows.extend((*low_masks(int(k)%9),*signed_digits(self.cache.fibre.coefficients(int(k)//9))))
+            Q=self.cache.fibre.q
+            op=Op("fibre_cached_consume",2*len(ks),(Q,len(ks),0,0),readonly(np.array(rows,dtype=np.uint32)),decode_table())
+            p=NativePlan(9*Q,np.dtype("uint32"),False,(op,),"cached-fibre-query",output_n=2*len(ks))
+            if 12*(p.capacity+self.r.p.capacity)+2*(p.metadata_bytes+self.r.p.metadata_bytes)>self.limit:raise ValueError("combined cache/query budget")
+            if self._query is not None:self._query.close();self._query=None;self._query_key=None
+            q=ResidentFourier(self.handles,p)
+            try:
+                tr=vk.VK_PIPELINE_STAGE_TRANSFER_BIT;cs=vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                tw=vk.VK_ACCESS_TRANSFER_WRITE_BIT;rr=vk.VK_ACCESS_TRANSFER_READ_BIT;sr=vk.VK_ACCESS_SHADER_READ_BIT;sw=vk.VK_ACCESS_SHADER_WRITE_BIT
+                q.seed_cmd=q._command();q._begin(q.seed_cmd)
+                q._barrier(q.seed_cmd,tr|cs,tr,tw|rr|sr|sw,tw|rr)
+                q._copy(q.seed_cmd,self.r.buffers[0][0],q.buffers[0][0],4*p.n)
+                q._barrier(q.seed_cmd,tr,cs,tw,sr);vk.vkEndCommandBuffer(q.seed_cmd)
+            except BaseException:
+                if not q._pending:q.close()
+                raise
+            self._query=q;self._query_key=key
+        q=self._query
+        try:q._enqueue([q.seed_cmd,q.compute,q.download_cmd]);q._retire()
+        except BaseException:self.failed=True;raise
+        return _read_buffer(q.d,q.io[1],(q.p.result_n,),np.dtype("uint32")).view(np.int32).reshape(-1,2)
+    def close(self):
+        if self._query is not None:self._query.close()
+        self.r.close()
