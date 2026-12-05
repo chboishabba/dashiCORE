@@ -62,17 +62,34 @@ def phase_table(n,sign,dtype):
     k=np.arange(n,dtype=np.float64)
     return readonly(np.exp(sign*2j*np.pi*k/n).astype(dtype))
 
+def validate_schedule(n,inverse,manifest):
+    """Check the literal mixed-radix DFS chart, not merely a permutation."""
+    if not isinstance(n,int) or not 1<=n<=MAX_N:raise ValueError("transform length")
+    raw=np.asarray(manifest["gather"])
+    if raw.shape!=(n,) or not np.issubdtype(raw.dtype,np.integer) or np.any(raw<0) or np.any(raw>=n):
+        raise ValueError("invalid gather range")
+    stages=tuple(tuple(s) for s in manifest["stages"])
+    rem=np.arange(n,dtype=np.uint32);expected=np.zeros(n,dtype=np.uint32);span=1
+    for stage in stages:
+        if len(stage)!=4 or any(not isinstance(v,(int,np.integer)) for v in stage):
+            raise ValueError("invalid stage word")
+        nn,ss,r,norm=map(int,stage)
+        if nn!=n or not 2<=r<=16 or ss!=span*r or n%ss or norm!=int(inverse and ss==n):
+            raise ValueError("invalid stage chain")
+        expected=expected*r+rem%r;rem//=r;span=ss
+    if span!=n or not np.array_equal(raw,expected):
+        raise ValueError("gather is not the original mixed-radix chart")
+    return readonly(expected),stages
+
 def ct(n,inverse,dtype,schedule):
     if n==1: return ()
     manifest=schedule(n,inverse)
-    idx=np.asarray(manifest["gather"],dtype=np.uint32)
-    if idx.shape!=(n,) or not np.array_equal(np.sort(idx),np.arange(n)):
-        raise ValueError("invalid Rust gather")
+    idx,stages=validate_schedule(n,inverse,manifest)
     roots=phase_table(n,1 if inverse else -1,dtype)
     idx=readonly(idx)
     ops=[]
     span=1
-    for nn,ss,r,norm in manifest["stages"]:
+    for nn,ss,r,norm in stages:
         if nn!=n or not 2<=r<=16 or ss!=span*r or n%ss or norm!=int(inverse and ss==n):
             raise ValueError("invalid Rust stage")
         first=span==1

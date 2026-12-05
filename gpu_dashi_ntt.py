@@ -7,7 +7,7 @@ Positive forward root convention follows Paper9. No GPU fallback.
 from math import isqrt
 from functools import lru_cache
 import numpy as np
-from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,FUSED_TILE,readonly,ct,fuse_global,tiled_geometry
+from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,FUSED_TILE,readonly,validate_schedule,fuse_global,tiled_geometry
 
 # Original Paper9 primes plus conventional NTT-friendly ternary lanes.
 FIELDS={998244353:3,1004535809:3,1811939329:13,2013265921:31,
@@ -28,7 +28,7 @@ def check_field(p):
         raise ValueError("nonprimitive root")
     return g
 
-def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True):
+def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True,generic=False):
     g=check_field(p)
     if not 1<=n<=MAX_N or (p-1)%n:
         raise ValueError("incompatible NTT length")
@@ -37,9 +37,7 @@ def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True):
     if 12*n>workspace_limit:raise ValueError("workspace budget exceeded")
     # Reuse the checked original schedule without constructing complex roots.
     manifest=schedule(n,inverse)
-    idx=np.asarray(manifest["gather"],dtype=np.uint32)
-    if idx.shape!=(n,) or not np.array_equal(np.sort(idx),np.arange(n)):
-        raise ValueError("invalid gather")
+    idx,validated=validate_schedule(n,inverse,manifest)
     z=pow(g,(p-1)//n,p)
     if inverse:z=pow(z,-1,p)
     word=1<<32
@@ -51,7 +49,7 @@ def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True):
     roots=readonly(values)
     meta=readonly(np.concatenate((np.array([p,ni,R*R%p,pow(n,-1,p) if inverse else 1],dtype=dtype),idx)))
     stages=[];span=1
-    for nn,s,r,norm in manifest["stages"]:
+    for nn,s,r,norm in validated:
         if nn!=n or not 2<=r<=16 or s!=span*r or n%s or norm!=int(inverse and s==n):
             raise ValueError("invalid Rust stage")
         stages.append(Op("first" if span==1 else "stage",n,(n,s,r,norm),roots,meta if span==1 else None))
@@ -65,7 +63,7 @@ def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True):
             flags=flags&7
         else:
             nn,s,r,norm=op.params;m=s//r;packed=r-1;flags=1
-        flags|=(256 if i==0 else 0)|(512 if i==len(partition)-1 else 0)
+        flags|=(256 if i==0 else 0)|(512 if i==len(partition)-1 else 0)|(131072 if generic else 0)
         node=Op("ntt_tiled",n,(n,m,packed,flags),roots,meta)
         tiled_geometry(node)
         ops.append(node)

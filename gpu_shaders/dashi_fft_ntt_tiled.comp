@@ -18,6 +18,7 @@ uint mont(uint x,uint y){
  uint t=hi+qhi+c;return t>=meta[0]?t-meta[0]:t;
 }
 uint addmod(uint x,uint y){uint z=x+y;return z>=meta[0]?z-meta[0]:z;}
+uint submod(uint x,uint y){return x>=y?x-y:x+meta[0]-y;}
 uint radix(uint h){return 1u+((p.packed>>(4u*h))&15u);}
 void main(){
  uint count=p.flags&7u,R=1u;
@@ -53,7 +54,36 @@ void main(){
  uint span=1u;
  for(uint h=0u;h<count;++h){
   uint r=radix(h);span*=r;uint prev=span/r;
-  for(uint i=lane;i<R*B;i+=64u){
+  if((p.flags&131072u)==0u&&(r==2u||r==3u||r==4u)){
+   for(uint i=lane;i<(R/r)*B;i+=64u){
+    uint j=i/B,k=k0+i%B,off=(j/prev)*span+j%prev;
+    uint q0=off*B+i%B,q1=q0+prev*B,q2=q1+prev*B,q3=q2+prev*B;
+    uint e=((j%prev)*p.m+k)*(p.n/(p.m*span));
+    uint x0=0u,x1=0u,x2=0u,x3=0u;
+    if(k<p.m){
+     x0=(h&1u)==0u?a[q0]:b[q0];x1=(h&1u)==0u?a[q1]:b[q1];
+     if(r>=3u)x2=(h&1u)==0u?a[q2]:b[q2];
+     if(r==4u)x3=(h&1u)==0u?a[q3]:b[q3];
+     if(e!=0u){
+      x1=mont(x1,roots[e]);
+      if(r>=3u)x2=mont(x2,roots[2u*e]);
+      if(r==4u)x3=mont(x3,roots[3u*e]);
+     }
+    }
+    uint y0,y1,y2=0u,y3=0u;
+    if(r==2u){y0=addmod(x0,x1);y1=submod(x0,x1);}
+    else if(r==3u){
+     uint t=mont(submod(x1,x2),roots[p.n/3u]);
+     y0=addmod(x0,addmod(x1,x2));y1=addmod(submod(x0,x2),t);y2=submod(submod(x0,x1),t);
+    }else{
+     uint s=addmod(x0,x2),t=submod(x0,x2),u=addmod(x1,x3);
+     uint v=mont(submod(x1,x3),roots[p.n/4u]);
+     y0=addmod(s,u);y1=addmod(t,v);y2=submod(s,u);y3=submod(t,v);
+    }
+    if((h&1u)==0u){b[q0]=y0;b[q1]=y1;if(r>=3u)b[q2]=y2;if(r==4u)b[q3]=y3;}
+    else{a[q0]=y0;a[q1]=y1;if(r>=3u)a[q2]=y2;if(r==4u)a[q3]=y3;}
+   }
+  }else for(uint i=lane;i<R*B;i+=64u){
    uint j=i/B,k=k0+i%B,l=j%span,off=(j/span)*span,sum=0u;
    if(k<p.m){
     uint fullK=l*p.m+k;
