@@ -1,0 +1,150 @@
+"""Native FFT linear operator plan; no amplitude execution or CPU fallback.
+
+Rust owns the CT schedule. Python composes native stage manifests for the
+existing Vulkan binding. Host phase/kernel preparation is explicitly charged.
+"""
+from dataclasses import dataclass
+from functools import lru_cache
+import json
+from pathlib import Path
+import subprocess
+import numpy as np
+
+MAX_N=65535
+ZERO=np.uint32(0xffffffff)
+
+@dataclass(frozen=True)
+class Op:
+    kind: str
+    n: int
+    params: tuple
+    table: np.ndarray
+    phase: np.ndarray | None=None
+
+@dataclass(frozen=True)
+class NativePlan:
+    n: int
+    dtype: np.dtype
+    inverse: bool
+    ops: tuple
+    algorithm: str
+    @property
+    def capacity(self):
+        return max([self.n]+[op.n for op in self.ops])
+    @property
+    def metadata_bytes(self):
+        return sum(op.table.nbytes+(0 if op.phase is None else op.phase.nbytes) for op in self.ops)
+
+def readonly(a):
+    a=np.ascontiguousarray(a)
+    a.setflags(write=False)
+    return a
+
+def rust_schedule(binary,n,inverse):
+    result=subprocess.run([str(binary),str(n),"inverse" if inverse else "forward"],
+                          check=True,capture_output=True,text=True,timeout=90)
+    return json.loads(result.stdout)
+
+def smooth(n):
+    for p in (2,3,5,7,11,13):
+        while n%p==0: n//=p
+    return n==1
+
+def phase_table(n,sign,dtype):
+    k=np.arange(n,dtype=np.float64)
+    return readonly(np.exp(sign*2j*np.pi*k/n).astype(dtype))
+
+def ct(n,inverse,dtype,schedule):
+    if n==1: return ()
+    manifest=schedule(n,inverse)
+    idx=np.asarray(manifest["gather"],dtype=np.uint32)
+    if idx.shape!=(n,) or not np.array_equal(np.sort(idx),np.arange(n)):
+        raise ValueError("invalid Rust gather")
+    roots=phase_table(n,1 if inverse else -1,dtype)
+    ops=[Op("gather",n,(n,),readonly(idx))]
+    span=1
+    for nn,ss,r,norm in manifest["stages"]:
+        if nn!=n or not 2<=r<=16 or ss!=span*r or n%ss or norm!=int(inverse and ss==n):
+            raise ValueError("invalid Rust stage")
+        span=ss
+        ops.append(Op("stage",n,(nn,ss,r,norm),roots))
+    if span!=n: raise ValueError("incomplete Rust plan")
+    return tuple(ops)
+
+def affine(indices,phase,src_n,dtype):
+    """One fused gather, phase, mask, scale, or zero-pad operation.
+    No implicit quotient: repeated indices are explicit, as are zero rows.
+    """
+    idx=np.asarray(indices)
+    if idx.ndim!=1 or not len(idx) or not np.issubdtype(idx.dtype,np.integer):
+        raise ValueError("integer gather indices required")
+    if any(int(i)!=int(ZERO) and not 0<=int(i)<src_n for i in idx):
+        raise ValueError("index outside original carrier")
+    p=np.asarray(phase,dtype=dtype)
+    if p.shape!=idx.shape or not np.all(np.isfinite(p)):
+        raise ValueError("invalid phase table")
+    n=len(idx)
+    return Op("affine",n,(n,),readonly(idx.astype(np.uint32)),readonly(p))
+
+def optimize(ops,dtype):
+    # For B(A(x)), compose gather index and corresponding diagonal factor.
+    # FP lowering reassociates two products; tolerance/precision policy applies.
+    out=[]
+    for op in ops:
+        if out and out[-1].kind=="affine" and op.kind=="affine":
+            a=out.pop(); valid=op.table!=ZERO
+            idx=np.full(op.n,ZERO,dtype=np.uint32); p=np.zeros(op.n,dtype=dtype)
+            idx[valid]=a.table[op.table[valid]]
+            p[valid]=a.phase[op.table[valid]]*op.phase[valid]
+            out.append(Op("affine",op.n,(op.n,),readonly(idx),readonly(p)))
+        else: out.append(op)
+    return tuple(out)
+
+def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20):
+    dtype=np.dtype(dtype)
+    if dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not 1<=n<=MAX_N:
+        raise ValueError("unsupported length or precision")
+    if smooth(n):
+        ops=ct(n,inverse,dtype,schedule); algorithm="mixed-radix"
+    else:
+        # Arbitrary unsupported factors: linear chirp convolution, zero padded.
+        L=1<<(2*n-2).bit_length()
+        if L>MAX_N: raise ValueError("Bluestein workspace length exceeds native bound")
+        sign=1 if inverse else -1
+        # Exact exponent reduction before numerical phase lowering.
+        k=np.arange(n,dtype=np.int64)
+        w=np.exp(sign*1j*np.pi*((k*k)%(2*n))/n).astype(dtype)
+        b=np.zeros(L,dtype=np.complex128)
+        b[:n]=np.conj(w.astype(np.complex128))
+        b[L-n+1:]=np.conj(w[1:][::-1].astype(np.complex128))
+        # Setup only: fixed kernel spectrum, independently cached with this plan.
+        # Runtime input never goes through NumPy FFT. Setup cost must be reported.
+        kernel=np.fft.fft(b).astype(dtype)
+        idx=np.full(L,ZERO,dtype=np.uint32);idx[:n]=np.arange(n,dtype=np.uint32)
+        pad=np.zeros(L,dtype=dtype);pad[:n]=w
+        ops=(affine(idx,pad,n,dtype),)+ct(L,False,dtype,schedule)+(
+            affine(np.arange(L),kernel,L,dtype),)+ct(L,True,dtype,schedule)+(
+            affine(np.arange(n),w/n if inverse else w,L,dtype),)
+        algorithm="bluestein"
+    ops=optimize(ops,dtype)
+    p=NativePlan(n,dtype,inverse,ops,algorithm)
+    # Two device amplitude buffers, host IO staging, immutable tables and setup staging.
+    # Explicit allocation admission, excludes driver overhead/allocator granularity.
+    if 3*p.capacity*dtype.itemsize+2*p.metadata_bytes>workspace_limit:
+        raise ValueError("native workspace budget exceeded")
+    return p
+
+def structured_plan(n,dtype,operators,workspace_limit=256<<20):
+    dtype=np.dtype(dtype)
+    if not 1<=n<=MAX_N or dtype not in (np.dtype("complex64"),np.dtype("complex128")):
+        raise ValueError("invalid structured carrier")
+    ops=[]; size=n
+    for idx,phase in operators:
+        op=affine(idx,phase,size,dtype)
+        if op.n>MAX_N: raise ValueError("native output limit")
+        ops.append(op);size=op.n
+    if size!=n: raise ValueError("public plan requires same final shape")
+    p=NativePlan(n,dtype,False,optimize(ops,dtype),"structured")
+    if 3*p.capacity*dtype.itemsize+2*p.metadata_bytes>workspace_limit:
+        raise ValueError("native workspace budget exceeded")
+    return p

@@ -124,6 +124,7 @@ class VkFFTExecutor:
         handles: Optional[VulkanHandles] = None,
         fft_backend: str = "numpy",
         timing_enabled: bool = True,
+        strict: bool = False,
     ):
         """
         Args:
@@ -131,6 +132,9 @@ class VkFFTExecutor:
             fft_backend: one of "numpy", "vkfft" (auto), "vkfft-opencl", "vkfft-vulkan".
         """
         self.handles = handles
+        self.strict = bool(strict)
+        if self.strict and fft_backend != "vkfft-vulkan":
+            raise ValueError("strict comparison requires explicit Vulkan VkFFT")
         self.fft_backend = self._normalize_backend(fft_backend)
         self.timing_enabled = bool(timing_enabled)
         self._plans: Dict[_PlanKey, _PlanCtx] = {}
@@ -149,6 +153,7 @@ class VkFFTExecutor:
         arr = self._coerce_input(x)
         plan = self._get_plan(arr, direction="fft")
         if plan is None:
+            if self.strict: raise RuntimeError("strict VkFFT plan unavailable")
             return np.fft.fft2(arr)
         return self._execute(plan, arr, inverse=False)
 
@@ -156,6 +161,7 @@ class VkFFTExecutor:
         arr = self._coerce_input(x)
         plan = self._get_plan(arr, direction="ifft")
         if plan is None:
+            if self.strict: raise RuntimeError("strict VkFFT plan unavailable")
             return np.fft.ifft2(arr)
         return self._execute(plan, arr, inverse=True)
 
@@ -174,12 +180,15 @@ class VkFFTExecutor:
 
     # ----------------------------- internal helpers -----------------------------
     def _warn_once(self, msg: str) -> None:
+        if self.strict: raise RuntimeError(msg)
         if not self._warned:
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
             self._warned = True
 
     def _coerce_input(self, x: np.ndarray) -> np.ndarray:
         arr = np.asarray(x)
+        if self.strict and (arr.dtype != np.dtype("complex64") or not arr.flags.c_contiguous):
+            raise ValueError("strict Vulkan binding requires contiguous complex64; no cast")
         if self.fft_backend == "numpy":
             return arr
         # Vulkan binding assumes complex64; promote real or higher-precision complex to complex64.
@@ -454,7 +463,7 @@ class VkFFTExecutor:
         app = plan.app
         self._timing_reset()
         if hasattr(app, "exec"):
-            if hasattr(app, "exec_timed") and self.timing_enabled:
+            if hasattr(app, "exec_timed") and self.timing_enabled and not self.strict:
                 try:
                     self._timing_last["vkfft_gpu_time_ms"] = float(app.exec_timed())
                     return
