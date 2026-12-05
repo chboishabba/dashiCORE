@@ -4,7 +4,7 @@ No CPU fallback. Single externally synchronized queue owner; no concurrent
 use of handles while this object executes. Fence success precedes reuse.
 """
 from pathlib import Path
-from gpu_dashi_fourier_plan import fused_span, FUSED_TILE
+from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
 import ctypes
 import time
 import numpy as np
@@ -81,11 +81,10 @@ class ResidentFourier:
             props.maxComputeWorkGroupInvocations<64 or props.maxComputeWorkGroupSize[0]<64):
             raise ValueError("physical device limits exceeded")
         for op in p.ops:
-            count=op.n//op.params[2] if op.kind=="butterfly" else op.n
-            groups=op.n//fused_span(op) if op.kind=="fused" else (count+63)//64
+            groups=dispatch_groups(op)
             if groups>props.maxComputeWorkGroupCount[0]:
                 raise ValueError("plan dispatch count exceeds device limit")
-        if any(op.kind=="fused" for op in p.ops):
+        if any(op.kind in ("fused","tiled") for op in p.ops):
             if 2*FUSED_TILE*p.dtype.itemsize>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
@@ -150,8 +149,7 @@ class ResidentFourier:
             vk.vkCmdBindDescriptorSets(self.compute,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,[ds],0,None)
             data=(ctypes.c_uint32*len(op.params))(*op.params)
             vk.vkCmdPushConstants(self.compute,layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,ctypes.sizeof(data),data)
-            count=op.n//op.params[2] if op.kind=="butterfly" else op.n
-            groups=op.n//fused_span(op) if op.kind=="fused" else (count+63)//64
+            groups=dispatch_groups(op)
             vk.vkCmdDispatch(self.compute,groups,1,1)
             self._barrier(self.compute,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,

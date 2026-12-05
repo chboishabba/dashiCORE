@@ -1,10 +1,34 @@
 """Local correctness harness; CPU emulation is not GPU performance."""
 import argparse
 import numpy as np
-from gpu_dashi_fourier_plan import compile_plan, rust_schedule, structured_plan, ZERO
+from gpu_dashi_fourier_plan import compile_plan, rust_schedule, structured_plan, ZERO, tiled_geometry
 
 def emulate(p,x):
     for op in p.ops:
+        if op.kind=="tiled":
+            n,m,packed,flags=op.params
+            _,R,B,groups=tiled_geometry(op)
+            # Vectorized simulation of the actual tiled address chart, including tails.
+            chunks=(m+B-1)//B
+            group=np.arange(groups)[:,None,None]
+            j=np.arange(R)[None,:,None]; k=(group%chunks)*B+np.arange(B)[None,None,:]
+            address=(group//chunks)*m*R+j*m+k
+            valid=np.broadcast_to(k<m,address.shape)
+            a=np.zeros(address.shape,dtype=p.dtype)
+            src=op.phase[address[valid]] if flags&256 else address[valid]
+            a[valid]=x[src]
+            span=1
+            for h in range(flags&7):
+                r=1+((packed>>(4*h))&15);span*=r;prev=span//r
+                y=np.zeros_like(a)
+                for t in range(r):
+                    q=((j//span)*span+t*prev+j%prev).ravel()
+                    exponent=t*((j%span)*m+k)*(n//(m*span))%n
+                    y+=a[:,q,:]*op.table[exponent]
+                a=y
+            y=np.empty(n,dtype=p.dtype)
+            y[address[valid]]=a[valid]/n if flags&512 else a[valid]
+            x=y;continue
         if op.kind=="fused":
             n,span,packed,flags=op.params
             if flags&256:x=x[op.phase]
@@ -52,7 +76,9 @@ def main():
                 err=compare(p,x,emulate(p,x));count+=1
                 baseline=compile_plan(n,inv,dtype,schedule,fuse=False)
                 compare(baseline,x,emulate(baseline,x));count+=1
-                assert len(p.ops)<=len(baseline.ops)
+                local=compile_plan(n,inv,dtype,schedule,global_fusion=False)
+                compare(local,x,emulate(local,x));count+=1
+                assert len(p.ops)<=len(local.ops)<=len(baseline.ops)
                 key=str(np.dtype(dtype));worst[key]=max(worst.get(key,0),err)
         x=(rng.normal(size=27)+1j*rng.normal(size=27)).astype(dtype)
         a=np.arange(27)[::-1]; b=np.roll(np.arange(27),3)

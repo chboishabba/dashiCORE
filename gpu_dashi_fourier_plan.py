@@ -138,7 +138,66 @@ def fuse_stages(ops, max_tile=FUSED_TILE):
             out.append(a);i+=1
     return tuple(out)
 
-def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True):
+
+def tiled_geometry(op):
+    n,m,packed,flags=op.params
+    R=1
+    for i in range(flags&7):
+        R*=1+((packed>>(4*i))&15)
+    if not 1<=R<=FUSED_TILE or m<1 or n%(m*R):
+        raise ValueError("invalid tiled geometry")
+    B=min(m,FUSED_TILE//R)
+    return m,R,B,(n//(m*R))*((m+B-1)//B)
+
+def dispatch_groups(op):
+    if op.kind=="tiled":
+        return tiled_geometry(op)[3]
+    if op.kind=="fused":
+        return op.n//fused_span(op)
+    count=op.n//op.params[2] if op.kind=="butterfly" else op.n
+    return (count+63)//64
+
+def fuse_global(ops):
+    """Partition a CT chain into strided, dependency-closed local fibres.
+
+    Lexicographic proxy: number of passes, padded shared work, then number
+    of workgroups. No hardware optimality claim; preserve unfused control.
+    """
+    out=[];i=0
+    while i<len(ops):
+        a=ops[i]
+        if a.kind not in ("first","stage","butterfly"):
+            out.append(a);i+=1;continue
+        j=i+1
+        while j<len(ops) and ops[j].kind in ("stage","butterfly") and ops[j].table is a.table:
+            j+=1
+        chain=ops[i:j];d=len(chain)
+        dp={d:((0,0,0),())}
+        for h in range(d-1,-1,-1):
+            a=chain[h];n,s,r,norm=a.params;m=s//r
+            # Single original stage, always a valid alternative.
+            tail,rest=dp[h+1]
+            best=((1+tail[0],n+tail[1],dispatch_groups(a)+tail[2]),(a,)+rest)
+            R=1;packed=0
+            for q in range(h,min(h+4,d)):
+                b=chain[q];nn,ss,rr,normal=b.params
+                if nn!=n or ss!=m*R*rr: break
+                R*=rr;packed|=(rr-1)<<(4*(q-h))
+                if R>FUSED_TILE:break
+                count=q-h+1
+                if count<2:continue
+                flags=count|(256 if a.kind=="first" else 0)|(512 if normal else 0)
+                candidate=Op("tiled",n,(n,m,packed,flags),a.table,a.phase)
+                _,_,B,groups=tiled_geometry(candidate)
+                tail,rest=dp[q+1]
+                score=(1+tail[0],groups*B*R*count+tail[1],groups+tail[2])
+                if score<best[0]:best=(score,(candidate,)+rest)
+                if normal:break
+            dp[h]=best
+        out.extend(dp[0][1]);i=j
+    return tuple(out)
+
+def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,global_fusion=True):
     dtype=np.dtype(dtype)
     if dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not 1<=n<=MAX_N:
         raise ValueError("unsupported length or precision")
@@ -169,7 +228,7 @@ def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True):
             affine(np.arange(n),w/n if inverse else w,L,dtype),)
         algorithm="bluestein"
     ops=optimize(ops,dtype)
-    if fuse: ops=fuse_stages(ops)
+    if fuse: ops=fuse_global(ops) if global_fusion else fuse_stages(ops)
     p=NativePlan(n,dtype,inverse,ops,algorithm)
     # Two device amplitude buffers, host IO staging, immutable tables and setup staging.
     # Explicit allocation admission, excludes driver overhead/allocator granularity.
