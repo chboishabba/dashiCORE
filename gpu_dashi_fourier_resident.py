@@ -106,8 +106,9 @@ class ResidentFourier:
             groups=dispatch_groups(op)
             if groups>props.maxComputeWorkGroupCount[0]:
                 raise ValueError("plan dispatch count exceeds device limit")
-        if any(op.kind in ("fused","tiled","ntt_tiled") for op in p.ops):
-            if 2*FUSED_TILE*p.dtype.itemsize>props.maxComputeSharedMemorySize:
+        if any(op.kind in ("fused","tiled","ntt_tiled","eisenstein_tiled") for op in p.ops):
+            lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
+            if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)

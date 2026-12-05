@@ -1,0 +1,61 @@
+#version 450
+// Exact tensor C3 over Paper9 base fields; NOT cyclic C_(3^d).
+// Pair (a,b) represents a+b*omega; omega^2+omega+1=0.
+// Original scalar rotation: toe_cyclotomic_butterfly.py and
+// check_369_c3x3_cyclotomic_fourier_crosslane.py.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uvec2 src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uvec2 dst[]; };
+layout(std430,set=0,binding=3) readonly buffer Metadata { uint meta[]; };
+layout(push_constant) uniform Params { uint n; uint m; uint packed; uint flags; } p;
+shared uvec2 a[256];
+shared uvec2 b[256];
+uint mont(uint x,uint y){
+ uint hi,lo,qhi,qlo,c;
+ umulExtended(x,y,hi,lo);uint q=lo*meta[1];
+ umulExtended(q,meta[0],qhi,qlo);uint zero=uaddCarry(lo,qlo,c);
+ uint t=hi+qhi+c;return t>=meta[0]?t-meta[0]:t;
+}
+uint addmod(uint x,uint y){uint t=x+y;return t>=meta[0]?t-meta[0]:t;}
+uint submod(uint x,uint y){return x>=y?x-y:x+meta[0]-y;}
+uvec2 plus(uvec2 x,uvec2 y){return uvec2(addmod(x.x,y.x),addmod(x.y,y.y));}
+uvec2 rot(uvec2 v){return uvec2(submod(0u,v.y),submod(v.x,v.y));}
+uvec2 rot2(uvec2 v){return uvec2(submod(v.y,v.x),submod(0u,v.x));}
+void main(){
+ uint count=p.flags&7u,R=1u;
+ for(uint h=0u;h<count;++h)R*=3u;
+ uint B=min(p.m,256u/R),chunks=(p.m+B-1u)/B;
+ uint base=(gl_WorkGroupID.x/chunks)*p.m*R,k0=(gl_WorkGroupID.x%chunks)*B,lane=gl_LocalInvocationID.x;
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B;
+  a[i]=k<p.m?src[base+j*p.m+k]:uvec2(0u);
+ }
+ barrier();
+ uint span=1u;
+ for(uint h=0u;h<count;++h){
+  uint prev=span;span*=3u;
+  // One invocation computes all three outputs of one tensor butterfly.
+  for(uint i=lane;i<(R/3u)*B;i+=64u){
+   uint j=i/B,k=i%B,off=(j/prev)*span+j%prev;
+   uint q0=off*B+k,q1=q0+prev*B,q2=q1+prev*B;
+   uvec2 x=(h&1u)==0u?a[q0]:b[q0];
+   uvec2 y=(h&1u)==0u?a[q1]:b[q1];
+   uvec2 z=(h&1u)==0u?a[q2]:b[q2];
+   uvec2 v0=plus(plus(x,y),z);
+   uvec2 v1=plus(plus(x,rot(y)),rot2(z));
+   uvec2 v2=plus(plus(x,rot2(y)),rot(z));
+   if((p.flags&1024u)!=0u){uvec2 tmp=v1;v1=v2;v2=tmp;}
+   if((h&1u)==0u){b[q0]=v0;b[q1]=v1;b[q2]=v2;}
+   else{a[q0]=v0;a[q1]=v1;a[q2]=v2;}
+  }
+  barrier();
+ }
+ for(uint i=lane;i<R*B;i+=64u){
+  uint j=i/B,k=k0+i%B;
+  if(k<p.m){
+   uvec2 v=(count&1u)==0u?a[i]:b[i];
+   if((p.flags&512u)!=0u)v=uvec2(mont(v.x,meta[2]),mont(v.y,meta[2]));
+   dst[base+j*p.m+k]=v;
+  }
+ }
+}

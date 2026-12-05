@@ -29,7 +29,17 @@ void main(){
   uint j=i/B,k=k0+i%B,v=0u;
   if(k<p.m){
    uint address=base+j*p.m+k;
-   v=(p.flags&256u)!=0u?mont(src[meta[4u+address]],meta[2]):src[address];
+   if((p.flags&256u)!=0u){
+    uint jsrc=meta[4u+address];
+    if((p.flags&2048u)!=0u){
+     // Logical input shorter than binary transform; do not read unwritten padding.
+     if(jsrc<meta[4u+p.n])v=mont(src[jsrc],meta[2]);
+    }else{
+     v=mont(src[jsrc],meta[2]);
+     // Fixed spectrum in Montgomery form, multiplied inside the inverse gather.
+     if((p.flags&4096u)!=0u)v=mont(v,meta[4u+p.n+jsrc]);
+    }
+   }else v=src[address];
   }
   a[i]=v;
  }
