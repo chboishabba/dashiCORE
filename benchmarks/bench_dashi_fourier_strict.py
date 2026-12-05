@@ -1,7 +1,7 @@
 """Strict matched conventional FFT benchmark, same shared physical device.
 
 Run local only. Host preparation, GPU submit-to-fence and transfers separately.
-No baseline FP64 claim until the original binding admits that precision.
+FP64 admission is explicit in binding v3; no physical acceptance implied.
 """
 import argparse,json,time,sys
 from pathlib import Path
@@ -34,6 +34,7 @@ def main():
     if args.repeats<3:raise ValueError("at least three repeats")
     dtype=np.complex128 if args.fp64 else np.complex64
     h=create_vulkan_handles(VulkanDispatchConfig(device_index=args.device,shader_float64=args.fp64))
+    props=vk.vkGetPhysicalDeviceProperties(h.physical_device)
     rng=np.random.default_rng(369)
     # Intentionally no automatic fallback/cleanup on uncertain GPU retirement:
     # failed process emits no successful benchmark result.
@@ -65,7 +66,7 @@ def main():
                         if d.last_gpu_ms is None:raise RuntimeError("DASHI timestamp unavailable")
                         dg.append(d.last_gpu_ms);vg.append(v.get_last_timings()["vkfft_gpu_time_ms"])
             print(json.dumps({"n":n,"inverse":inv,"algorithm":p.algorithm,"dtype":str(np.dtype(dtype)),
-                "device":args.device,"fused_stages":sum(op.kind in ("fused","tiled") for op in p.ops),"global_tiled_groups":sum(op.kind=="tiled" for op in p.ops),"dispatches":len(p.ops),"fusion_enabled":not args.unfused,"dashi_setup_ms":compile_ms+d.setup_ms,"vkfft_setup_ms":v_setup,
+                "device":args.device,"vendor_id":int(props.vendorID),"device_id":int(props.deviceID),"driver_version":int(props.driverVersion),"fused_stages":sum(op.kind in ("fused","tiled") for op in p.ops),"global_tiled_groups":sum(op.kind=="tiled" for op in p.ops),"dispatches":len(p.ops),"fusion_enabled":not args.unfused,"dashi_setup_ms":compile_ms+d.setup_ms,"vkfft_setup_ms":v_setup,
                 "dashi_compute_submit_wall_ms":median(dt),"vkfft_compute_submit_wall_ms":median(vt),
                 "dashi_upload_ms":median(du),"vkfft_upload_ms":median(vu),
                 "dashi_download_ms":median(dd),"vkfft_download_ms":median(vd),
