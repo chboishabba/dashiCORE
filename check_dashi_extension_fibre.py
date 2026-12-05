@@ -34,12 +34,22 @@ def main():
         check(q,x,[sum(int(v)*pow(z,pairing(k,b),p) for v,b in zip(x,chart))%p for k in ks])
     for q in (cyclic_quotient(81,(0,)),ramified_quotient(((0,0),))):
         x=rng.integers(0,p,q.size,dtype=np.uint32);c=ExtensionCache(q,x,p)
+        if args.gpu:
+            from gpu_dashi_resident_fibre import ResidentExtensionCache
+            r=ResidentExtensionCache(h,q,x,p,capacity=32)
+        else:r=None
         for ks in (((27,),(9,),(1,)) if q.kind=="cyclic" else (((0,81),),((27,0),),((1,1),))):
             c.refine(ks,c.generation)
+            if r:r.refine(ks,r.cache.generation)
             edits=[(int(j),int(x[j]),(int(x[j])+1)%p) for j in rng.choice(q.size,13,replace=False)]
             c.advance(edits,c.generation)
+            if r:r.advance(edits,r.cache.generation)
             for j,_,v in edits:x[j]=v
             assert c.coarse()==tuple(aggregate(c.q,x,p));count+=c.q.q
+            if r:
+                np.testing.assert_array_equal(r.read(),c.coarse())
+                np.testing.assert_array_equal(r.selected(),c.selected());count+=c.q.q+len(c.q.chars)
+        if r:r.close()
     if args.gpu:h.close()
     print("PASS",count,"original cyclic/ramified coefficient comparisons")
 if __name__=="__main__":main()

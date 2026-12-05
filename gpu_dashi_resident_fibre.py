@@ -13,11 +13,16 @@ from gpu_dashi_fourier_resident import ResidentFourier,vk,_write_buffer,_read_bu
 class ResidentFibreCache:
     def __init__(self,handles,depth,source,high=(0,),capacity=256,workspace_limit=256<<20):
         if not isinstance(capacity,int) or not 1<=capacity<=65535:raise ValueError("edit capacity")
-        self.cache=FibreCache(depth,source,high);self.handles=handles;self.capacity=capacity;self.limit=workspace_limit;self.failed=False
-        self.r=self._seed(self.cache._coarse);self._query=None;self._query_key=None
+        self._init(handles,FibreCache(depth,source,high),capacity,workspace_limit,0)
+    def _init(self,handles,cache,capacity,workspace_limit,modulus):
+        if not isinstance(capacity,int) or not 1<=capacity<=65535:raise ValueError("edit capacity")
+        self.cache=cache;self.handles=handles;self.capacity=capacity;self.limit=workspace_limit;self.failed=False;self.modulus=modulus
+        self.r=self._seed(self._array(cache._coarse));self._query=None;self._query_key=None
+    def _array(self,a):
+        return np.asarray(a,dtype=np.uint32 if self.modulus else np.int32)
     def _seed(self,coarse):
         size=coarse.size;cap=self.capacity
-        op=Op("fibre_edit",size,(size,cap,0,0),readonly(np.array([0],dtype=np.uint32)))
+        op=Op("fibre_edit",size,(size,cap,self.modulus,0),readonly(np.array([0],dtype=np.uint32)))
         p=NativePlan(size+1+2*cap,np.dtype("uint32"),False,(op,),"resident-fibre-edit",output_n=size)
         if 12*p.capacity+2*p.metadata_bytes>self.limit:raise ValueError("cache budget")
         r=ResidentFourier(self.handles,p)
@@ -78,12 +83,14 @@ class ResidentFibreCache:
         ks=tuple(indices);self._available()
         if not ks or len(ks)>65535 or any(not isinstance(k,(int,np.integer)) or not 0<=k<3**self.cache.depth for k in ks):raise ValueError("query")
         key=(self.cache.fibre,ks)
+        rows=[]
+        for k in ks:rows.extend((*low_masks(int(k)%9),*signed_digits(self.cache.fibre.coefficients(int(k)//9))))
+        Q=self.cache.fibre.q
+        op=Op("fibre_cached_consume",2*len(ks),(Q,len(ks),0,0),readonly(np.array(rows,dtype=np.uint32)),decode_table())
+        p=NativePlan(9*Q,np.dtype("uint32"),False,(op,),"cached-fibre-query",output_n=2*len(ks))
+        return self._query_result(key,p).view(np.int32).reshape(-1,2)
+    def _query_result(self,key,p):
         if key!=self._query_key:
-            rows=[]
-            for k in ks:rows.extend((*low_masks(int(k)%9),*signed_digits(self.cache.fibre.coefficients(int(k)//9))))
-            Q=self.cache.fibre.q
-            op=Op("fibre_cached_consume",2*len(ks),(Q,len(ks),0,0),readonly(np.array(rows,dtype=np.uint32)),decode_table())
-            p=NativePlan(9*Q,np.dtype("uint32"),False,(op,),"cached-fibre-query",output_n=2*len(ks))
             if 12*(p.capacity+self.r.p.capacity)+2*(p.metadata_bytes+self.r.p.metadata_bytes)>self.limit:raise ValueError("combined cache/query budget")
             if self._query is not None:self._query.close();self._query=None;self._query_key=None
             q=ResidentFourier(self.handles,p)
@@ -101,7 +108,36 @@ class ResidentFibreCache:
         q=self._query
         try:q._enqueue([q.seed_cmd,q.compute,q.download_cmd]);q._retire()
         except BaseException:self.failed=True;raise
-        return _read_buffer(q.d,q.io[1],(q.p.result_n,),np.dtype("uint32")).view(np.int32).reshape(-1,2)
+        return _read_buffer(q.d,q.io[1],(q.p.result_n,),np.dtype("uint32"))
     def close(self):
         if self._query is not None:self._query.close()
         self.r.close()
+
+class ResidentExtensionCache(ResidentFibreCache):
+    """Same sparse state owner for cyclic or ramified canonical field sums."""
+    def __init__(self,handles,quotient,source,p,capacity=256,workspace_limit=256<<20):
+        from gpu_dashi_extension_fibre import ExtensionCache
+        self._init(handles,ExtensionCache(quotient,source,p),capacity,workspace_limit,p)
+    def refine(self,ks,expected_generation):
+        self._available()
+        if expected_generation!=self.cache.generation:raise ValueError("stale generation")
+        q,a=self.cache.refined(ks)
+        if q==self.cache.q:return
+        if self._query is not None:self._query.close();self._query=None;self._query_key=None
+        if q.q!=self.cache.q.q:
+            a0=self._array(a);cap=a0.size+1+2*self.capacity
+            if 12*(self.r.p.capacity+cap)+2*(self.r.p.metadata_bytes+4)>self.limit:raise ValueError("refinement peak workspace")
+            new=self._seed(a0);self.r.close();self.r=new
+        self.cache.q=q;self.cache._coarse=a;self.cache.generation+=1
+    def selected(self):
+        from gpu_dashi_extension_fibre import compile_extension
+        self._available();q=self.cache.q;key=q
+        # Use same field consumer shader; cache contains joined coarse sums.
+        op=compile_extension(q,self.modulus,self.limit).ops[-1]
+        p=NativePlan(q.q,np.dtype("uint32"),False,(op,),"cached-extension-query",self.modulus,len(q.chars))
+        return self._query_result(key,p)
+    def read(self):
+        self._available();r=self.r
+        try:r._submit(r.read_cmd)
+        except BaseException:self.failed=True;raise
+        return _read_buffer(r.d,r.io[1],(self.cache.q.q,),np.dtype("uint32"))

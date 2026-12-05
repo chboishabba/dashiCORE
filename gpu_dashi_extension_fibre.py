@@ -135,7 +135,7 @@ class ExtensionCache:
         self.q=q;self.p=p;self._source=a.astype(np.uint32).copy()
         self._coarse=aggregate(q,self._source,p);self.generation=0
     def coarse(self):return tuple(self._coarse)
-    def advance(self,edits,expected_generation):
+    def prepare(self,edits,expected_generation):
         if self.generation!=expected_generation:raise ValueError("stale generation")
         rows=[];delta={};seen=set()
         for j,old,new in edits:
@@ -143,12 +143,14 @@ class ExtensionCache:
             j,old,new=map(int,(j,old,new))
             if int(self._source[j])!=old:raise ValueError("wrong predecessor")
             seen.add(j);y=quotient_address(self.q,j);delta[y]=(delta.get(y,0)+new-old)%self.p;rows.append((j,new))
-        for y,d in delta.items():self._coarse[y]=(self._coarse[y]+d)%self.p
+        return rows,tuple((y,d) for y,d in sorted(delta.items()) if d)
+    def _publish(self,rows,delta):
+        for y,d in delta:self._coarse[y]=(self._coarse[y]+d)%self.p
         for j,v in rows:self._source[j]=v
         self.generation+=1
-        return tuple((y,d) for y,d in sorted(delta.items()) if d)
-    def refine(self,ks,expected_generation):
-        if self.generation!=expected_generation:raise ValueError("stale generation")
+    def advance(self,edits,expected_generation):
+        rows,delta=self.prepare(edits,expected_generation);self._publish(rows,delta);return delta
+    def refined(self,ks):
         q=self.q
         if q.kind=="cyclic":
             old=tuple(k*(q.size//q.q) for k in q.chars)
@@ -157,8 +159,7 @@ class ExtensionCache:
         if (self.p-1)%new.order:raise ValueError("refinement lacks root")
         if new.q==q.q:
             # Same partition but requested frequencies can change.
-            if new!=q:self.q=new;self.generation+=1
-            return
+            return new,self._coarse
         children=[[] for _ in range(q.q)]
         for y in range(new.q):children[quotient_address(q,relative_address(new,y,0))].append(y)
         out=[0]*new.q
@@ -167,5 +168,9 @@ class ExtensionCache:
             for y in ys[:-1]:
                 out[y]=sum(int(self._source[relative_address(new,y,z)]) for z in range(new.s))%self.p
             out[ys[-1]]=(self._coarse[p]-sum(out[y] for y in ys[:-1]))%self.p
-        self.q=new;self._coarse=out;self.generation+=1
+        return new,out
+    def refine(self,ks,expected_generation):
+        if self.generation!=expected_generation:raise ValueError("stale generation")
+        q,a=self.refined(ks)
+        if q!=self.q:self.q=q;self._coarse=a;self.generation+=1
     def selected(self):return evaluate(self.q,self._coarse,self.p)
