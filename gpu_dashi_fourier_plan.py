@@ -29,9 +29,13 @@ class NativePlan:
     ops: tuple
     algorithm: str
     modulus: int | None=None
+    output_n: int | None=None
+    @property
+    def result_n(self):
+        return self.n if self.output_n is None else self.output_n
     @property
     def capacity(self):
-        return max([self.n]+[op.n for op in self.ops])
+        return max([self.n,self.result_n]+[op.n for op in self.ops])
     @property
     def metadata_bytes(self):
         tables={id(a):a for op in self.ops for a in (op.table,op.phase) if a is not None}

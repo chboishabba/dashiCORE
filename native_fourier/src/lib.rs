@@ -144,3 +144,6 @@ mod tests {
         assert!(Plan::new(9,&[3,2],false).is_err());
     }
 }
+
+// Exact packed support/sign consumers; separate from general complex amplitudes.
+pub mod packed;

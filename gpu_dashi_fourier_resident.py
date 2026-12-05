@@ -188,6 +188,7 @@ class ResidentFourier:
 
     def _record_io(self):
         n=self.p.n*self.p.dtype.itemsize
+        result_bytes=self.p.result_n*self.p.dtype.itemsize
         self.upload_cmd=self._command();self._begin(self.upload_cmd)
         self._copy(self.upload_cmd,self.io[0],self.buffers[0][0],n)
         self._barrier(self.upload_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -199,7 +200,7 @@ class ResidentFourier:
         self._barrier(self.download_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT,
                       vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT)
-        self._copy(self.download_cmd,self.buffers[self.final][0],self.io[0],n)
+        self._copy(self.download_cmd,self.buffers[self.final][0],self.io[0],result_bytes)
         self._barrier(self.download_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
                       vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
         vk.vkEndCommandBuffer(self.download_cmd)
@@ -224,7 +225,7 @@ class ResidentFourier:
     def download(self):
         if not self._ran or self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("no completed result")
         t=self._submit(self.download_cmd)
-        return _read_buffer(self.d,self.io[1],(self.p.n,),self.p.dtype),t
+        return _read_buffer(self.d,self.io[1],(self.p.result_n,),self.p.dtype),t
 
     def submit_io(self,x):
         """Enqueue upload, complete compute plan, download in one submission.
@@ -253,7 +254,7 @@ class ResidentFourier:
     def retire_io(self):
         if not self._batch:raise RuntimeError("no outstanding IO submission")
         t=self._retire()
-        out=_read_buffer(self.d,self.io[1],(self.p.n,),self.p.dtype)
+        out=_read_buffer(self.d,self.io[1],(self.p.result_n,),self.p.dtype)
         self._batch=False
         return out,t
 
