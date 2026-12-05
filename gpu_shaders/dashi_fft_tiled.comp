@@ -31,15 +31,51 @@ void main(){
         C v=C(0);
         if(k<p.m){
             uint address=base+j*p.m+k;
-            v=src[(p.flags&256u)!=0u?rankAt(address):address];
+            uint q=(p.flags&256u)!=0u?rankAt(address):address;
+            v=src[q];
+            if((p.flags&4096u)!=0u){
+                v=cmul(v,roots[p.n+q]);
+                if(q==0u)v+=S(p.n)*src[p.n];
+            }
         }
         a[i]=v;
+    }
+    // Rader side coordinate: first forward retains x[0], first inverse
+    // retains DC = x[0] + sum(nonzero source); all later groups copy it.
+    if((p.flags&2048u)!=0u && gl_WorkGroupID.x==0u && lane==0u){
+        dst[p.n]=(p.flags&8192u)!=0u?src[0]:((p.flags&4096u)!=0u?src[p.n]+src[0]:src[p.n]);
     }
     barrier();
     uint span=1u;
     for(uint h=0u;h<count;++h){
         uint r=radix(h);span*=r;uint prev=span/r;
-        for(uint i=lane;i<R*B;i+=64u){
+        if(r==2u||r==3u||r==4u){
+            for(uint i=lane;i<(R/r)*B;i+=64u){
+                uint j=i/B,k=k0+i%B,off=(j/prev)*span+j%prev;
+                uint q0=off*B+i%B,q1=q0+prev*B;
+                uint e=((j%prev)*p.m+k)*(p.n/(p.m*span));
+                C x0=C(0),x1=C(0),x2=C(0),x3=C(0);
+                if(k<p.m){
+                    x0=(h&1u)==0u?a[q0]:b[q0];
+                    x1=cmul((h&1u)==0u?a[q1]:b[q1],roots[e]);
+                    if(r>=3u){uint q2=q1+prev*B;x2=cmul((h&1u)==0u?a[q2]:b[q2],roots[2u*e]);}
+                    if(r==4u){uint q3=q1+2u*prev*B;x3=cmul((h&1u)==0u?a[q3]:b[q3],roots[3u*e]);}
+                }
+                C y0,y1,y2=C(0),y3=C(0);
+                if(r==2u){y0=x0+x1;y1=x0-x1;}
+                else if(r==3u){
+                    C s=x1+x2,t=x0-S(0.5)*s,d=x1-x2;
+                    C z=C(-d.y,d.x)*roots[p.n/3u].y;
+                    y0=x0+s;y1=t+z;y2=t-z;
+                }else{
+                    C s=x0+x2,t=x0-x2,u=x1+x3,v=x1-x3;
+                    C z=C(-v.y,v.x)*roots[p.n/4u].y;
+                    y0=s+u;y1=t+z;y2=s-u;y3=t-z;
+                }
+                if((h&1u)==0u){b[q0]=y0;b[q1]=y1;if(r>=3u)b[q1+prev*B]=y2;if(r==4u)b[q1+2u*prev*B]=y3;}
+                else{a[q0]=y0;a[q1]=y1;if(r>=3u)a[q1+prev*B]=y2;if(r==4u)a[q1+2u*prev*B]=y3;}
+            }
+        }else for(uint i=lane;i<R*B;i+=64u){
             uint j=i/B,k=k0+i%B,localK=j%span,off=(j/span)*span;
             C sum=C(0);
             if(k<p.m){

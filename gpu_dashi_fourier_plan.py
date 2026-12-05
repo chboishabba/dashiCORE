@@ -242,15 +242,77 @@ def pack_initial_gathers(ops):
         else:out.append(op)
     return tuple(out)
 
-def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,global_fusion=True,packed_gather=True):
+def _prime(n):
+    from math import isqrt
+    return n>=2 and all(n%d for d in range(2,isqrt(n)+1))
+
+def _generator(p):
+    from math import isqrt
+    n=p-1;m=n;f=[];d=2
+    while d*d<=m:
+        if m%d==0:
+            f.append(d)
+            while m%d==0:m//=d
+        d+=1
+    if m>1:f.append(m)
+    return next(g for g in range(2,p) if all(pow(g,n//q,p)!=1 for q in f))
+
+def _as_tiled(ops):
+    out=[]
+    for op in fuse_global(ops):
+        if op.kind=="tiled":out.append(op)
+        else:
+            n,s,r,norm=op.params
+            out.append(Op("tiled",n,(n,s//r,r-1,1|(256 if op.kind=="first" else 0)|(512 if norm else 0)),op.table,op.phase))
+    return out
+
+def _rader(n,inverse,dtype,schedule,kernel_fft):
+    from dataclasses import replace
+    L=n-1;g=_generator(n)
+    # Rader (classical) reversed generator input and positive generator output.
+    orbit=np.array([pow(g,j,n) for j in range(L)],dtype=np.uint32)
+    rev=orbit[(-np.arange(L))%L]
+    sign=1 if inverse else -1
+    b=np.exp(sign*2j*np.pi*orbit.astype(np.float64)/n).astype(dtype)
+    kernel=readonly(np.asarray(kernel_fft(b) if kernel_fft is not None else np.fft.fft(b),dtype=dtype))
+    f=_as_tiled(ct(L,False,dtype,schedule));iv=_as_tiled(ct(L,True,dtype,schedule))
+    for i,op in enumerate(f):
+        a,m,r,flags=op.params
+        f[i]=replace(op,n=n,params=(a,m,r,flags|2048|(8192 if i==0 else 0)),
+                     phase=readonly(rev[op.phase]) if i==0 else op.phase)
+    for i,op in enumerate(iv):
+        a,m,r,flags=op.params
+        iv[i]=replace(op,n=n,params=(a,m,r,flags|2048|(4096 if i==0 else 0)),
+                      table=readonly(np.concatenate((op.table,kernel))) if i==0 else op.table)
+    idx=np.empty(n,dtype=np.uint32);idx[0]=L;idx[orbit]=np.arange(L,dtype=np.uint32)
+    scale=np.full(n,1/n if inverse else 1,dtype=dtype)
+    return tuple(f+iv+[affine(idx,scale,n,dtype)])
+
+def prepare_native_plan(handles,n,inverse,dtype,schedule,workspace_limit=256<<20,**kw):
+    """Actual native fixed chirp/Rader kernel preparation, charged setup."""
+    from gpu_dashi_fourier_resident import ResidentFourier
+    def kernel_fft(b):
+        q=compile_plan(len(b),False,b.dtype,schedule,workspace_limit,prime_algorithm="bluestein")
+        if not smooth(len(b)):raise ValueError("setup kernel requires smooth length")
+        r=ResidentFourier(handles,q);y,_=r.run_io(np.ascontiguousarray(b));r.close()
+        return y
+    return compile_plan(n,inverse,dtype,schedule,workspace_limit,kernel_fft=kernel_fft,**kw)
+
+def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,global_fusion=True,packed_gather=True,kernel_fft=None,prime_algorithm="auto"):
     dtype=np.dtype(dtype)
     if dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not 1<=n<=MAX_N:
         raise ValueError("unsupported length or precision")
     if 3*n*dtype.itemsize>workspace_limit:
         raise ValueError("native workspace budget exceeded")
+    if prime_algorithm not in ("auto","bluestein","rader"):raise ValueError("prime algorithm")
+    eligible=n>16 and _prime(n) and smooth(n-1)
+    if prime_algorithm=="rader" and not eligible:raise ValueError("Rader requires smooth prime-minus-one")
     if smooth(n):
         ops=ct(n,inverse,dtype,schedule); algorithm="mixed-radix"
+    elif eligible and prime_algorithm!="bluestein" and fuse and global_fusion:
+        ops=_rader(n,inverse,dtype,schedule,kernel_fft);algorithm="rader"
     else:
+        if prime_algorithm=="rader":raise ValueError("Rader requires global tiled execution")
         # Arbitrary unsupported factors: linear chirp convolution, zero padded.
         L=1<<(2*n-2).bit_length()
         if L>MAX_N: raise ValueError("Bluestein workspace length exceeds native bound")
@@ -265,7 +327,7 @@ def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,gl
         b[L-n+1:]=np.conj(w[1:][::-1].astype(np.complex128))
         # Setup only: fixed kernel spectrum, independently cached with this plan.
         # Runtime input never goes through NumPy FFT. Setup cost must be reported.
-        kernel=np.fft.fft(b).astype(dtype)
+        kernel=np.asarray(kernel_fft(b.astype(dtype)) if kernel_fft is not None else np.fft.fft(b),dtype=dtype)
         idx=np.full(L,ZERO,dtype=np.uint32);idx[:n]=np.arange(n,dtype=np.uint32)
         pad=np.zeros(L,dtype=dtype);pad[:n]=w
         ops=(affine(idx,pad,n,dtype),)+ct(L,False,dtype,schedule)+(

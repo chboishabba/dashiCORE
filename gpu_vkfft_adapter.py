@@ -134,7 +134,7 @@ class VkFFTExecutor:
         self.handles = handles
         self.strict = bool(strict)
         self._strict_poisoned = False
-        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=1):
+        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=2):
             raise RuntimeError("rebuild checked VkFFT Vulkan binding for strict comparison")
         if self.strict and fft_backend != "vkfft-vulkan":
             raise ValueError("strict comparison requires explicit Vulkan VkFFT")
@@ -192,8 +192,11 @@ class VkFFTExecutor:
 
     def _coerce_input(self, x: np.ndarray) -> np.ndarray:
         arr = np.asarray(x)
-        if self.strict and (arr.dtype != np.dtype("complex64") or not arr.flags.c_contiguous):
-            raise ValueError("strict Vulkan binding requires contiguous complex64; no cast")
+        if self.strict and (arr.dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not arr.flags.c_contiguous):
+            raise ValueError("strict Vulkan binding requires contiguous explicit complex precision; no cast")
+        if self.strict and arr.dtype==np.dtype("complex128") and not self.handles.shader_float64_enabled:
+            raise ValueError("shaderFloat64 not enabled")
+        if self.strict:return arr
         if self.fft_backend == "numpy":
             return arr
         # Vulkan binding assumes complex64; promote real or higher-precision complex to complex64.
@@ -297,6 +300,8 @@ class VkFFTExecutor:
 
     def _build_vulkan_plan(self, arr: np.ndarray, direction: str, key: _PlanKey) -> Optional[_PlanCtx]:
         assert self.handles is not None
+        if self.strict and (arr.dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not arr.flags.c_contiguous or (arr.dtype==np.dtype("complex128") and not self.handles.shader_float64_enabled)):
+            raise ValueError("strict Vulkan precision/feature admission")
         try:
             bytes_len = arr.nbytes
             usage = (
@@ -337,6 +342,7 @@ class VkFFTExecutor:
                     buffer=self._as_u64(device_buffer),
                     scratch_buffer=self._as_u64(scratch_buffer),
                     inverse=direction == "ifft",
+                    **({"double_precision":arr.dtype==np.dtype("complex128")} if getattr(vkfft_vulkan_py,"strict_contract_version",0)==2 else {}),
                 )
             else:
                 cfg = {

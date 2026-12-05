@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from statistics import median
 import numpy as np
-from gpu_dashi_fourier_plan import compile_plan,rust_schedule
+from gpu_dashi_fourier_plan import compile_plan,prepare_native_plan,rust_schedule
 from gpu_dashi_fourier_resident import ResidentFourier
 from gpu_vulkan_dispatcher import create_vulkan_handles,VulkanDispatchConfig,vk
 from gpu_vkfft_adapter import VkFFTExecutor
@@ -26,21 +26,26 @@ def main():
     ap.add_argument("--repeats",type=int,default=7)
     ap.add_argument("--unfused",action="store_true",help="disable LDS stage fusion")
     ap.add_argument("--local-fusion",action="store_true",help="use initial contiguous LDS fusion only")
+    ap.add_argument("--fp64",action="store_true")
+    ap.add_argument("--prime-algorithm",choices=("auto","bluestein","rader"),default="auto")
+    ap.add_argument("--host-kernel-setup",action="store_true",help="explicit legacy setup control")
     args=ap.parse_args()
     if args.repeats<3:raise ValueError("at least three repeats")
-    h=create_vulkan_handles(VulkanDispatchConfig(device_index=args.device))
+    dtype=np.complex128 if args.fp64 else np.complex64
+    h=create_vulkan_handles(VulkanDispatchConfig(device_index=args.device,shader_float64=args.fp64))
     rng=np.random.default_rng(369)
     # Intentionally no automatic fallback/cleanup on uncertain GPU retirement:
     # failed process emits no successful benchmark result.
     v=VkFFTExecutor(handles=h,fft_backend="vkfft-vulkan",strict=True,timing_enabled=False)
     for n in args.sizes:
-        x=(rng.normal(size=n)+1j*rng.normal(size=n)).astype(np.complex64)
+        x=(rng.normal(size=n)+1j*rng.normal(size=n)).astype(dtype)
         for inv in (False,True):
-            p,compile_ms=ms(compile_plan,n,inv,np.complex64,lambda n,i:rust_schedule(args.rust,n,i),fuse=not args.unfused,global_fusion=not args.local_fusion)
+            compiler=compile_plan if args.host_kernel_setup else lambda *a,**kw:prepare_native_plan(h,*a,**kw)
+            p,compile_ms=ms(compiler,n,inv,dtype,lambda n,i:rust_schedule(args.rust,n,i),fuse=not args.unfused,global_fusion=not args.local_fusion,prime_algorithm=args.prime_algorithm)
             d=ResidentFourier(h,p)
             arr=x.reshape(1,n) # same 1D transform via existing fft2 ABI
             vp,v_setup=ms(v._get_plan,arr,"ifft" if inv else "fft")
-            if vp is None or vp.backend!="vulkan" or vp.key.dtype!=np.dtype("complex64"):
+            if vp is None or vp.backend!="vulkan" or vp.key.dtype!=np.dtype(dtype):
                 raise RuntimeError("incorrect comparator backend or precision")
             dt=[];vt=[];du=[];vu=[];dd=[];vd=[];dw=[];vw=[]
             for rep in range(args.repeats+1):
@@ -55,7 +60,7 @@ def main():
                 if rep:
                     dt.append(t);vt.append(t2);du.append(u);vu.append(u2);dd.append(r);vd.append(r2)
                     dw.append(u+t+r);vw.append(u2+t2+r2)
-            print(json.dumps({"n":n,"inverse":inv,"algorithm":p.algorithm,"dtype":"complex64",
+            print(json.dumps({"n":n,"inverse":inv,"algorithm":p.algorithm,"dtype":str(np.dtype(dtype)),
                 "device":args.device,"fused_stages":sum(op.kind in ("fused","tiled") for op in p.ops),"global_tiled_groups":sum(op.kind=="tiled" for op in p.ops),"dispatches":len(p.ops),"fusion_enabled":not args.unfused,"dashi_setup_ms":compile_ms+d.setup_ms,"vkfft_setup_ms":v_setup,
                 "dashi_compute_submit_wall_ms":median(dt),"vkfft_compute_submit_wall_ms":median(vt),
                 "dashi_upload_ms":median(du),"vkfft_upload_ms":median(vu),

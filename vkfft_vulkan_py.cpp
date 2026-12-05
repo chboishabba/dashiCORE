@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <limits>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -66,7 +67,7 @@ struct PyVkFFTPlan {
                 const std::vector<uint64_t>& dims,
                 uint64_t buffer_h,
                 uint64_t scratch_h,
-                bool inverse) {
+                bool inverse, bool double_precision) {
         physical_device = reinterpret_cast<VkPhysicalDevice>(physical_device_h);
         device = reinterpret_cast<VkDevice>(device_h);
         queue = reinterpret_cast<VkQueue>(queue_h);
@@ -88,8 +89,22 @@ struct PyVkFFTPlan {
         cfg.queue = &queue;
         cfg.commandPool = &command_pool;
         cfg.fence = &fence;
+        if (dims.empty() || dims.size()>3) throw std::runtime_error("unsupported FFT dimension count");
+        uint64_t bytes=double_precision?16:8;
+        for (uint64_t n : dims) {
+            if (n==0 || bytes>std::numeric_limits<uint64_t>::max()/n) throw std::runtime_error("invalid FFT shape");
+            bytes*=n;
+        }
+        if (bytes!=buffer_size_bytes) throw std::runtime_error("FFT precision/shape buffer mismatch");
+        if (double_precision) {
+            VkPhysicalDeviceFeatures features{};
+            vkGetPhysicalDeviceFeatures(physical_device,&features);
+            if (!features.shaderFloat64) throw std::runtime_error("shaderFloat64 unsupported");
+        }
+        cfg.doublePrecision = double_precision ? 1 : 0;
         cfg.FFTdim = static_cast<uint64_t>(dims.size());
-        for (size_t i = 0; i < dims.size() && i < 3; i++) cfg.size[i] = dims[i];
+        // NumPy C-order: fastest-changing dimension first for VkFFT.
+        for (size_t i = 0; i < dims.size(); i++) cfg.size[i] = dims[dims.size()-1-i];
 
         cfg.buffer = &buffer;
         cfg.bufferSize = &buffer_size;
@@ -269,7 +284,7 @@ struct PyVkFFTPlan {
 };
 
 PYBIND11_MODULE(vkfft_vulkan_py, m) {
-    m.attr("strict_contract_version") = 1;
+    m.attr("strict_contract_version") = 2;
     py::class_<PyVkFFTPlan>(m, "VkFFTPlan")
         .def(py::init([](py::object physical_device,
                          py::object device,
@@ -281,7 +296,7 @@ PYBIND11_MODULE(vkfft_vulkan_py, m) {
                          std::vector<uint64_t> dims,
                          py::object buffer,
                          py::object scratch_buffer,
-                         bool inverse) {
+                         bool inverse, bool double_precision) {
             return new PyVkFFTPlan(
                 as_u64(physical_device),
                 as_u64(device),
@@ -293,7 +308,7 @@ PYBIND11_MODULE(vkfft_vulkan_py, m) {
                 dims,
                 as_u64(buffer),
                 scratch_buffer.is_none() ? 0ULL : as_u64(scratch_buffer),
-                inverse);
+                inverse, double_precision);
         }),
         py::arg("physical_device"),
         py::arg("device"),
@@ -305,7 +320,8 @@ PYBIND11_MODULE(vkfft_vulkan_py, m) {
         py::arg("dims"),
         py::arg("buffer"),
         py::arg("scratch_buffer") = py::none(),
-        py::arg("inverse") = false)
+        py::arg("inverse") = false,
+        py::arg("double_precision") = false)
         .def("exec", &PyVkFFTPlan::exec)
         .def("exec_timed", &PyVkFFTPlan::exec_timed);
 }
