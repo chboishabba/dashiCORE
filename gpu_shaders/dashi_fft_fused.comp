@@ -1,0 +1,48 @@
+#version 450
+#ifdef DASHI_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#define C dvec2
+#define S double
+#else
+#define C vec2
+#define S float
+#endif
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { C src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { C dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Roots { C roots[]; };
+layout(std430,set=0,binding=3) readonly buffer Indices { uint idx[]; };
+layout(push_constant) uniform Params { uint n; uint initial_span; uint packed; uint flags; } p;
+shared C a[256];
+shared C b[256];
+C cmul(C x,C y){return C(x.x*y.x-x.y*y.y,x.x*y.y+x.y*y.x);}
+uint radix(uint i){return 1u+((p.packed>>(4u*i))&15u);}
+void main(){
+    uint count=p.flags&7u;
+    uint tile=p.initial_span;
+    for(uint h=0;h<count;++h)tile*=radix(h);
+    uint base=gl_WorkGroupID.x*tile;
+    uint lane=gl_LocalInvocationID.x;
+    for(uint i=lane;i<tile;i+=64u)
+        a[i]=src[(p.flags&256u)!=0u?idx[base+i]:base+i];
+    barrier();
+    uint span=p.initial_span;
+    for(uint h=0;h<count;++h){
+        uint r=radix(h);span*=r;uint m=span/r;
+        for(uint i=lane;i<tile;i+=64u){
+            uint k=i%span,off=(i/span)*span;
+            C sum=C(0);
+            for(uint j=0;j<r;++j){
+                uint q=off+j*m+k%m;
+                C v=(h&1u)==0u?a[q]:b[q];
+                sum+=cmul(v,roots[(j*k*(p.n/span))%p.n]);
+            }
+            if((h&1u)==0u)b[i]=sum;else a[i]=sum;
+        }
+        barrier();
+    }
+    for(uint i=lane;i<tile;i+=64u){
+        C v=(count&1u)==0u?a[i]:b[i];
+        dst[base+i]=(p.flags&512u)!=0u?v/S(p.n):v;
+    }
+}

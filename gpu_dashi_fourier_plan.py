@@ -104,7 +104,41 @@ def optimize(ops,dtype):
         else: out.append(op)
     return tuple(out)
 
-def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20):
+
+FUSED_TILE=256
+def fused_span(op):
+    n,span,packed,flags=op.params
+    for i in range(flags&7):
+        span*=1+((packed>>(4*i))&15)
+    return span
+
+def fuse_stages(ops, max_tile=FUSED_TILE):
+    """Greedy locality partition; retain unfused oracle."""
+    out=[]; i=0
+    while i<len(ops):
+        a=ops[i]
+        if a.kind not in ("first","butterfly","stage"):
+            out.append(a);i+=1;continue
+        n,s,r,norm=a.params
+        start=s//r
+        end=s;packed=r-1;count=1;j=i+1
+        while j<len(ops) and count<4 and not norm:
+            b=ops[j]
+            if b.kind not in ("butterfly","stage") or b.table is not a.table:
+                break
+            nn,ss,rr,normal=b.params
+            if nn!=n or ss!=end*rr or ss>max_tile:
+                break
+            packed|=(rr-1)<<(4*count);count+=1;end=ss;norm=normal;j+=1
+        if count>1 and end<=max_tile:
+            flags=count | (256 if a.kind=="first" else 0) | (512 if norm else 0)
+            out.append(Op("fused",n,(n,start,packed,flags),a.table,a.phase))
+            i=j
+        else:
+            out.append(a);i+=1
+    return tuple(out)
+
+def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True):
     dtype=np.dtype(dtype)
     if dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not 1<=n<=MAX_N:
         raise ValueError("unsupported length or precision")
@@ -135,6 +169,7 @@ def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20):
             affine(np.arange(n),w/n if inverse else w,L,dtype),)
         algorithm="bluestein"
     ops=optimize(ops,dtype)
+    if fuse: ops=fuse_stages(ops)
     p=NativePlan(n,dtype,inverse,ops,algorithm)
     # Two device amplitude buffers, host IO staging, immutable tables and setup staging.
     # Explicit allocation admission, excludes driver overhead/allocator granularity.

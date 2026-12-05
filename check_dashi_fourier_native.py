@@ -5,6 +5,18 @@ from gpu_dashi_fourier_plan import compile_plan, rust_schedule, structured_plan,
 
 def emulate(p,x):
     for op in p.ops:
+        if op.kind=="fused":
+            n,span,packed,flags=op.params
+            if flags&256:x=x[op.phase]
+            for h in range(flags&7):
+                r=1+((packed>>(4*h))&15);span*=r;m=span//r
+                i=np.arange(n);base=i//span*span;k=i%span
+                y=np.zeros(n,dtype=p.dtype)
+                for j in range(r):
+                    y+=x[base+j*m+k%m]*op.table[(j*k*(n//span))%n]
+                x=y
+            if flags&512:x=x/n
+            continue
         if op.kind=="affine":
             y=np.zeros(op.n,dtype=p.dtype);valid=op.table!=ZERO
             y[valid]=x[op.table[valid]]*op.phase[valid]
@@ -38,6 +50,9 @@ def main():
             for inv in (False,True):
                 p=compile_plan(n,inv,dtype,schedule)
                 err=compare(p,x,emulate(p,x));count+=1
+                baseline=compile_plan(n,inv,dtype,schedule,fuse=False)
+                compare(baseline,x,emulate(baseline,x));count+=1
+                assert len(p.ops)<=len(baseline.ops)
                 key=str(np.dtype(dtype));worst[key]=max(worst.get(key,0),err)
         x=(rng.normal(size=27)+1j*rng.normal(size=27)).astype(dtype)
         a=np.arange(27)[::-1]; b=np.roll(np.arange(27),3)
