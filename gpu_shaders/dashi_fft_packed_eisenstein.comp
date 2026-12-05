@@ -1,0 +1,32 @@
+#version 450
+// Signed support/positive bitplanes, 32 original trits per word pair.
+// Tensor character masks, not a cyclic Nth-root transform.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uvec2 words[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Masks { uvec2 masks[]; };
+layout(push_constant) uniform Params { uint wordsN; uint n; uint count; uint reserved; } p;
+shared ivec2 sum[64];
+int signedSum(uint s,uint positive,uint mask){
+ uint active=s&mask;
+ return 2*bitCount(active&positive)-bitCount(active);
+}
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ ivec2 accum=ivec2(0);
+ for(uint i=lane;i<p.wordsN;i+=64u){
+  uint remaining=p.n-32u*i;
+  uint valid=remaining>=32u?0xffffffffu:(1u<<remaining)-1u;
+  uint s=words[i].x&valid,pos=words[i].y&s;
+  uvec2 m=masks[k*p.wordsN+i];
+  int c0=signedSum(s,pos,m.x),c1=signedSum(s,pos,m.y);
+  int c2=signedSum(s,pos,valid)-c0-c1;
+  accum+=ivec2(c0-c2,c1-c2);
+ }
+ sum[lane]=accum;barrier();
+ for(uint step=32u;step>0u;step>>=1u){
+  if(lane<step)sum[lane]+=sum[lane+step];
+  barrier();
+ }
+ if(lane==0u)dst[k]=sum[0];
+}

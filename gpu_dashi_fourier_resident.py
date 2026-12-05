@@ -110,6 +110,8 @@ class ResidentFourier:
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
+        if any(op.kind=="packed_eisenstein" for op in p.ops) and props.maxComputeSharedMemorySize<512:
+            raise ValueError("packed reduction LDS limit exceeded")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)
         self.fence=self._own(vk.vkCreateFence(d,vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),None),vk.vkDestroyFence)

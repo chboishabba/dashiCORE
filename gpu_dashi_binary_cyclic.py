@@ -54,3 +54,14 @@ def emulate_cyclic(n,p,x,spectrum,schedule):
     y=ntt_emulate(compile_ntt(m,p,True,schedule),v).astype(np.uint64)
     out=y[:n].copy();out[:n-1]+=y[n:2*n-1]
     return (out%p).astype(np.uint32)
+
+def prepare_cyclic(handles,kernel,p,schedule,workspace_limit=256<<20):
+    """Explicit one-time native preparation; setup readback/upload is charged."""
+    from gpu_dashi_fourier_resident import ResidentFourier
+    x=kernel_input(kernel,p)
+    plan=compile_kernel_preparation(len(kernel),p,schedule,workspace_limit)
+    receiver=ResidentFourier(handles,plan)
+    # On uncertain retirement, existing receiver refuses release. Do not fall back.
+    spectrum,_=receiver.run_io(x)
+    receiver.close()
+    return compile_cyclic(len(kernel),p,spectrum,schedule,workspace_limit)

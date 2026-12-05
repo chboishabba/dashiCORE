@@ -155,6 +155,8 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="packed_eisenstein":
+        return op.params[2]
     if op.kind in ("tiled","ntt_tiled","eisenstein_tiled"):
         return tiled_geometry(op)[3]
     if op.kind=="fused":
