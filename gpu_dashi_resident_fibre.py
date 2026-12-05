@@ -18,7 +18,9 @@ def _payload(p):return 12*p.capacity+2*p.metadata_bytes
 
 def child_layout(mapping,parents):
     children=[[] for _ in range(parents)]
-    for y,p in enumerate(mapping):children[int(p)].append(y)
+    for y,p in enumerate(mapping):
+        if not 0<=int(p)<parents:raise ValueError("invalid parent chart")
+        children[int(p)].append(y)
     if any(not v for v in children) or len({len(v) for v in children})!=1:raise ValueError("nonuniform nested quotient")
     omitted=np.zeros(len(mapping),dtype=np.uint32)
     offsets=[0];siblings=[]
@@ -28,6 +30,8 @@ def child_layout(mapping,parents):
     return omitted, [int(v) for v in mapping]+list(map(int,omitted))+offsets+siblings
 
 def refinement_plan(old,new,p,chunk=256):
+    if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded refinement chunk")
+    if new.q<=old.q or new.q%old.q:raise ValueError("strict nested quotient")
     lanes=1 if p else 9
     if p:
         mapping=[quotient_address(old,relative_address(new,y,0)) for y in range(new.q)]
@@ -60,6 +64,8 @@ class ResidentFibreCache:
         self.failed=False;self._query=None;self._query_key=None;self._uncertain=[]
         self.words=(cache._source.reshape(-1).astype(np.uint32).copy() if modulus else pack_c9_rank(cache._source))
         fineplan=NativePlan(len(self.words),np.dtype("uint32"),False,(),"fine-source")
+        coarse_size=cache.fibre.q*9 if not modulus else cache.q.q
+        if _payload(fineplan)+12*(coarse_size+2+4*capacity)+8>self.limit:raise ValueError("initial fine/coarse workspace")
         self.fine=ResidentFourier(handles,fineplan)
         try:
             self.fine.upload(self.words)
@@ -151,6 +157,7 @@ class ResidentFibreCache:
                     if graph._pending:self._uncertain.extend([graph,target])
                     else:graph.close();target.close()
                 elif not target._borrowers:target.close()
+                else:self._uncertain.append(target)
                 raise
             self.r.close();self.r=target
         if self.modulus:self.cache.q=new

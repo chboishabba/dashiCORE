@@ -12,6 +12,8 @@ from gpu_vulkan_dispatcher import vk, HOST_VISIBLE_COHERENT, _write_buffer, _rea
 from gpu_common_methods import compile_shader,resolve_shader,resolve_spv
 
 class ResidentFourier:
+    # Constructor failure after uncertain submission must retain all borrowed owners.
+    _quarantine=[]
     def __init__(self,handles,plan,*,_metadata_owner=None,_device_bindings=None):
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
@@ -43,7 +45,8 @@ class ResidentFourier:
         try:
             self._build()
         except BaseException:
-            if not self._pending: self.close()
+            if not self._pending:self.close()
+            else:self._quarantine.append(self)
             raise
         if self._metadata_owner is not None:
             self._metadata_owner._borrowers+=1;self._borrowed=True
