@@ -10,7 +10,8 @@ import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,FUSED_TILE,readonly,ct,fuse_global,tiled_geometry
 
 # Original Paper9 primes plus conventional NTT-friendly ternary lanes.
-FIELDS={998244353:3,1004535809:3,1811939329:13,2013265921:31}
+FIELDS={998244353:3,1004535809:3,1811939329:13,2013265921:31,
+        483729409:23,1088391169:11}
 
 @lru_cache(None)
 def check_field(p):

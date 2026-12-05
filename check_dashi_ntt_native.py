@@ -38,6 +38,21 @@ def main():
                         got,_=r.run_io(x)
                         assert np.array_equal(got,want)
                         r.close();checks+=1
+    # Deep ternary scalar lanes: a delta has a known character spectrum.
+    # Avoid quadratic dense verification at these sizes.
+    for p,n in ((483729409,19683),(1088391169,531441)):
+        if n>19683 and not args.gpu:continue
+        x=np.zeros(n,dtype=np.uint32);x[7]=p-1
+        z=pow(FIELDS[p],(p-1)//n,p)
+        want=np.fromiter(((p-1)*pow(z,7*k,p)%p for k in range(n)),dtype=np.uint32,count=n)
+        plan=compile_ntt(n,p,False,schedule)
+        if n<=19683:
+            assert np.array_equal(emulate(plan,x),want);checks+=1
+        if args.gpu:
+            r=ResidentFourier(h,plan);got,_=r.run_io(x)
+            assert np.array_equal(got,want);r.close();checks+=1
+            inv=compile_ntt(n,p,True,schedule);r=ResidentFourier(h,inv);got,_=r.run_io(want)
+            assert np.array_equal(got,x);r.close();checks+=1
     if args.gpu:h.close()
     print("PASS",checks,"exact NTT comparisons; GPU requested:",args.gpu)
 if __name__=="__main__":main()
