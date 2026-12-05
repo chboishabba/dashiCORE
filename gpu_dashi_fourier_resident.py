@@ -135,6 +135,8 @@ class ResidentFourier:
             raise ValueError("coarse fibre consumer LDS limit")
         if any(op.kind=="swar_phase" for op in p.ops) and props.maxComputeSharedMemorySize<2048:
             raise ValueError("SWAR phase pipeline LDS limit")
+        if any(op.kind=="carry_block_status" for op in p.ops) and (props.maxComputeWorkGroupInvocations<256 or props.maxComputeWorkGroupSize[0]<256 or props.maxComputeSharedMemorySize<4096):
+            raise ValueError("hierarchical carry block resources")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,queueFamilyIndex=self.h.queue_family_index),None),vk.vkDestroyCommandPool)
         self.fence=self._own(vk.vkCreateFence(d,vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),None),vk.vkDestroyFence)
@@ -157,6 +159,15 @@ class ResidentFourier:
         else:
             self.buffers=[self._buffer(size),self._buffer(size)]
             self._buffer_sizes=[size,size];self.io=self._buffer(size,True)
+        routes=tuple((i%2,(i+1)%2,-1) for i in range(len(p.ops)))
+        final=len(p.ops)%2
+        if p.algorithm=="dual-limb-integer":
+            if self._device_bindings:raise ValueError("carry graph cannot borrow external buffers")
+            from gpu_dashi_limb_integer import carry_routes
+            routes,scratch,final=carry_routes(p)
+            for words in scratch:
+                if words*4>props.maxStorageBufferRange:raise ValueError("carry summary resource")
+                self.buffers.append(self._buffer(words*4));self._buffer_sizes.append(words*4)
         if not p.ops:
             self.final=0; self.compute=None
             self._record_io()
@@ -203,7 +214,9 @@ class ResidentFourier:
             return metadata[key]
         for i,(op,ds) in enumerate(zip(p.ops,sets)):
             a=table(op.table);b=table(op.phase) if op.phase is not None else a
-            infos=[(self.buffers[i%2][0],self._buffer_sizes[i%2]),(self.buffers[(i+1)%2][0],self._buffer_sizes[(i+1)%2]),a,b]
+            src,dst,aux=routes[i]
+            infos=[(self.buffers[src][0],self._buffer_sizes[src]),(self.buffers[dst][0],self._buffer_sizes[dst]),a,b]
+            if aux>=0:infos[2]=(self.buffers[aux][0],self._buffer_sizes[aux])
             for j in range(4):
                 if (i,j) in self._device_bindings:
                     owner,index,nbytes=self._device_bindings[i,j]
@@ -233,7 +246,7 @@ class ResidentFourier:
                 vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT,
                 vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT)
         vk.vkEndCommandBuffer(self.compute)
-        self.final=len(p.ops)%2
+        self.final=final
         self._record_io()
 
     def _record_io(self):
@@ -281,7 +294,7 @@ class ResidentFourier:
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)
-        if self.p.algorithm in ("dual-signed-product","dual-limb-product"):
+        if self.p.algorithm in ("dual-signed-product","dual-limb-product","dual-limb-integer"):
             from gpu_dashi_dual_product import validate_dual_input
             validate_dual_input(self.p,x)
         _write_buffer(self.d,self.io[1],x)
@@ -331,7 +344,7 @@ class ResidentFourier:
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)
-        if self.p.algorithm in ("dual-signed-product","dual-limb-product"):
+        if self.p.algorithm in ("dual-signed-product","dual-limb-product","dual-limb-integer"):
             from gpu_dashi_dual_product import validate_dual_input
             validate_dual_input(self.p,x)
         _write_buffer(self.d,self.io[1],x)
@@ -381,6 +394,9 @@ class FourierPipeline:
         if not isinstance(slots,int) or not 1<=slots<=16:
             raise ValueError("bounded slot count required")
         per_slot=3*plan.capacity*plan.dtype.itemsize
+        if plan.algorithm=="dual-limb-integer":
+            from gpu_dashi_limb_integer import carry_routes
+            per_slot+=4*sum(carry_routes(plan)[1])
         total=slots*per_slot+2*plan.metadata_bytes
         if total>workspace_limit:
             raise ValueError("pipeline workspace budget exceeded")

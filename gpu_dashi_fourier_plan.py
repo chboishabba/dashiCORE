@@ -174,6 +174,9 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="carry_init_status":return (op.params[0]+2+63)//64
+    if op.kind=="carry_block_status":return (op.params[0]+255)//256
+    if op.kind in ("carry_scan_status","carry_summary_status","carry_emit_status","carry_emit_blocks_status"):return (op.params[0]+63)//64
     if op.kind in ("crt_shell_project","crt_shell_ntt"):return op.params[2]
     if op.kind=="crt_shell_finish":return (op.params[1]+63)//64
     if op.kind=="fibre_edit_both":return (op.params[1]+63)//64

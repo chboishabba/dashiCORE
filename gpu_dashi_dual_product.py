@@ -48,7 +48,7 @@ def validate_dual_input(plan,x):
     a,b,U,V=map(int,meta[8+M:12+M])
     if x.dtype!=np.uint32 or x.shape!=(a+b,):raise ValueError("dual input layout")
     v=x.view(np.int32).astype(np.int64)
-    if plan.algorithm=="dual-limb-product" and np.any(v<0):raise ValueError("nonnegative limb coefficient")
+    if plan.algorithm in ("dual-limb-product","dual-limb-integer") and np.any(v<0):raise ValueError("nonnegative limb coefficient")
     if np.any(np.abs(v[:a])>U) or np.any(np.abs(v[a:])>V):raise ValueError("operand bound")
 
 def pack_dual(plan,a,b):
