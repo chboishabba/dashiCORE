@@ -16,7 +16,7 @@ layout(push_constant) uniform Params { uint count; uint radix; uint normalize; u
 C cmul(C a,C b){return C(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
 void main(){
  uint i=gl_GlobalInvocationID.x;if(i>=p.count)return;
- C v=C(0);uint offset=i*p.radix,half=p.count*p.radix;
- for(uint j=0u;j<p.radix;++j)v+=cmul(src[edge[offset+j]],roots[edge[half+offset+j]]);
+ C v=C(0);uint offset=i*p.radix,edgeBase=p.count*p.radix;
+ for(uint j=0u;j<p.radix;++j)v+=cmul(src[edge[offset+j]],roots[edge[edgeBase+offset+j]]);
  dst[i]=p.normalize!=0u?v/S(p.originalN):v;
 }

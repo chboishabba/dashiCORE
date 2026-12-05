@@ -17,6 +17,7 @@ shared C a[256];
 shared C b[256];
 C cmul(C x,C y){return C(x.x*y.x-x.y*y.y,x.x*y.y+x.y*y.x);}
 uint radix(uint i){return 1u+((p.packed>>(4u*i))&15u);}
+uint rankAt(uint i){return (p.flags&1024u)!=0u?(idx[i>>1u]>>((i&1u)*16u))&65535u:idx[i];}
 void main(){
     uint count=p.flags&7u;
     uint tile=p.initial_span;
@@ -24,7 +25,7 @@ void main(){
     uint base=gl_WorkGroupID.x*tile;
     uint lane=gl_LocalInvocationID.x;
     for(uint i=lane;i<tile;i+=64u)
-        a[i]=src[(p.flags&256u)!=0u?idx[base+i]:base+i];
+        a[i]=src[(p.flags&256u)!=0u?rankAt(base+i):base+i];
     barrier();
     uint span=p.initial_span;
     for(uint h=0;h<count;++h){

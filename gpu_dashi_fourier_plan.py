@@ -202,7 +202,32 @@ def fuse_global(ops):
         out.extend(dp[0][1]);i=j
     return tuple(out)
 
-def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,global_fusion=True):
+
+def pack_rank16(indices):
+    """Two lossless unsigned numeric rank addresses per u32; no shaderInt16."""
+    a=np.asarray(indices)
+    if a.ndim!=1 or not np.issubdtype(a.dtype,np.integer) or np.any(a<0) or np.any(a>65535):
+        raise ValueError("rank outside 16-bit carrier")
+    x=np.zeros(2*((len(a)+1)//2),dtype=np.uint32);x[:len(a)]=a
+    return readonly(x[::2]|(x[1::2]<<np.uint32(16)))
+
+def unpack_rank16(words,n):
+    i=np.arange(n,dtype=np.uint32)
+    return (words[i//2]>>((i&1)*16))&np.uint32(65535)
+
+def pack_initial_gathers(ops):
+    out=[]
+    for op in ops:
+        if op.n<=65536 and op.kind in ("fused","tiled") and op.params[3]&256:
+            n,m,r,f=op.params
+            out.append(Op(op.kind,op.n,(n,m,r,f|1024),op.table,pack_rank16(op.phase)))
+        elif op.n<=65536 and op.kind=="first":
+            n,s,r,f=op.params
+            out.append(Op(op.kind,op.n,(n,s,r,f|2),op.table,pack_rank16(op.phase)))
+        else:out.append(op)
+    return tuple(out)
+
+def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,global_fusion=True,packed_gather=True):
     dtype=np.dtype(dtype)
     if dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not 1<=n<=MAX_N:
         raise ValueError("unsupported length or precision")
@@ -234,6 +259,7 @@ def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20,*,fuse=True,gl
         algorithm="bluestein"
     ops=optimize(ops,dtype)
     if fuse: ops=fuse_global(ops) if global_fusion else fuse_stages(ops)
+    if packed_gather: ops=pack_initial_gathers(ops)
     p=NativePlan(n,dtype,inverse,ops,algorithm)
     # Two device amplitude buffers, host IO staging, immutable tables and setup staging.
     # Explicit allocation admission, excludes driver overhead/allocator granularity.

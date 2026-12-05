@@ -14,12 +14,13 @@ layout(std430,set=0,binding=2) readonly buffer Roots { C roots[]; };
 layout(push_constant) uniform Stage { uint n; uint span; uint radix; uint normalize; } p;
 C cmul(C a,C b){return C(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
 layout(std430,set=0,binding=3) readonly buffer Indices { uint idx[]; };
+uint rankAt(uint i){return (p.normalize&2u)!=0u?(idx[i>>1u]>>((i&1u)*16u))&65535u:idx[i];}
 void main(){
     uint i=gl_GlobalInvocationID.x;
     if(i>=p.n)return;
     uint base=(i/p.radix)*p.radix,k=i%p.radix;
-    C sum=src[idx[base]];
-    for(uint j=1;j<p.radix;++j)sum+=cmul(src[idx[base+j]],roots[(j*k*(p.n/p.radix))%p.n]);
-    if(p.normalize!=0)sum/=S(p.n);
+    C sum=src[rankAt(base)];
+    for(uint j=1;j<p.radix;++j)sum+=cmul(src[rankAt(base+j)],roots[(j*k*(p.n/p.radix))%p.n]);
+    if((p.normalize&1u)!=0u)sum/=S(p.n);
     dst[i]=sum;
 }

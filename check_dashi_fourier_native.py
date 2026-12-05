@@ -1,7 +1,7 @@
 """Local correctness harness; CPU emulation is not GPU performance."""
 import argparse
 import numpy as np
-from gpu_dashi_fourier_plan import compile_plan, rust_schedule, structured_plan, ZERO, tiled_geometry
+from gpu_dashi_fourier_plan import compile_plan, rust_schedule, structured_plan, ZERO, tiled_geometry, unpack_rank16
 
 def emulate(p,x):
     for op in p.ops:
@@ -15,7 +15,8 @@ def emulate(p,x):
             address=(group//chunks)*m*R+j*m+k
             valid=np.broadcast_to(k<m,address.shape)
             a=np.zeros(address.shape,dtype=p.dtype)
-            src=op.phase[address[valid]] if flags&256 else address[valid]
+            gather=unpack_rank16(op.phase,n) if flags&1024 else op.phase
+            src=gather[address[valid]] if flags&256 else address[valid]
             a[valid]=x[src]
             span=1
             for h in range(flags&7):
@@ -31,7 +32,7 @@ def emulate(p,x):
             x=y;continue
         if op.kind=="fused":
             n,span,packed,flags=op.params
-            if flags&256:x=x[op.phase]
+            if flags&256:x=x[unpack_rank16(op.phase,n) if flags&1024 else op.phase]
             for h in range(flags&7):
                 r=1+((packed>>(4*h))&15);span*=r;m=span//r
                 i=np.arange(n);base=i//span*span;k=i%span
@@ -50,9 +51,9 @@ def emulate(p,x):
             y=np.zeros(n,dtype=p.dtype)
             for j in range(r):
                 idx=base+j*m+k%m
-                if op.kind=="first":idx=op.phase[idx]
+                if op.kind=="first":idx=(unpack_rank16(op.phase,n) if norm&2 else op.phase)[idx]
                 y+=x[idx]*op.table[(j*k*(n//s))%n]
-            if norm:y/=n
+            if norm&1:y/=n
         x=y
     return x
 
@@ -78,6 +79,8 @@ def main():
                 compare(baseline,x,emulate(baseline,x));count+=1
                 local=compile_plan(n,inv,dtype,schedule,global_fusion=False)
                 compare(local,x,emulate(local,x));count+=1
+                unpacked=compile_plan(n,inv,dtype,schedule,packed_gather=False)
+                compare(unpacked,x,emulate(unpacked,x));count+=1
                 assert len(p.ops)<=len(local.ops)<=len(baseline.ops)
                 key=str(np.dtype(dtype));worst[key]=max(worst.get(key,0),err)
         x=(rng.normal(size=27)+1j*rng.normal(size=27)).astype(dtype)

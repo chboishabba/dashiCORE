@@ -17,6 +17,7 @@ shared C a[256];
 shared C b[256];
 C cmul(C x,C y){return C(x.x*y.x-x.y*y.y,x.x*y.y+x.y*y.x);}
 uint radix(uint h){return 1u+((p.packed>>(4u*h))&15u);}
+uint rankAt(uint i){return (p.flags&1024u)!=0u?(idx[i>>1u]>>((i&1u)*16u))&65535u:idx[i];}
 void main(){
     uint count=p.flags&7u,R=1u;
     for(uint h=0u;h<count;++h)R*=radix(h);
@@ -30,7 +31,7 @@ void main(){
         C v=C(0);
         if(k<p.m){
             uint address=base+j*p.m+k;
-            v=src[(p.flags&256u)!=0u?idx[address]:address];
+            v=src[(p.flags&256u)!=0u?rankAt(address):address];
         }
         a[i]=v;
     }
