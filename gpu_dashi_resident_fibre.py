@@ -83,14 +83,16 @@ class ResidentFibreCache:
         ks=tuple(indices);self._available()
         if not ks or len(ks)>65535 or any(not isinstance(k,(int,np.integer)) or not 0<=k<3**self.cache.depth for k in ks):raise ValueError("query")
         key=(self.cache.fibre,ks)
-        rows=[]
-        for k in ks:rows.extend((*low_masks(int(k)%9),*signed_digits(self.cache.fibre.coefficients(int(k)//9))))
-        Q=self.cache.fibre.q
-        op=Op("fibre_cached_consume",2*len(ks),(Q,len(ks),0,0),readonly(np.array(rows,dtype=np.uint32)),decode_table())
-        p=NativePlan(9*Q,np.dtype("uint32"),False,(op,),"cached-fibre-query",output_n=2*len(ks))
-        return self._query_result(key,p).view(np.int32).reshape(-1,2)
-    def _query_result(self,key,p):
+        def build():
+            rows=[]
+            for k in ks:rows.extend((*low_masks(int(k)%9),*signed_digits(self.cache.fibre.coefficients(int(k)//9))))
+            Q=self.cache.fibre.q
+            op=Op("fibre_cached_consume",2*len(ks),(Q,len(ks),0,0),readonly(np.array(rows,dtype=np.uint32)),decode_table())
+            return NativePlan(9*Q,np.dtype("uint32"),False,(op,),"cached-fibre-query",output_n=2*len(ks))
+        return self._query_result(key,build).view(np.int32).reshape(-1,2)
+    def _query_result(self,key,build):
         if key!=self._query_key:
+            p=build()
             if 12*(p.capacity+self.r.p.capacity)+2*(p.metadata_bytes+self.r.p.metadata_bytes)>self.limit:raise ValueError("combined cache/query budget")
             if self._query is not None:self._query.close();self._query=None;self._query_key=None
             q=ResidentFourier(self.handles,p)
@@ -130,12 +132,12 @@ class ResidentExtensionCache(ResidentFibreCache):
             new=self._seed(a0);self.r.close();self.r=new
         self.cache.q=q;self.cache._coarse=a;self.cache.generation+=1
     def selected(self):
-        from gpu_dashi_extension_fibre import compile_extension
-        self._available();q=self.cache.q;key=q
-        # Use same field consumer shader; cache contains joined coarse sums.
-        op=compile_extension(q,self.modulus,self.limit).ops[-1]
-        p=NativePlan(q.q,np.dtype("uint32"),False,(op,),"cached-extension-query",self.modulus,len(q.chars))
-        return self._query_result(key,p)
+        from gpu_dashi_extension_fibre import extension_consumer
+        self._available();q=self.cache.q
+        def build():
+            op=extension_consumer(q,self.modulus)
+            return NativePlan(q.q,np.dtype("uint32"),False,(op,),"cached-extension-query",self.modulus,len(q.chars))
+        return self._query_result(q,build)
     def read(self):
         self._available();r=self.r
         try:r._submit(r.read_cmd)

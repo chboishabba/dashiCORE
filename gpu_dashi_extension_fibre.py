@@ -80,25 +80,29 @@ def relative_address(q,y,z):
     return inverse_smith((x0+i*a+j*b)%M,y0+j*c)
 
 
-def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
-    if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded chunk")
+def extension_consumer(q,p):
     g=check_field(p)
     if (p-1)%q.order:raise ValueError("field lacks original quotient root")
-    Q,S,K=q.q,q.s,len(q.chars);parts=(S+chunk-1)//chunk
-    if not 1<=K<=65535 or Q*parts>65535:raise ValueError("dispatch bound")
+    Q,K=q.q,len(q.chars)
+    if not 1<=K<=65535:raise ValueError("consumer dispatch bound")
     cyclic=q.kind=="cyclic";z=pow(g,(p-1)//q.order,p);R=1<<32
-    # Roots are Montgomery encoded, inputs and coarse sums canonical.
     roots=readonly(np.array([pow(z,j,p)*(R%p)%p for j in range(q.order)],dtype=np.uint32))
-    layout=[p,chunk,int(cyclic),S]
-    if not cyclic:layout.extend(q.lattice)
     meta=[p,-pow(p,-1,R)%R,q.order,int(cyclic),1 if cyclic else q.lattice[0]]
     if cyclic:meta.extend(q.chars)
-    else:
-        meta.extend(v for row in q.chars for v in row)
+    else:meta.extend(v for row in q.chars for v in row)
+    return Op("extension_consume",K,(Q,K,1,0),roots,readonly(np.array(meta,dtype=np.uint32)))
+
+def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
+    if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded chunk")
+    Q,S,K=q.q,q.s,len(q.chars);parts=(S+chunk-1)//chunk
+    if Q*parts>65535:raise ValueError("dispatch bound")
+    consumer=extension_consumer(q,p)
+    cyclic=q.kind=="cyclic"
+    layout=[p,chunk,int(cyclic),S]
+    if not cyclic:layout.extend(q.lattice)
     ops=[Op("extension_project",Q*parts,(Q,S,parts,0),readonly(np.array(layout,dtype=np.uint32)))]
     if parts>1:ops.append(Op("extension_join",Q,(Q,parts,p,0),readonly(np.array([0],dtype=np.uint32))))
-    ops.append(Op("extension_consume",K,(Q,K,1,0),roots,readonly(np.array(meta,dtype=np.uint32))))
-    ops=tuple(ops)
+    ops.append(consumer);ops=tuple(ops)
     out=NativePlan(q.size,np.dtype("uint32"),False,ops,"extension-fibre-mask",p,K)
     if 12*out.capacity+2*out.metadata_bytes>workspace_limit:raise ValueError("extension workspace")
     return out
