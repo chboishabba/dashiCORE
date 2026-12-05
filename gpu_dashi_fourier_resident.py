@@ -80,6 +80,11 @@ class ResidentFourier:
             (p.capacity+63)//64>props.maxComputeWorkGroupCount[0] or
             props.maxComputeWorkGroupInvocations<64 or props.maxComputeWorkGroupSize[0]<64):
             raise ValueError("physical device limits exceeded")
+        for op in p.ops:
+            count=op.n//op.params[2] if op.kind=="butterfly" else op.n
+            groups=op.n//fused_span(op) if op.kind=="fused" else (count+63)//64
+            if groups>props.maxComputeWorkGroupCount[0]:
+                raise ValueError("plan dispatch count exceeds device limit")
         if any(op.kind=="fused" for op in p.ops):
             if 2*FUSED_TILE*p.dtype.itemsize>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")

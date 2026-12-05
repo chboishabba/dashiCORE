@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--device",type=int,default=0)
     ap.add_argument("--sizes",type=int,nargs="+",default=[27,729,1009,4096,19683,65536,262144])
     ap.add_argument("--repeats",type=int,default=7)
+    ap.add_argument("--unfused",action="store_true",help="disable LDS stage fusion")
     args=ap.parse_args()
     if args.repeats<3:raise ValueError("at least three repeats")
     h=create_vulkan_handles(VulkanDispatchConfig(device_index=args.device))
@@ -34,7 +35,7 @@ def main():
     for n in args.sizes:
         x=(rng.normal(size=n)+1j*rng.normal(size=n)).astype(np.complex64)
         for inv in (False,True):
-            p,compile_ms=ms(compile_plan,n,inv,np.complex64,lambda n,i:rust_schedule(args.rust,n,i))
+            p,compile_ms=ms(compile_plan,n,inv,np.complex64,lambda n,i:rust_schedule(args.rust,n,i),fuse=not args.unfused)
             d=ResidentFourier(h,p)
             arr=x.reshape(1,n) # same 1D transform via existing fft2 ABI
             vp,v_setup=ms(v._get_plan,arr,"ifft" if inv else "fft")
@@ -54,7 +55,7 @@ def main():
                     dt.append(t);vt.append(t2);du.append(u);vu.append(u2);dd.append(r);vd.append(r2)
                     dw.append(u+t+r);vw.append(u2+t2+r2)
             print(json.dumps({"n":n,"inverse":inv,"algorithm":p.algorithm,"dtype":"complex64",
-                "device":args.device,"dashi_setup_ms":compile_ms+d.setup_ms,"vkfft_setup_ms":v_setup,
+                "device":args.device,"fused_stages":sum(op.kind=="fused" for op in p.ops),"dispatches":len(p.ops),"fusion_enabled":not args.unfused,"dashi_setup_ms":compile_ms+d.setup_ms,"vkfft_setup_ms":v_setup,
                 "dashi_compute_submit_wall_ms":median(dt),"vkfft_compute_submit_wall_ms":median(vt),
                 "dashi_upload_ms":median(du),"vkfft_upload_ms":median(vu),
                 "dashi_download_ms":median(dd),"vkfft_download_ms":median(vd),
