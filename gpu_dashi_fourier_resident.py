@@ -18,7 +18,7 @@ class ResidentFourier:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
         self.h=handles;self.p=plan;self.d=handles.device
         self._cleanup=[];self._pending=False;self._poisoned=False;self._closed=False
-        self._loaded=False;self._ran=False
+        self._loaded=False;self._ran=False;self._batch=False
         start=time.perf_counter()
         try:
             self._build()
@@ -55,23 +55,35 @@ class ResidentFourier:
     def _copy(self,cmd,src,dst,n):
         vk.vkCmdCopyBuffer(cmd,src,dst,1,[vk.VkBufferCopy(srcOffset=0,dstOffset=0,size=n)])
 
-    def _submit(self,cmd):
+    def _enqueue(self,commands):
         if self._pending or self._poisoned or self._closed:
             raise RuntimeError("resident plan cannot submit")
+        if not commands: raise ValueError("empty submission")
         vk.vkResetFences(self.d,1,[self.fence])
         self._pending=True
-        start=time.perf_counter()
+        self._submit_start=time.perf_counter()
         try:
             vk.vkQueueSubmit(self.h.queue,1,[vk.VkSubmitInfo(
-                sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,commandBufferCount=1,pCommandBuffers=[cmd])],self.fence)
+                sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,commandBufferCount=len(commands),pCommandBuffers=commands)],self.fence)
+        except BaseException:
+            self._poisoned=True
+            raise
+
+    def _retire(self):
+        if not self._pending or self._poisoned or self._closed:
+            raise RuntimeError("no admissible in-flight submission")
+        try:
             vk.vkWaitForFences(self.d,1,[self.fence],vk.VK_TRUE,90_000_000_000)
         except BaseException:
             self._poisoned=True
-            # Cannot assume memory is retired. Leave resources owned until explicit
-            # successful device-idle recovery, rather than destroying live buffers.
+            # Uncertain retirement: preserve all resources and prohibit reuse.
             raise
         self._pending=False
-        return (time.perf_counter()-start)*1000
+        return (time.perf_counter()-self._submit_start)*1000
+
+    def _submit(self,cmd):
+        self._enqueue([cmd])
+        return self._retire()
 
     def _build(self):
         p=self.p;d=self.d
@@ -167,13 +179,18 @@ class ResidentFourier:
                       vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT)
         vk.vkEndCommandBuffer(self.upload_cmd)
         self.download_cmd=self._command();self._begin(self.download_cmd)
+        # The staging buffer was read by upload and is now overwritten by
+        # download. Include the transfer read->write dependency even for N=1.
+        self._barrier(self.download_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT,
+                      vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT)
         self._copy(self.download_cmd,self.buffers[self.final][0],self.io[0],n)
         self._barrier(self.download_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
                       vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
         vk.vkEndCommandBuffer(self.download_cmd)
 
     def upload(self,x):
-        if self._closed or self._poisoned: raise RuntimeError("plan unavailable")
+        if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
         _write_buffer(self.d,self.io[1],x)
@@ -182,19 +199,106 @@ class ResidentFourier:
 
     def execute(self):
         if not self._loaded or self._ran: raise RuntimeError("upload fresh input before execute")
-        if self._closed or self._poisoned: raise RuntimeError("plan unavailable")
+        if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         t=0 if self.compute is None else self._submit(self.compute)
         self._ran=True
         return t
 
     def download(self):
-        if not self._ran or self._closed or self._poisoned: raise RuntimeError("no completed result")
+        if not self._ran or self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("no completed result")
         t=self._submit(self.download_cmd)
         return _read_buffer(self.d,self.io[1],(self.p.n,),self.p.dtype),t
 
+    def submit_io(self,x):
+        """Enqueue upload, complete compute plan, download in one submission.
+
+        The caller must retire this slot before writing its staging memory,
+        recording/submitting its commands again, or releasing any resources.
+        Queue access is externally synchronized, as with the original owner.
+        """
+        if self._pending or self._batch or self._poisoned or self._closed:
+            raise RuntimeError("slot not available")
+        if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
+            raise ValueError("explicit input shape, dtype and layout required")
+        _write_buffer(self.d,self.io[1],x)
+        self._loaded=False;self._ran=False;self._batch=True
+        commands=[self.upload_cmd]
+        if self.compute is not None:commands.append(self.compute)
+        commands.append(self.download_cmd)
+        try:
+            self._enqueue(commands)
+        except BaseException:
+            if not self._pending:self._batch=False
+            raise
+
+    def retire_io(self):
+        if not self._batch:raise RuntimeError("no outstanding IO submission")
+        t=self._retire()
+        out=_read_buffer(self.d,self.io[1],(self.p.n,),self.p.dtype)
+        self._batch=False
+        return out,t
+
+    def run_io(self,x):
+        self.submit_io(x)
+        return self.retire_io()
+
     def close(self):
         if self._closed:return
-        if self._pending:
-            raise RuntimeError("uncertain submission retirement; retain resources")
+        if self._pending or self._batch:
+            raise RuntimeError("outstanding or uncertain submission retirement; retain resources")
         for release in reversed(self._cleanup):release()
         self._cleanup.clear();self._closed=True
+
+
+class FourierPipeline:
+    """Bounded independent slots on the existing queue; one producer thread.
+
+    No claim of simultaneous execution on one queue. Each slot currently owns
+    its own immutable GPU tables and command buffers; budget charges duplicates.
+    No slot is reusable until its ticket has retired and the host result copied.
+    """
+    def __init__(self,handles,plan,slots=2,workspace_limit=256<<20):
+        if not isinstance(slots,int) or not 1<=slots<=16:
+            raise ValueError("bounded slot count required")
+        per_slot=3*plan.capacity*plan.dtype.itemsize+2*plan.metadata_bytes
+        if slots*per_slot>workspace_limit:
+            raise ValueError("pipeline workspace budget exceeded")
+        self.slots=[];self.live={};self.next_ticket=0
+        self.workspace_payload_bytes=slots*per_slot
+        self.closed=False;self.poisoned=False
+        try:
+            for _ in range(slots):self.slots.append(ResidentFourier(handles,plan))
+        except BaseException:
+            for slot in reversed(self.slots):slot.close()
+            raise
+
+    def submit(self,x):
+        if self.closed or self.poisoned:raise RuntimeError("pipeline unavailable")
+        busy=set(self.live.values())
+        index=next((i for i in range(len(self.slots)) if i not in busy),None)
+        if index is None:raise RuntimeError("pipeline full; retire a ticket")
+        try:self.slots[index].submit_io(x)
+        except BaseException:
+            if self.slots[index]._pending:self.poisoned=True
+            raise
+        ticket=self.next_ticket;self.next_ticket+=1
+        self.live[ticket]=index
+        return ticket
+
+    def retire(self,ticket):
+        if self.closed or self.poisoned or ticket not in self.live:
+            raise RuntimeError("invalid or unavailable pipeline ticket")
+        index=self.live[ticket]
+        try:out=self.slots[index].retire_io()
+        except BaseException:
+            self.poisoned=True
+            raise
+        del self.live[ticket]
+        return out
+
+    def close(self):
+        if self.closed:return
+        if self.live or self.poisoned:
+            raise RuntimeError("outstanding or uncertain pipeline retirement")
+        for slot in reversed(self.slots):slot.close()
+        self.closed=True
