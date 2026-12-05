@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) buffer State { uint state[]; };
+layout(std430,set=0,binding=1) buffer Fine { uint fine[]; };
+layout(push_constant) uniform Params { uint size;uint capacity;uint modulus;uint words; } p;
+void main(){
+ uint i=gl_GlobalInvocationID.x;
+ if(i<min(state[p.size],p.capacity)){
+  uint slot=state[p.size+2u+2u*i],v=state[slot]+state[p.size+3u+2u*i];
+  if(slot<p.size)state[slot]=(p.modulus!=0u&&v>=p.modulus)?v-p.modulus:v;
+ }
+ if(i<min(state[p.size+1u],p.capacity)){
+  uint off=p.size+2u+2u*p.capacity+2u*i,slot=state[off];
+  if(slot<p.words)fine[slot]=state[off+1u];
+ }
+}

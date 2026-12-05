@@ -18,11 +18,12 @@ def main():
     for d in (2,3,5,7):
         n=3**d;x=rng.integers(-1,2,n,dtype=np.int8)
         r=ResidentFibreCache(h,d,x,capacity=32) if args.gpu else None
-        c=r.cache if r else FibreCache(d,x)
+        c=FibreCache(d,x)
         for stage in range(d-1):
             if stage:
                 old=c.fibre;parent=c.coarse();freq=3**(stage-1)
-                (r or c).refine([freq],c.generation)
+                c.refine([freq],c.generation)
+                if r:r.refine([freq],r.cache.generation)
                 mapping=parent_map(old,c.fibre)
                 back=np.zeros_like(parent);np.add.at(back,mapping,c.coarse());np.testing.assert_array_equal(back,parent);checks+=parent.size
             for _ in range(4):
@@ -31,7 +32,8 @@ def main():
                 try:(r or c).advance(edit,gen+1)
                 except ValueError:pass
                 else:raise AssertionError("stale edit admitted")
-                (r or c).advance(edit,gen)
+                c.advance(edit,gen)
+                if r:r.advance(edit,gen)
                 for j,_,v in edit:x[j]=v
                 np.testing.assert_array_equal(c.source(),x)
                 np.testing.assert_array_equal(c.coarse(),aggregate(c.fibre,x.reshape(-1,9)));checks+=c.coarse().size

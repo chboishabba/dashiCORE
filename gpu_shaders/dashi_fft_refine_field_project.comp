@@ -1,0 +1,34 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Meta { uint meta[]; };
+layout(push_constant) uniform Params { uint parents;uint Q;uint S;uint parts; } p;
+shared uint sums[64];
+uint addmod(uint a,uint b){uint s=a+b;return s>=meta[0]?s-meta[0]:s;}
+uint inverseSmith(uint x,uint y){
+ uint outv=0u,w=1u;
+ for(uint i=0u;i<9u;++i){
+  uint t=y%3u;outv+=t*w;w*=3u;
+  uint yy=(x+81u-t)%81u;
+  x=(yy+81u-(y-t)/3u)%81u;y=yy;
+ }
+ return outv;
+}
+uint addressOf(uint y,uint z){
+ if(meta[2]!=0u)return y+z*p.Q;
+ uint a=meta[4],b=meta[5],c=meta[6],m=81u/a;
+ uint j=z/m,i=z%m;
+ return inverseSmith((y%a+i*a+j*b)%81u,y/a+j*c);
+}
+void main(){
+ uint y=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x;
+ uint start=part*meta[1],end=min(start+meta[1],p.S),v=0u;
+ if(meta[7u+y]!=0u)end=start;
+ for(uint j=start+lane;j<end;j+=64u){
+  uint address=addressOf(y,j);v=addmod(v,src[address]);
+ }
+ sums[lane]=v;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]=addmod(sums[lane],sums[lane+s]);barrier();}
+ if(lane==0u)dst[y*p.parts+part]=sums[0];
+}
