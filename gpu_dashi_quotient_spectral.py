@@ -8,7 +8,7 @@ from dataclasses import dataclass,replace
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly,smooth,tiled_geometry
 from gpu_dashi_ntt import check_field,compile_ntt,emulate
-from gpu_dashi_extension_fibre import extension_consumer,aggregate,evaluate
+from gpu_dashi_extension_fibre import extension_consumer,aggregate,evaluate,validate_quotient
 from gpu_dashi_products import budget,flags
 
 @dataclass(frozen=True)
@@ -22,7 +22,7 @@ class Cut:
     dense_products_bound:int
 
 def compile_quotient_spectral(q,p,schedule=None,workspace_limit=256<<20,*,product=False,mode="auto",chunk=256):
-    check_field(p)
+    validate_quotient(q);check_field(p)
     if mode not in ("auto","direct","dense") or not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:
         raise ValueError("quotient mode/chunk")
     Q,S,K=q.q,q.s,len(q.chars);C=2 if product else 1

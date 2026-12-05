@@ -47,6 +47,30 @@ def ramified_quotient(ks):
     divisor=gcd(N,*(v for u,w in ks for v in (3*int(u),int(w))))
     return Quotient("ramified",N//divisor,SIZE,reps,(),ks,(a,b,c))
 
+def validate_quotient(q):
+    """Re-admit public dataclass values from the original constructors.
+
+    A valid rectangular enumeration alone is not a kernel certificate.
+    Compare the actual requested-character kernel and canonical chart.
+    No per-source address table.
+    """
+    if not isinstance(q,Quotient) or not isinstance(q.size,int) or not 1<=q.size<=MAX_N or not isinstance(q.order,int) or q.order<1:
+        raise ValueError("invalid quotient")
+    if not isinstance(q.reps,tuple) or not isinstance(q.chars,tuple) or q.fibres or not q.chars:
+        raise ValueError("noncanonical quotient chart")
+    if q.kind=="cyclic":
+        Q=len(q.reps)
+        if Q<1 or q.size%Q or q.order!=Q or q.lattice or any(not isinstance(k,(int,np.integer)) or not 0<=k<Q for k in q.chars):
+            raise ValueError("cyclic quotient fields")
+        if gcd(Q,*map(int,q.chars))!=1 or any(y!=i for i,y in enumerate(q.reps)):
+            raise ValueError("not the requested cyclic character kernel")
+    elif q.kind=="ramified":
+        if q.size!=SIZE:raise ValueError("Smith carrier size")
+        want=ramified_quotient(q.chars)
+        if q!=want:raise ValueError("not the canonical Smith character kernel")
+    else:raise ValueError("unknown quotient carrier")
+    return q
+
 def quotient_address(q,j):
     if not 0<=j<q.size:raise ValueError("source address")
     if q.kind=="cyclic":return j%q.q
@@ -62,7 +86,7 @@ def relative_address(q,y,z):
 
 
 def extension_consumer(q,p):
-    g=check_field(p)
+    validate_quotient(q);g=check_field(p)
     if (p-1)%q.order:raise ValueError("field lacks original quotient root")
     Q,K=q.q,len(q.chars)
     if not 1<=K<=65535:raise ValueError("consumer dispatch bound")
@@ -75,7 +99,7 @@ def extension_consumer(q,p):
 
 def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded chunk")
-    Q,S,K=q.q,q.s,len(q.chars);parts=(S+chunk-1)//chunk
+    validate_quotient(q);Q,S,K=q.q,q.s,len(q.chars);parts=(S+chunk-1)//chunk
     if Q*parts>65535:raise ValueError("dispatch bound")
     consumer=extension_consumer(q,p)
     cyclic=q.kind=="cyclic"
@@ -113,7 +137,7 @@ class ExtensionCache:
     Reference retained quotient/refinement; native batch receiver separate.
     """
     def __init__(self,q,x,p):
-        check_field(p)
+        validate_quotient(q);check_field(p)
         if (p-1)%q.order:raise ValueError("root")
         a=np.asarray(x)
         if a.shape!=(q.size,) or not np.issubdtype(a.dtype,np.integer) or np.any(a<0) or np.any(a>=p):raise ValueError("canonical source")

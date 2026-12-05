@@ -65,6 +65,17 @@ def common_fibre(d,high):
     pivots=tuple(sorted(basis))
     return Fibre(d,tuple(tuple(basis[j]) for j in pivots),pivots,tuple(j for j in range(d) if j not in basis))
 
+def validate_fibre(f):
+    if not isinstance(f,Fibre) or not isinstance(f.depth,int) or not 0<=f.depth<=10:
+        raise ValueError("tensor fibre depth")
+    if not all(isinstance(v,tuple) for v in (f.rows,f.pivots,f.free)):
+        raise ValueError("immutable fibre geometry")
+    if len(f.rows)!=len(f.pivots) or any(not isinstance(row,tuple) or len(row)!=f.depth or any(not isinstance(v,(int,np.integer)) or not 0<=v<3 for v in row) for row in f.rows):
+        raise ValueError("tensor row chart")
+    if f!=common_fibre(f.depth,[rank(row) for row in f.rows] or [0]):
+        raise ValueError("noncanonical tensor RREF")
+    return f
+
 def compile_fibre(depth,indices,workspace_limit=256<<20,*,chunk=256):
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded fibre chunk")
     if not isinstance(depth,int) or not 2<=depth<=12:raise ValueError("tensor depth")

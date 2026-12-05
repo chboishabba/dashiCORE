@@ -43,8 +43,9 @@ class NativePlan:
 
 def readonly(a):
     a=np.ascontiguousarray(a)
-    a.setflags(write=False)
-    return a
+    # Immutable backing, not merely a writable owning array with its flag cleared.
+    if a.dtype.hasobject:raise ValueError("numeric metadata required")
+    return np.frombuffer(a.tobytes(),dtype=a.dtype).reshape(a.shape)
 
 def rust_schedule(binary,n,inverse,radices=None):
     args=[str(binary),str(n),"inverse" if inverse else "forward"]
@@ -54,6 +55,7 @@ def rust_schedule(binary,n,inverse,radices=None):
     return json.loads(result.stdout)
 
 def smooth(n):
+    if n<1:return False
     for p in (2,3,5,7,11,13):
         while n%p==0: n//=p
     return n==1

@@ -2,16 +2,22 @@
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly
 from gpu_dashi_fibre_cache import parent_map
-from gpu_dashi_fibre_mask import rank
+from gpu_dashi_fibre_mask import rank,validate_fibre
 from gpu_dashi_swar_pipeline import signed_digits
 from gpu_dashi_rank20 import decode_table
-from gpu_dashi_extension_fibre import quotient_address,relative_address
+from gpu_dashi_extension_fibre import quotient_address,relative_address,validate_quotient
+from gpu_dashi_ntt import check_field
 
 def _table(x):return readonly(np.array(x,dtype=np.uint32))
 from gpu_dashi_refinement_layout import child_layout
 
 def refinement_plan(old,new,p,chunk=256):
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded refinement chunk")
+    if p:
+        check_field(p);validate_quotient(old);validate_quotient(new)
+        if (p-1)%old.order or (p-1)%new.order:raise ValueError("refinement field roots")
+    else:
+        validate_fibre(old);validate_fibre(new)
     if new.q<=old.q or new.q%old.q:raise ValueError("strict nested quotient")
     lanes=1 if p else 9
     if p:
@@ -35,6 +41,7 @@ def refinement_plan(old,new,p,chunk=256):
         kind="refine_tensor_project";lut=decode_table()
     Q=new.q;parts=(S+chunk-1)//chunk
     active,finish=child_layout(mapping,old.q)
+    if len(active)*parts>65535:raise ValueError("refinement dispatch bound")
     layout.extend(active)
     a=Op(kind,len(active)*parts*lanes,(len(active),Q,S,parts),_table(layout),lut)
     b=Op("refine_finish",Q*lanes,(Q,parts,lanes,p),_table(finish))
