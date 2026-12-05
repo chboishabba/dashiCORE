@@ -6,6 +6,7 @@ No per-source address atlas or per-frequency phase mask.
 """
 from dataclasses import dataclass
 from math import gcd
+from gpu_dashi_congruence_kernel import congruence_kernel
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly,MAX_N
 from gpu_dashi_ntt import check_field
@@ -49,9 +50,8 @@ def ramified_quotient(ks):
     a,b,c=1,0,1
     for u,v in ks:
         A=pairing((int(u),int(v)),(a,0));B=pairing((int(u),int(v)),(b,c))
-        g=gcd(N,A);d=N//g;j=g//gcd(g,B)
-        i=0 if d==1 else (-(B*j//g)*pow(A//g,-1,d))%d
-        b=(a*i+b*j)%(a*d);a*=d;c*=j
+        k=congruence_kernel(N,A,B)
+        b=(a*k.shear+b*k.m)%(a*k.d);a*=k.d;c*=k.m
     if M%a or N%c or (N//c*b)%a:raise AssertionError("period lattice")
     reps=tuple((x,y) for y in range(c) for x in range(a))
     divisor=gcd(N,*(v for u,w in ks for v in (3*int(u),int(w))))
