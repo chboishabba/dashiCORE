@@ -1,0 +1,34 @@
+#version 450
+// Literal CRT shell projection in original C_(3^d) order.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform Params { uint n;uint pairs;uint groups;uint prime; } p;
+shared uvec2 sums[64];
+uint addmod(uint a,uint b){uint v=a+b;return v>=p.prime?v-p.prime:v;}
+uint submod(uint a,uint b){return a>=b?a-b:a+p.prime-b;}
+void main(){
+ uint lane=gl_LocalInvocationID.x;
+ for(uint task=gl_WorkGroupID.x;task<2u*p.pairs;task+=p.groups){
+  uint o=task/p.pairs*p.n,j=task%p.pairs,m=1u,i=0u;
+  uvec2 v=uvec2(0);
+  if(j==0u){
+   for(uint k=lane;k<p.n;k+=64u)v.x=addmod(v.x,src[o+k]);
+  }else{
+   while(j>=(3u*m+1u)/2u)m*=3u;
+   i=j-(m+1u)/2u;
+   for(uint b=lane;b<p.n/(3u*m);b+=64u){
+    uint k=o+i+3u*m*b,c=src[k+2u*m];
+    v.x=addmod(v.x,submod(src[k],c));
+    v.y=addmod(v.y,submod(src[k+m],c));
+   }
+  }
+  sums[lane]=v;barrier();
+  for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]=uvec2(addmod(sums[lane].x,sums[lane+s].x),addmod(sums[lane].y,sums[lane+s].y));barrier();}
+  if(lane==0u){
+   if(j==0u)dst[o]=sums[0].x;
+   else{dst[o+m+i]=sums[0].x;dst[o+2u*m+i]=sums[0].y;}
+  }
+  barrier();
+ }
+}

@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Meta { uint meta[]; };
+layout(push_constant) uniform Params { uint n;uint pairs;uint jobs;uint reserved; } p;
+uint addmod(uint a,uint b){uint v=a+b;return v>=meta[0]?v-meta[0]:v;}
+uint submod(uint a,uint b){return a>=b?a-b:a+meta[0]-b;}
+uvec2 pairAt(uint off,uint L,uint j){
+ uint a=src[off+j],b=src[off+L+j],c=src[off+2u*L+j];
+ return uvec2(submod(a,b),submod(submod(c,a),addmod(b,b)));
+}
+void main(){
+ uint j=gl_GlobalInvocationID.x;if(j>=p.pairs)return;
+ if(j==0u){dst[0]=src[0];return;}
+ uint k=1u,m=1u;while(j>=(3u*m+1u)/2u){m*=3u;++k;}
+ uint i=j-(m+1u)/2u,L=meta[2u+3u*k],off=meta[3u+3u*k];
+ uvec2 v=pairAt(off,L,i);
+ if(i+m<2u*m-1u){uvec2 w=pairAt(off,L,i+m);v=uvec2(submod(v.x,w.y),addmod(v.y,submod(w.x,w.y)));}
+ dst[m+i]=v.x;dst[2u*m+i]=v.y;
+}

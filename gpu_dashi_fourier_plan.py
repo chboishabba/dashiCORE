@@ -174,6 +174,8 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind in ("crt_shell_project","crt_shell_ntt"):return op.params[2]
+    if op.kind=="crt_shell_finish":return (op.params[1]+63)//64
     if op.kind=="fibre_edit_both":return (op.params[1]+63)//64
     if op.kind in ("refine_tensor_project","refine_field_project"):return op.params[0]*op.params[3]
     if op.kind=="refine_finish":return (op.n+63)//64
