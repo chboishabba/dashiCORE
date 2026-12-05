@@ -63,7 +63,7 @@ class Pointer:
 class Module:
     def __init__(self,text):
         self.names={};self.types={};self.constants={};self.variables={}
-        self.functions={};self.decorations={};self.entry=None;self.local=None
+        self.functions={};self.decorations={};self.member_decorations={};self.entry=None;self.local=None
         self.capabilities=[];self.barriers=[]
         f=None;block=None
         for line in text.splitlines():
@@ -75,6 +75,7 @@ class Module:
             op,*a=row
             if op=="OpName":self.names[a[0]]=a[1]
             elif op=="OpDecorate":self.decorations.setdefault(a[0],{})[a[1]]=tuple(a[2:])
+            elif op=="OpMemberDecorate":self.member_decorations.setdefault((a[0],int(a[1])),{})[a[2]]=tuple(a[3:])
             elif op=="OpCapability":self.capabilities.append(a[0])
             elif op=="OpEntryPoint":
                 need(a[0]=="GLCompute" and self.entry is None,"compute entry")
@@ -117,6 +118,7 @@ class Module:
         raise ValueError("unsupported null type "+op)
 
     def abi(self,bindings,barrier):
+        # bindings maps index -> exact std430 scalar/vector word width.
         need(self.entry in self.functions and self.local==(64,1,1),"compute ABI")
         need(set(self.capabilities)=={"Shader"},"unexpected capability")
         actual=set()
@@ -124,7 +126,22 @@ class Module:
             d=self.decorations.get(id,{})
             if "Binding" in d:
                 need(d.get("DescriptorSet")==("0",),"descriptor set")
-                actual.add(int(d["Binding"][0]))
+                binding=int(d["Binding"][0])
+                need(binding in bindings and binding not in actual,"unexpected or aliased descriptor")
+                actual.add(binding)
+                var=self.variables[id];ptr=self.types[var[0]]
+                need(ptr[0]=="OpTypePointer" and ptr[1][0] in ("Uniform","StorageBuffer"),"descriptor pointer storage")
+                st=ptr[1][1];typ=self.types[st]
+                need(typ[0]=="OpTypeStruct" and len(typ[1])==1,"buffer block shape")
+                need("Block" in self.decorations.get(st,{}) or "BufferBlock" in self.decorations.get(st,{}),"buffer block decoration")
+                need(self.member_decorations.get((st,0),{}).get("Offset")==("0",),"buffer field offset")
+                arr=typ[1][0];at=self.types[arr]
+                need(at[0]=="OpTypeRuntimeArray","descriptor array")
+                et=self.types[at[1][0]]
+                if et[0]=="OpTypeInt":width=1
+                elif et[0]=="OpTypeVector" and self.types[et[1][0]][0]=="OpTypeInt":width=int(et[1][1])
+                else:raise ValueError("noninteger buffer element")
+                need(width==bindings[binding] and self.decorations.get(arr,{}).get("ArrayStride")== (str(4*width),),"descriptor element stride")
         need(actual==set(bindings),"descriptor binding mismatch")
         need(bool(self.barriers)==barrier,"barrier presence")
         for e,m,s in self.barriers:
@@ -137,6 +154,8 @@ class Module:
         need(typ[0]=="OpTypePointer" and typ[1][0]=="PushConstant","push pointer")
         fields=self.types[typ[1][1]]
         need(fields[0]=="OpTypeStruct" and len(fields[1])==4 and all(self.types[x]==("OpTypeInt",["32","0"]) for x in fields[1]),"push word ABI")
+        for j in range(4):
+            need(self.member_decorations.get((typ[1][1],j),{}).get("Offset")== (str(4*j),),"push word offset")
 
     def invoke(self,name,args,*,buffers=None,push=None,fuel=100000):
         ids=[k for k,v in self.names.items() if k in self.functions and v.split("(")[0]==name]
@@ -201,9 +220,12 @@ class Module:
                 elif op=="OpCompositeExtract":
                     v=get(b[0])
                     for i in b[1:]:v=v[int(i)]
-                elif op=="OpVectorExtractDynamic":v=get(b[0])[get(b[1])]
+                elif op=="OpVectorExtractDynamic":
+                    x,i=get(b[0]),get(b[1]);need(0<=i<len(x),"vector extract bounds");v=x[i]
+                elif op=="OpVectorInsertDynamic":
+                    v=deepcopy(get(b[0]));i=get(b[2]);need(0<=i<len(v),"vector insert bounds");v[i]=get(b[1])
                 elif op=="OpVectorShuffle":
-                    x=get(b[0])+get(b[1]);v=[x[int(i)] for i in b[2:]]
+                    x=get(b[0])+get(b[1]);ii=list(map(int,b[2:]));need(all(0<=i<len(x) for i in ii),"undefined shuffle");v=[x[i] for i in ii]
                 elif op=="OpCompositeInsert":
                     v=deepcopy(get(b[1]));q=v
                     for i in b[2:-1]:q=q[int(i)]

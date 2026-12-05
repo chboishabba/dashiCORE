@@ -49,13 +49,15 @@ def main():
     for t in ("spirv-val","spirv-dis")+(() if args.spv_dir else ("glslc",)):
         if shutil.which(t) is None:raise SystemExit("BLOCKED missing "+t)
     root=Path(__file__).resolve().parent/"gpu_shaders";rng=random.Random(369);table=lut()
+    smith_inverse={chart(r):r for r in range(19683)}
+    if len(smith_inverse)!=19683:raise ValueError("independent Smith chart not bijective")
     with tempfile.TemporaryDirectory(prefix="dashi-compiled-geometry-") as tmp:
         for kind,bindings,barrier in [
-            ("extension_project",range(3),True),("refine_field_project",range(3),True),
-            ("extension_consume",range(4),True),("extension_product_consume",range(4),True),
-            ("fibre_project",range(4),True),("refine_tensor_project",range(4),True),
-            ("fibre_consume",range(4),True),("fibre_cached_consume",range(4),True),
-            ("packed_tensor_first",range(4),False)]:
+            ("extension_project",{0:1,1:1,2:1},True),("refine_field_project",{0:1,1:1,2:1},True),
+            ("extension_consume",{0:1,1:1,2:1,3:1},True),("extension_product_consume",{0:1,1:1,2:1,3:1},True),
+            ("fibre_project",{0:1,1:2,2:1,3:1},True),("refine_tensor_project",{0:1,1:1,2:1,3:1},True),
+            ("fibre_consume",{0:2,1:2,2:1,3:1},True),("fibre_cached_consume",{0:1,1:2,2:4,3:1},True),
+            ("packed_tensor_first",{0:1,1:2,2:2,3:1},False)]:
             stem="dashi_fft_"+kind;src=root/(stem+".comp")
             spv=(args.spv_dir/(stem+"_u32.spv")) if args.spv_dir else Path(tmp)/(stem+"_u32.spv")
             if args.spv_dir is None:call(["glslc",str(src),"-o",str(spv)])
@@ -77,7 +79,7 @@ def main():
                     Q=243;S=81;a=rng.randrange(Q);b=rng.randrange(S)
                     xx=(a%3+(b%27)*3+b//27)%81;yy=a//3+(b//27)*81
                     push=[Q,S,1,0] if kind=="extension_project" else [Q,Q,S,1]
-                    expected=next(r for r in range(19683) if chart(r)==(xx,yy))
+                    expected=smith_inverse[xx,yy]
                     check("addressOf",[a,b],expected,buffers={2:[483729409,64,0,S,3,1,81]},push=push)
             elif kind in ("extension_consume","extension_product_consume"):
                 for p in (998244353,1004535809,1811939329,2013265921,483729409,1088391169):
@@ -120,6 +122,6 @@ def main():
                         want=Q*z+sum((y//3**j%3-phase(z,h))%3*3**j for j,h in enumerate(rows))
                         check("address",[y,z],want,buffers={2:meta,3:table})
             print(json.dumps({"shader":kind,"source_sha256":sha(src),"binary_sha256":sha(spv),
-                 "compiler":"installed" if args.spv_dir else call(["glslc","--version"]).strip(),
+                 "compiler":"installed (source association not authenticated)" if args.spv_dir else call(["glslc","--version"]).strip(),
                  "scalar_comparisons":count,"abi":"PASS","physical_execution":False}),flush=True)
 if __name__=="__main__":main()
