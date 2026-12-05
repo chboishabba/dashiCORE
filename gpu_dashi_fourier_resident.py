@@ -106,7 +106,7 @@ class ResidentFourier:
             groups=dispatch_groups(op)
             if groups>props.maxComputeWorkGroupCount[0]:
                 raise ValueError("plan dispatch count exceeds device limit")
-        if any(op.kind in ("fused","tiled") for op in p.ops):
+        if any(op.kind in ("fused","tiled","ntt_tiled") for op in p.ops):
             if 2*FUSED_TILE*p.dtype.itemsize>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
         self.pool=self._own(vk.vkCreateCommandPool(d,vk.VkCommandPoolCreateInfo(
@@ -136,7 +136,7 @@ class ResidentFourier:
         for kind in sorted({op.kind for op in p.ops}):
             name="dashi_fft_"+kind
             fp64=p.dtype==np.dtype("complex128")
-            spv=resolve_spv(name+("_f64" if fp64 else "_f32"))
+            spv=resolve_spv(name+("_u32" if p.dtype==np.dtype("uint32") else ("_f64" if fp64 else "_f32")))
             compile_shader(resolve_shader(name),spv,defines=["DASHI_FP64"] if fp64 else [])
             code=spv.read_bytes()
             module=self._own(vk.vkCreateShaderModule(d,vk.VkShaderModuleCreateInfo(
@@ -208,6 +208,8 @@ class ResidentFourier:
         if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
+        if self.p.modulus is not None and np.any(x>=self.p.modulus):
+            raise ValueError("noncanonical residue input")
         _write_buffer(self.d,self.io[1],x)
         t=self._submit(self.upload_cmd);self._loaded=True;self._ran=False
         return t
@@ -235,6 +237,8 @@ class ResidentFourier:
             raise RuntimeError("slot not available")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
+        if self.p.modulus is not None and np.any(x>=self.p.modulus):
+            raise ValueError("noncanonical residue input")
         _write_buffer(self.d,self.io[1],x)
         self._loaded=False;self._ran=False;self._batch=True
         commands=[self.upload_cmd]

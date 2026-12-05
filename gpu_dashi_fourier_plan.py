@@ -28,6 +28,7 @@ class NativePlan:
     inverse: bool
     ops: tuple
     algorithm: str
+    modulus: int | None=None
     @property
     def capacity(self):
         return max([self.n]+[op.n for op in self.ops])
@@ -150,7 +151,7 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
-    if op.kind=="tiled":
+    if op.kind in ("tiled","ntt_tiled"):
         return tiled_geometry(op)[3]
     if op.kind=="fused":
         return op.n//fused_span(op)
