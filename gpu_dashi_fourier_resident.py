@@ -12,19 +12,29 @@ from gpu_vulkan_dispatcher import vk, HOST_VISIBLE_COHERENT, _write_buffer, _rea
 from gpu_common_methods import compile_shader,resolve_shader,resolve_spv
 
 class ResidentFourier:
-    def __init__(self,handles,plan):
+    def __init__(self,handles,plan,*,_metadata_owner=None):
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
         self.h=handles;self.p=plan;self.d=handles.device
         self._cleanup=[];self._pending=False;self._poisoned=False;self._closed=False
         self._loaded=False;self._ran=False;self._batch=False
+        self._metadata_owner=_metadata_owner;self._borrowers=0;self._borrowed=False
+        self._metadata={}
+        if _metadata_owner is not None:
+            if (_metadata_owner.h is not handles or _metadata_owner.p is not plan or
+                _metadata_owner._closed or _metadata_owner._pending or _metadata_owner._poisoned or
+                _metadata_owner._metadata_owner is not None):
+                raise ValueError("incompatible immutable metadata owner")
+            self._metadata=_metadata_owner._metadata
         start=time.perf_counter()
         try:
             self._build()
         except BaseException:
             if not self._pending: self.close()
             raise
+        if self._metadata_owner is not None:
+            self._metadata_owner._borrowers+=1;self._borrowed=True
         self.setup_ms=(time.perf_counter()-start)*1000
 
     def _own(self,obj,release):
@@ -135,11 +145,15 @@ class ResidentFourier:
                 vk.VkComputePipelineCreateInfo(sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 stage=vk.VkPipelineShaderStageCreateInfo(sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=module,pName="main"),layout=layout)],None)[0],vk.vkDestroyPipeline)
-        upload=self._command();self._begin(upload)
-        metadata={}
+        upload=None
+        if self._metadata_owner is None:
+            upload=self._command();self._begin(upload)
+        metadata=self._metadata
         def table(a):
             key=id(a)
             if key not in metadata:
+                if self._metadata_owner is not None:
+                    raise RuntimeError("shared immutable table absent")
                 if a.nbytes>props.maxStorageBufferRange: raise ValueError("metadata exceeds device limit")
                 dst=self._buffer(a.nbytes);src=self._buffer(a.nbytes,True)
                 _write_buffer(d,src[1],a);self._copy(upload,src[0],dst[0],a.nbytes)
@@ -152,9 +166,10 @@ class ResidentFourier:
                 dstSet=ds,dstBinding=j,descriptorCount=1,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=buf,offset=0,range=n)]) for j,(buf,n) in enumerate(infos)]
             vk.vkUpdateDescriptorSets(d,len(writes),writes,0,None)
-        self._barrier(upload,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                      vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT)
-        vk.vkEndCommandBuffer(upload);self._submit(upload)
+        if upload is not None:
+            self._barrier(upload,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT)
+            vk.vkEndCommandBuffer(upload);self._submit(upload)
         self.compute=self._command();self._begin(self.compute)
         for op,ds in zip(p.ops,sets):
             vk.vkCmdBindPipeline(self.compute,vk.VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[op.kind])
@@ -246,28 +261,34 @@ class ResidentFourier:
         if self._closed:return
         if self._pending or self._batch:
             raise RuntimeError("outstanding or uncertain submission retirement; retain resources")
+        if self._borrowers:
+            raise RuntimeError("immutable metadata still borrowed")
         for release in reversed(self._cleanup):release()
         self._cleanup.clear();self._closed=True
+        if self._borrowed:
+            self._metadata_owner._borrowers-=1;self._borrowed=False
 
 
 class FourierPipeline:
     """Bounded independent slots on the existing queue; one producer thread.
 
-    No claim of simultaneous execution on one queue. Each slot currently owns
-    its own immutable GPU tables and command buffers; budget charges duplicates.
+    No claim of simultaneous execution on one queue. Slot zero owns immutable
+    GPU tables; later slots borrow them and own separate commands and amplitudes.
     No slot is reusable until its ticket has retired and the host result copied.
     """
     def __init__(self,handles,plan,slots=2,workspace_limit=256<<20):
         if not isinstance(slots,int) or not 1<=slots<=16:
             raise ValueError("bounded slot count required")
-        per_slot=3*plan.capacity*plan.dtype.itemsize+2*plan.metadata_bytes
-        if slots*per_slot>workspace_limit:
+        per_slot=3*plan.capacity*plan.dtype.itemsize
+        total=slots*per_slot+2*plan.metadata_bytes
+        if total>workspace_limit:
             raise ValueError("pipeline workspace budget exceeded")
         self.slots=[];self.live={};self.next_ticket=0
-        self.workspace_payload_bytes=slots*per_slot
+        self.workspace_payload_bytes=total
         self.closed=False;self.poisoned=False
         try:
-            for _ in range(slots):self.slots.append(ResidentFourier(handles,plan))
+            for _ in range(slots):
+                self.slots.append(ResidentFourier(handles,plan,_metadata_owner=self.slots[0] if self.slots else None))
         except BaseException:
             for slot in reversed(self.slots):slot.close()
             raise
