@@ -34,8 +34,8 @@ class VulkanDispatchConfig:
 
     device_index: int = 0
     queue_family_index: Optional[int] = None
-    shader_float64: bool = False
     memory_mode: str = "host_visible"  # "host_visible" (zero-copy) or "device_local" (staged, VRAM-resident)
+    shader_float64: bool = False
 
 
 @dataclass(frozen=True)

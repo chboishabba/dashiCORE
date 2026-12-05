@@ -1,7 +1,7 @@
 //! Native stage descriptors for the extension-aware DFT receiver.
 //! This crate does not submit Vulkan commands. No GPU fallback is provided.
 //! Original mathematical receiver: dashi_agda PR #1576.
-pub const MAX_N: u32 = 65535;
+pub const MAX_N: u32 = 1 << 20;
 pub const MAX_RADIX: u32 = 16;
 
 #[repr(C)]

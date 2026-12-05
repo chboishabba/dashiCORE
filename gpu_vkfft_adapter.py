@@ -133,6 +133,9 @@ class VkFFTExecutor:
         """
         self.handles = handles
         self.strict = bool(strict)
+        self._strict_poisoned = False
+        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=1):
+            raise RuntimeError("rebuild checked VkFFT Vulkan binding for strict comparison")
         if self.strict and fft_backend != "vkfft-vulkan":
             raise ValueError("strict comparison requires explicit Vulkan VkFFT")
         self.fft_backend = self._normalize_backend(fft_backend)
@@ -167,8 +170,10 @@ class VkFFTExecutor:
 
     def close(self) -> None:
         """Release any GPU resources owned by this executor (plans, pools)."""
+        if self._strict_poisoned: raise RuntimeError("uncertain submission retirement; retain resources")
         if vk is not None:
             for ctx in self._plans.values():
+                ctx.app = None  # retire VkFFT application before freeing its buffers
                 self._destroy_plan_buffers(ctx)
             if self._command_pool is not None:
                 vk.vkDestroyCommandPool(self.handles.device, self._command_pool, None)  # type: ignore[arg-type]
@@ -412,6 +417,7 @@ class VkFFTExecutor:
             self._run_vkfft(plan, inverse=inverse)
             return self._download(plan, arr.shape, arr.dtype)
         except Exception as exc:  # pragma: no cover - fallback path
+            if self.strict: self._strict_poisoned = True
             self._warn_once(f"vkFFT execution failed ({exc}); using NumPy FFT.")
             if inverse:
                 return np.fft.ifft2(arr)
@@ -462,6 +468,7 @@ class VkFFTExecutor:
     def _run_vkfft(self, plan: _PlanCtx, *, inverse: bool) -> None:
         app = plan.app
         self._timing_reset()
+        if self.strict and self._strict_poisoned: raise RuntimeError("strict plan poisoned")
         if hasattr(app, "exec"):
             if hasattr(app, "exec_timed") and self.timing_enabled and not self.strict:
                 try:

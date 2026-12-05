@@ -22,7 +22,7 @@ class ResidentFourier:
         try:
             self._build()
         except BaseException:
-            self.close()
+            if not self._pending: self.close()
             raise
         self.setup_ms=(time.perf_counter()-start)*1000
 
@@ -141,7 +141,8 @@ class ResidentFourier:
             vk.vkCmdBindDescriptorSets(self.compute,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,[ds],0,None)
             data=(ctypes.c_uint32*len(op.params))(*op.params)
             vk.vkCmdPushConstants(self.compute,layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,ctypes.sizeof(data),data)
-            vk.vkCmdDispatch(self.compute,(op.n+63)//64,1,1)
+            count=op.n//op.params[2] if op.kind=="butterfly" else op.n
+            vk.vkCmdDispatch(self.compute,(count+63)//64,1,1)
             self._barrier(self.compute,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT,

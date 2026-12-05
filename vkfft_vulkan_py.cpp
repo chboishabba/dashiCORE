@@ -54,6 +54,7 @@ struct PyVkFFTPlan {
     VkFFTConfiguration cfg{};
     VkFFTLaunchParams launch{};
     bool inited{false};
+    bool uncertain_retirement{false};
 
     PyVkFFTPlan(uint64_t physical_device_h,
                 uint64_t device_h,
@@ -111,6 +112,7 @@ struct PyVkFFTPlan {
     }
 
     ~PyVkFFTPlan() {
+        if (uncertain_retirement) return; // retain until device recovery; no unsafe free
         if (inited) {
             deleteVkFFT(&app);
             inited = false;
@@ -150,12 +152,17 @@ struct PyVkFFTPlan {
         si.pCommandBuffers = &cmd;
 
         // Reset fence in case exec() is called multiple times.
-        vkResetFences(device, 1, &fence);
+        if (uncertain_retirement) throw std::runtime_error("VkFFT plan poisoned");
+        if (vkResetFences(device, 1, &fence) != VK_SUCCESS) throw std::runtime_error("vkResetFences failed");
+        uncertain_retirement = true;
         if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) {
             throw std::runtime_error("vkQueueSubmit failed");
         }
 
-        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (vkWaitForFences(device, 1, &fence, VK_TRUE, 90000000000ULL) != VK_SUCCESS) {
+            throw std::runtime_error("VkFFT fence did not retire");
+        }
+        uncertain_retirement = false;
 
         vkFreeCommandBuffers(device, command_pool, 1, &cmd);
     }
@@ -205,14 +212,17 @@ struct PyVkFFTPlan {
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
 
-        vkResetFences(device, 1, &fence);
+        if (uncertain_retirement) throw std::runtime_error("VkFFT plan poisoned");
+        if (vkResetFences(device, 1, &fence) != VK_SUCCESS) throw std::runtime_error("vkResetFences failed");
+        uncertain_retirement = true;
         if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) {
-            vkDestroyQueryPool(device, query_pool, nullptr);
-            vkFreeCommandBuffers(device, command_pool, 1, &cmd);
-            throw std::runtime_error("vkQueueSubmit failed");
+            throw std::runtime_error("vkQueueSubmit failed; retirement uncertain");
         }
 
-        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (vkWaitForFences(device, 1, &fence, VK_TRUE, 90000000000ULL) != VK_SUCCESS) {
+            throw std::runtime_error("VkFFT fence did not retire");
+        }
+        uncertain_retirement = false;
 
         uint64_t ts[2] = {0, 0};
         VkResult qr = vkGetQueryPoolResults(
@@ -259,6 +269,7 @@ struct PyVkFFTPlan {
 };
 
 PYBIND11_MODULE(vkfft_vulkan_py, m) {
+    m.attr("strict_contract_version") = 1;
     py::class_<PyVkFFTPlan>(m, "VkFFTPlan")
         .def(py::init([](py::object physical_device,
                          py::object device,

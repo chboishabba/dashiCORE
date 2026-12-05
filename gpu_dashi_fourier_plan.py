@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import numpy as np
 
-MAX_N=65535
+MAX_N=1<<20
 ZERO=np.uint32(0xffffffff)
 
 @dataclass(frozen=True)
@@ -61,13 +61,16 @@ def ct(n,inverse,dtype,schedule):
     if idx.shape!=(n,) or not np.array_equal(np.sort(idx),np.arange(n)):
         raise ValueError("invalid Rust gather")
     roots=phase_table(n,1 if inverse else -1,dtype)
-    ops=[Op("gather",n,(n,),readonly(idx))]
+    idx=readonly(idx)
+    ops=[]
     span=1
     for nn,ss,r,norm in manifest["stages"]:
         if nn!=n or not 2<=r<=16 or ss!=span*r or n%ss or norm!=int(inverse and ss==n):
             raise ValueError("invalid Rust stage")
+        first=span==1
         span=ss
-        ops.append(Op("stage",n,(nn,ss,r,norm),roots))
+        kind="first" if first else ("butterfly" if r in (2,3,4) else "stage")
+        ops.append(Op(kind,n,(nn,ss,r,norm),roots,idx if first else None))
     if span!=n: raise ValueError("incomplete Rust plan")
     return tuple(ops)
 
@@ -104,12 +107,16 @@ def compile_plan(n,inverse,dtype,schedule,workspace_limit=256<<20):
     dtype=np.dtype(dtype)
     if dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not 1<=n<=MAX_N:
         raise ValueError("unsupported length or precision")
+    if 3*n*dtype.itemsize>workspace_limit:
+        raise ValueError("native workspace budget exceeded")
     if smooth(n):
         ops=ct(n,inverse,dtype,schedule); algorithm="mixed-radix"
     else:
         # Arbitrary unsupported factors: linear chirp convolution, zero padded.
         L=1<<(2*n-2).bit_length()
         if L>MAX_N: raise ValueError("Bluestein workspace length exceeds native bound")
+        if 3*L*dtype.itemsize>workspace_limit:
+            raise ValueError("Bluestein workspace budget exceeded")
         sign=1 if inverse else -1
         # Exact exponent reduction before numerical phase lowering.
         k=np.arange(n,dtype=np.int64)
