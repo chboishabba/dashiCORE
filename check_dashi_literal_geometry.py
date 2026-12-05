@@ -34,7 +34,6 @@ static uint ni(uint p){uint x=1;for(int i=0;i<5;++i)x*=2-p*x;need(p*x==1);return
 static uint mod(int a,uint p){return uint((a%int(p)+int(p))%int(p));}
 static W lut(){W out;for(uint i=0;i<243;++i){uint s=0,p=0,t=i;for(uint j=0;j<5;++j,t/=3){if(t%3!=1)s|=1u<<j;if(t%3==2)p|=1u<<j;}out.push_back(s|(p<<5));}return out;}
 static uvec2 masks(uint a){uint s=0,p=0;for(uint i=0;a;++i,a/=3){if(a%3)s|=1u<<i;if(a%3==1)p|=1u<<i;}return {s,p};}
-static uint smith(uint x,uint y){uint rank=0,w=1;for(uint i=0;i<9;++i){uint t=y%3;rank+=t*w;w*=3;uint yy=mod(int(x)-int(t),81);x=mod(int(yy)-int(y/3),81);y=yy;}return rank;}
 static std::pair<uint,uint> chart(uint rank){int x=0,y=0;for(int i=8;i>=0;--i){int t=rank/pow3(i)%3,z=t+y;y=t+3*(y-x);x=z;}return {mod(x,81),mod(y,243)};}
 int main(){
  namespace E=extension_project;namespace C=extension_consume;namespace F=fibre_project;namespace T=packed_tensor_first;
@@ -77,12 +76,12 @@ int main(){
  for(uint m:{1u,3u,243u,65535u,65536u,1048576u}){C::meta={483729409,0,m,1,1,0};
   for(uint j=0;j<8192;++j){uint a=rng()%m,b=rng()%m;C::meta[5]=a;need(C::exponent(0,b)==uint64_t(a)*b%m);++phaseChecks;}
  }
- // Exhaust all Smith character/representative phase numerators for selected
- // admitted orders; the quotient exponent must be an exact division.
+ // Sample Smith character/representative phase numerators at every
+ // admitted order; the quotient exponent must be an exact division.
  for(uint o:{1u,3u,9u,27u,81u,243u})for(uint a:{1u,3u,9u,27u,81u}){
   C::meta={483729409,0,o,0,a,0,0};
   for(uint j=0;j<8192;++j){uint u=rng()%81,v=rng()%243,y=rng()%(a*243);uint scale=243/o;
-   u=u/scale*scale;v=v/scale*scale;C::meta[5]=u;C::meta[6]=v;
+   uint us=std::max(1u,scale/3);u=u/us*us;v=v/scale*scale;C::meta[5]=u;C::meta[6]=v;
    uint e=(3*u*(y%a)+v*(y/a))%243;need(e%scale==0&&C::exponent(0,y)==e/scale);++phaseChecks;
   }
  }
