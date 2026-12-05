@@ -106,7 +106,7 @@ class ResidentFourier:
             groups=dispatch_groups(op)
             if groups>props.maxComputeWorkGroupCount[0]:
                 raise ValueError("plan dispatch count exceeds device limit")
-        if any(op.kind in ("fused","tiled","ntt_tiled","ntt_two_forward","eisenstein_tiled") for op in p.ops):
+        if any(op.kind in ("fused","tiled","batch_tiled","ntt_tiled","ntt_two_forward","eisenstein_tiled") for op in p.ops):
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")

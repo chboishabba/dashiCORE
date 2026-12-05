@@ -18,6 +18,10 @@ def emulate(p,x):
             gather=unpack_rank16(op.phase,n) if flags&1024 else op.phase
             src=gather[address[valid]] if flags&256 else address[valid]
             a[valid]=x[src]
+            if flags&4096:
+                a[valid]*=op.table[n+src]
+                a[valid]+=np.where(src==0,n*x[n],0).astype(p.dtype)
+            side=x[0] if flags&8192 else (x[n]+x[0] if flags&4096 else x[n] if flags&2048 else None)
             span=1
             for h in range(flags&7):
                 r=1+((packed>>(4*h))&15);span*=r;prev=span//r
@@ -29,7 +33,8 @@ def emulate(p,x):
                 a=y
             y=np.empty(n,dtype=p.dtype)
             y[address[valid]]=a[valid]/n if flags&512 else a[valid]
-            x=y;continue
+            x=np.concatenate((y,np.array([side],dtype=p.dtype))) if flags&2048 else y
+            continue
         if op.kind=="fused":
             n,span,packed,flags=op.params
             if flags&256:x=x[unpack_rank16(op.phase,n) if flags&1024 else op.phase]
@@ -81,7 +86,10 @@ def main():
                 compare(local,x,emulate(local,x));count+=1
                 unpacked=compile_plan(n,inv,dtype,schedule,packed_gather=False)
                 compare(unpacked,x,emulate(unpacked,x));count+=1
-                assert len(p.ops)<=len(local.ops)<=len(baseline.ops)
+                if p.algorithm!="rader":assert len(p.ops)<=len(local.ops)<=len(baseline.ops)
+                else:
+                    explicit=compile_plan(n,inv,dtype,schedule,prime_algorithm="bluestein")
+                    compare(explicit,x,emulate(explicit,x));count+=1
                 key=str(np.dtype(dtype));worst[key]=max(worst.get(key,0),err)
         x=(rng.normal(size=27)+1j*rng.normal(size=27)).astype(dtype)
         a=np.arange(27)[::-1]; b=np.roll(np.arange(27),3)

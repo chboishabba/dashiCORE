@@ -155,6 +155,8 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="batch_tiled":
+        return (op.n//op.params[0])*tiled_geometry(op)[3]
     if op.kind=="swar_phase":
         blocks,k,chunk,groups=op.params
         return ((k+3)//4)*groups
