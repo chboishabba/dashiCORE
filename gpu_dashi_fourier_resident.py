@@ -131,7 +131,7 @@ class ResidentFourier:
             raise ValueError("packed reduction LDS limit exceeded")
         if any(op.kind in ("fibre_project","refine_tensor_project") for op in p.ops) and props.maxComputeSharedMemorySize<2304:
             raise ValueError("coarse fibre projection LDS limit")
-        if any(op.kind in ("fibre_consume","fibre_cached_consume","extension_project","extension_consume","refine_field_project","crt_shell_project") for op in p.ops) and props.maxComputeSharedMemorySize<512:
+        if any(op.kind in ("fibre_consume","fibre_cached_consume","extension_project","extension_consume","extension_product_consume","refine_field_project","crt_shell_project") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("coarse fibre consumer LDS limit")
         if any(op.kind=="swar_phase" for op in p.ops) and props.maxComputeSharedMemorySize<2048:
             raise ValueError("SWAR phase pipeline LDS limit")

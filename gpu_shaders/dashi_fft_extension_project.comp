@@ -22,12 +22,16 @@ uint addressOf(uint y,uint z){
  return inverseSmith((y%a+i*a+j*b)%81u,y/a+j*c);
 }
 void main(){
- uint y=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x;
- uint start=part*meta[1],end=min(start+meta[1],p.S),v=0u;
- for(uint j=start+lane;j<end;j+=64u){
-  uint address=addressOf(y,j);v=addmod(v,src[address]);
+ uint lane=gl_LocalInvocationID.x,per=p.Q*p.parts,total=per*max(1u,p.reserved);
+ for(uint task=gl_WorkGroupID.x;task<total;task+=gl_NumWorkGroups.x){
+  uint operand=task/per,local=task%per,y=local/p.parts,part=local%p.parts;
+  uint start=part*meta[1],end=min(start+meta[1],p.S),v=0u;
+  for(uint j=start+lane;j<end;j+=64u){
+   uint address=operand*p.Q*p.S+addressOf(y,j);v=addmod(v,src[address]);
+  }
+  sums[lane]=v;barrier();
+  for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]=addmod(sums[lane],sums[lane+s]);barrier();}
+  if(lane==0u)dst[task]=sums[0];
+  barrier();
  }
- sums[lane]=v;barrier();
- for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]=addmod(sums[lane],sums[lane+s]);barrier();}
- if(lane==0u)dst[y*p.parts+part]=sums[0];
 }

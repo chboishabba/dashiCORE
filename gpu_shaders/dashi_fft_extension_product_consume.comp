@@ -1,0 +1,37 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Roots { uint roots[]; };
+layout(std430,set=0,binding=3) readonly buffer Meta { uint meta[]; };
+layout(push_constant) uniform Params { uint Q;uint K;uint parts;uint reserved; } p;
+shared uvec2 sums[64];
+uint addmod(uint a,uint b){uint s=a+b;return s>=meta[0]?s-meta[0]:s;}
+uint mont(uint a,uint b){
+ uint hi,lo,qhi,qlo,c;umulExtended(a,b,hi,lo);
+ uint q=lo*meta[1];umulExtended(q,meta[0],qhi,qlo);
+ uint z=uaddCarry(lo,qlo,c);uint v=hi+qhi+c;return v>=meta[0]?v-meta[0]:v;
+}
+uint exponent(uint k,uint y){
+ if(meta[3]==0u){
+  uint u=meta[5u+2u*k],v=meta[6u+2u*k],a=meta[4];
+  return ((3u*u*(y%a)+v*(y/a))%243u)/(243u/meta[2]);
+ }
+ uint a=meta[5u+k],b=y,m=meta[2];
+ if(m<=65535u)return a*b%m;
+ uint s=0u;
+ while(b!=0u){if((b&1u)!=0u)s=(s+a)%m;a=(2u*a)%m;b>>=1u;}return s;
+}
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ uvec2 v=uvec2(0);
+ for(uint y=lane;y<p.Q;y+=64u){
+  uint w=roots[exponent(k,y)];
+  v.x=addmod(v.x,mont(src[y],w));
+  v.y=addmod(v.y,mont(src[p.Q+y],w));
+ }
+ sums[lane]=v;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]=uvec2(addmod(sums[lane].x,sums[lane+s].x),addmod(sums[lane].y,sums[lane+s].y));barrier();}
+ // p.reserved is R^2 mod prime; both reduced spectra are canonical.
+ if(lane==0u)dst[k]=mont(sums[0].x,mont(sums[0].y,p.reserved));
+}

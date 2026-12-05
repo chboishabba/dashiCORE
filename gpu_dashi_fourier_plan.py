@@ -181,8 +181,8 @@ def dispatch_groups(op):
     if op.kind=="refine_finish":return (op.n+63)//64
     if op.kind=="extension_join":return (op.params[0]+63)//64
     if op.kind=="fibre_cached_consume":return op.params[1]
-    if op.kind=="extension_project":return op.params[0]*op.params[2]
-    if op.kind=="extension_consume":return op.params[1]
+    if op.kind=="extension_project":return min(65535,op.params[0]*op.params[2]*max(1,op.params[3]))
+    if op.kind in ("extension_consume","extension_product_consume"):return op.params[1]
     if op.kind=="fibre_edit":return (op.params[1]+63)//64
     if op.kind=="fibre_project":return op.params[1]*op.params[3]
     if op.kind=="fibre_join":return (op.params[0]+63)//64
