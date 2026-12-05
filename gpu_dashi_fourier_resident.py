@@ -110,7 +110,7 @@ class ResidentFourier:
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
-        if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta") for op in p.ops) and props.maxComputeSharedMemorySize<512:
+        if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta","spectral_successor") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
         if any(op.kind=="swar_phase" for op in p.ops) and props.maxComputeSharedMemorySize<2048:
             raise ValueError("SWAR phase pipeline LDS limit")
