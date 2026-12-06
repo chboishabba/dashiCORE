@@ -6,6 +6,7 @@ Every invocation creates fresh per-step logs and incrementally checkpoints.
 """
 import argparse,json,os,subprocess,sys,time,shutil
 from pathlib import Path
+from gpu_dashi_shader_build import FP,INTEGER
 
 ROOT=Path(__file__).resolve().parent
 def main():
@@ -33,8 +34,14 @@ def main():
         "check_dashi_cached_query.py","check_dashi_resident_lease_model.py",
         "check_dashi_vkfft_strict_owner.py","check_dashi_fourier_word_admission.py",
         "check_dashi_spirv_scalar_model.py","check_dashi_spirv_dispatch_model.py",
-        "check_dashi_spirv_extended_model.py")]
+        "check_dashi_spirv_extended_model.py","check_dashi_shader_build.py")]
     if args.rust:steps.append(("check_dashi_fourier_native.py",mode))
+    if args.compiled:
+        # One bounded subprocess per precision variant; no aggregate timeout
+        # masks individual compiler receipts. Both legacy routes are built.
+        steps.extend(("check_dashi_shader_variant.py",["--kind",kind,"--precision",precision])
+                     for kind in sorted(FP|INTEGER)
+                     for precision in (("f32","f64") if kind in FP else ("u32",)))
     if args.compiled:steps += [(name,[]) for name in (
         "check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py",
         "check_dashi_spirv_extension_dispatch.py")]
@@ -45,12 +52,15 @@ def main():
         os.replace(tmp,out/"receipt.json")
     save()
     for name,argv in steps:
-        log=out/(name+".log");start=time.monotonic()
+        suffix="-"+"-".join(argv[1::2]) if name=="check_dashi_shader_variant.py" else ""
+        log=out/(name+suffix+".log");start=time.monotonic()
         row={"script":name,"args":argv,"log":log.name,"status":"RUNNING"}
         receipt["steps"].append(row);save()
         with log.open("wb") as stream:
             if not (ROOT/name).is_file():
                 row["status"]="BLOCKED_MISSING_SOURCE"
+            elif name=="check_dashi_shader_variant.py" and any(not shutil.which(t) for t in ("glslc","spirv-val")):
+                row["status"]="BLOCKED_TOOLCHAIN"
             elif name in ("check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py","check_dashi_spirv_extension_dispatch.py") and any(not shutil.which(t) for t in ("glslc","spirv-val","spirv-dis")):
                 row["status"]="BLOCKED_TOOLCHAIN"
             else:
