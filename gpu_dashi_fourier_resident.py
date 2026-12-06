@@ -18,6 +18,7 @@ class ResidentFourier:
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
+        handles.resident_generation.available()
         self.h=handles;self.p=plan;self.d=handles.device
         self.timing=bool(timing);self.query_pool=None;self.last_gpu_ms=None
         self._cleanup=[];self._pending=False;self._poisoned=False;self._closed=False
@@ -36,13 +37,14 @@ class ResidentFourier:
                 raise ValueError("invalid resident graph binding")
             if owner not in self._device_owners:self._device_owners.append(owner)
         if _metadata_owner is not None and self._device_bindings:raise ValueError("combined metadata/device borrowing unsupported")
-        for owner in self._device_owners:owner._borrowers+=1
         if _metadata_owner is not None:
             if (_metadata_owner.h is not handles or _metadata_owner.p is not plan or
                 _metadata_owner._closed or _metadata_owner._pending or _metadata_owner._poisoned or
                 _metadata_owner._metadata_owner is not None):
                 raise ValueError("incompatible immutable metadata owner")
             self._metadata=_metadata_owner._metadata
+        self._generation_receipt=handles.resident_generation.admit()
+        for owner in self._device_owners:owner._borrowers+=1
         start=time.perf_counter()
         try:
             self._build()
@@ -95,6 +97,7 @@ class ResidentFourier:
     def _enqueue(self,commands):
         # Queue access and this lease transition use the original externally
         # synchronized single-owner contract. No thread-safety claim.
+        self.h.resident_generation.validate(self._generation_receipt)
         if self._pending or self._poisoned or self._closed or self._device_user is not None:
             raise RuntimeError("resident plan cannot submit")
         owners=self._mutable_owner_closure()
@@ -116,6 +119,7 @@ class ResidentFourier:
             if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("queue submit unsuccessful")
         except BaseException:
             self._poisoned=True
+            self.h.resident_generation.poison(self._generation_receipt)
             raise
 
     def _retire(self):
@@ -129,6 +133,7 @@ class ResidentFourier:
         except BaseException:
             self._poisoned=True
             # Keep all leases and resource references on uncertain retirement.
+            self.h.resident_generation.poison(self._generation_receipt)
             raise
         for o in self._leased_owners:o._device_user=None
         self._leased_owners=[]
@@ -419,6 +424,7 @@ class ResidentFourier:
 
     def close(self):
         if self._closed:return
+        self.h.resident_generation.validate(self._generation_receipt)
         if self._pending or self._batch or self._device_user is not None or self._leased_owners:
             raise RuntimeError("outstanding or uncertain submission retirement; retain resources")
         if self._borrowers:
@@ -429,6 +435,7 @@ class ResidentFourier:
             self._metadata_owner._borrowers-=1;self._borrowed=False
         for owner in self._device_owners:owner._borrowers-=1
         self._device_owners.clear()
+        self.h.resident_generation.release(self._generation_receipt)
 
 
 class FourierPipeline:
