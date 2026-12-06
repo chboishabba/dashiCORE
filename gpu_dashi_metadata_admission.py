@@ -14,6 +14,49 @@ def mask_pair(s,p,bits):
 def low_pair(a,b):
     need(0<=a<512 and 0<=b<512 and not a&b,"phase class masks")
 
+
+def tensor_character_rows(op):
+    """Recover canonical tensor frequency addresses from packed constructors.
+
+    This checks the literal C3 character, not just disjoint mask shape.
+    It does not authenticate which frequencies an external caller requested.
+    """
+    from gpu_dashi_geometric_tensor import phase
+    kind=op.kind
+    a,b,c,d=map(int,op.params)
+    blocks=b if kind=="geometric_eisenstein" else a
+    need(1<=blocks<=3**10,"tensor high carrier")
+    extent=blocks;depth=0
+    while extent%3==0:
+        extent//=3;depth+=1
+    need(extent==1,"tensor high carrier must be a power of three")
+    low={tuple(sum(1<<j for j in range(9) if phase(j,f)==r)
+               for r in (0,1)):f for f in range(9)}
+    t=op.table
+    if kind=="packed_tensor_first":
+        need(len(t)==18,"dense low character extent")
+        for f,(x,y) in enumerate(t.reshape(-1,2)):
+            need(low.get((int(x),int(y)))==f,"dense low character order")
+        return
+    width=4 if kind=="swar_phase" else 3
+    count=b if kind=="swar_phase" else c
+    need(0<count<=9*blocks and len(t)==width*count,"tensor character row extent")
+    seen=set()
+    for row in t.reshape(-1,width):
+        x,y=map(int,row[:2]);f=low.get((x,y))
+        need(f is not None,"noncharacter low phase masks")
+        if kind=="swar_phase":
+            support,positive=map(int,row[2:])
+            mask_pair(support,positive,depth)
+            h=sum((1 if positive>>i&1 else 2)*3**i
+                  for i in range(depth) if support>>i&1)
+        else:
+            h=int(row[2])
+            need(0<=h<blocks,"high character outside tensor depth")
+        k=f+9*h
+        need(k not in seen,"duplicate tensor character")
+        seen.add(k)
+
 def check_metadata(op,seen):
     from gpu_dashi_ntt import check_field
     from gpu_dashi_rank20 import decode_table
@@ -121,6 +164,8 @@ def check_metadata(op,seen):
         return True
     if k in ("fibre_consume","fibre_cached_consume","swar_phase","geometric_eisenstein","packed_tensor_first"):
         lut(m)
+        if k in ("swar_phase","geometric_eisenstein","packed_tensor_first"):
+            tensor_character_rows(op)
         if k=="fibre_consume":
             for _,s,p in t[:3*b].reshape(-1,3):mask_pair(int(s),int(p),10)
         elif k=="fibre_cached_consume" or k=="swar_phase":
