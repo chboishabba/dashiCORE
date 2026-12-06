@@ -136,11 +136,11 @@ def main():
             kernel=np.array([rng.randrange(-3,4) for _ in range(9)],dtype=np.int32)
             a=[rng.randrange(p) for _ in range(9)]
             run(compile_c9(kernel,p),a,cyclic(a,kernel,p,9))
-            q=cyclic_quotient(8,[0,2,6]);w=pow(g,(p-1)//8,p)
-            a=[rng.randrange(p) for _ in range(8)];b=[rng.randrange(p) for _ in range(8)]
+            q=cyclic_quotient(512,[0,128,384]);w=pow(g,(p-1)//512,p)
+            a=[rng.randrange(p) for _ in range(512)];b=[rng.randrange(p) for _ in range(512)]
             for product in (False,True):
-                plan,_=compile_quotient_spectral(q,p,fixture_schedule,product=product,mode="dense")
-                u=dft(a,p,w,[0,2,6]);v=dft(b,p,w,[0,2,6])
+                plan,_=compile_quotient_spectral(q,p,fixture_schedule,product=product,mode="dense",chunk=64)
+                u=dft(a,p,w,[0,128,384]);v=dft(b,p,w,[0,128,384])
                 run(plan,a+b if product else a,[x*y%p for x,y in zip(u,v)] if product else u)
         kernel=np.array([-1,0,1,0,-1,1,1,-1,0],dtype=np.int32)
         for batch in (1,3,65):
@@ -157,6 +157,8 @@ def main():
             run(compile_packed_tensor(depth,ks),pack_trits(x),want)
             run(compile_swar(depth,ks,chunk=64),packed,want)
             plan,f=compile_fibre(depth,ks,chunk=64);run(plan,packed,want)
+            if depth==7:
+                low=(0,1,8);plan0,_=compile_fibre(depth,low,chunk=64);run(plan0,packed,tensor(x,low))
             def coarse(f):
                 rows=[[0]*9 for _ in range(f.q)]
                 for i,row in enumerate(x.reshape(-1,9)):
