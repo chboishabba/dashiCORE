@@ -323,8 +323,13 @@ class Module:
         def get(x):
             need(x in env,"undefined id "+x)
             return env[x]
-        here=f["entry"];previous=None
+        here=f["entry"];previous=None;active_loops={}
         while True:
+            # Structured merge blocks terminate their corresponding loop.
+            # The active iteration ordinal distinguishes dynamic barrier
+            # instances at the same static instruction in different visits.
+            for h,(merge,iteration) in list(active_loops.items()):
+                if here==merge:del active_loops[h]
             block=f["blocks"][here];phis={}
             for dest,op,a in block:
                 if op!="OpPhi":continue
@@ -333,7 +338,13 @@ class Module:
             env.update(phis);target=None
             for ordinal,(dest,op,a) in enumerate(block):
                 budget[0]-=1;need(budget[0]>=0,"instruction fuel")
-                if op in ("OpPhi","OpLine","OpNoLine","OpLoopMerge","OpSelectionMerge","OpNop"):continue
+                if op=="OpLoopMerge":
+                    merge=a[0]
+                    previous_loop=active_loops.get(here,(merge,-1))
+                    need(previous_loop[0]==merge,"loop merge changed")
+                    active_loops[here]=(merge,previous_loop[1]+1)
+                    continue
+                if op in ("OpPhi","OpLine","OpNoLine","OpSelectionMerge","OpNop"):continue
                 if op=="OpBranch":target=a[0];break
                 if op=="OpBranchConditional":target=a[1] if get(a[0]) else a[2];break
                 if op=="OpSwitch":
@@ -347,7 +358,7 @@ class Module:
                     need(depth==0,"nested barrier unsupported")
                     e,m,s=map(get,a)
                     need(e==2 and m==2 and s&256 and s&(8|16),"barrier scope/semantics")
-                    yield (id,here,ordinal)
+                    yield (id,here,ordinal,tuple(sorted((h,n) for h,(_,n) in active_loops.items())))
                     continue
                 if op=="OpStore":get(a[0]).store(get(a[1]));continue
                 need(dest is not None,"unsupported effect "+op)
