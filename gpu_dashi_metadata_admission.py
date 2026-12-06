@@ -53,6 +53,36 @@ def check_metadata(op,seen):
         if k=="ntt_tiled" and d&32768:
             need(np.all(m[4+2*a:4+2*a+op.n]<int(m[0])),"image kernel residue")
         return True
+    if k=="ntt_fold":
+        field(b)
+        need(a>0 and c>=2*a-1 and d==0,"linear-to-cyclic fold extent")
+        return True
+    if k=="ntt_spectral_cut":
+        p,ni=map(int,t[:2]);field(p,ni)
+        need(c in (1,2) and d==0,"selected NTT product layout")
+        return True
+    if k in ("dual_crt_signed","dual_crt_group"):
+        p0,p1=998244353,1004535809
+        field(p0);field(p1,int(t[0]))
+        R=1<<32;M=p0*p1
+        need(int(t[1])==pow(p0,-1,p1)*(R%p1)%p1,"CRT inverse coefficient")
+        bound=c+(d<<32)
+        need(0<b<=a and 2*bound<M,"CRT unique lift bound")
+        if k=="dual_crt_signed":
+            need(int(t[2])+(int(t[3])<<32)==M and
+                 int(t[4])+(int(t[5])<<32)==M//2,"centered CRT modulus")
+        else:
+            need(a%2==0,"grouped CRT pair extent")
+        return True
+    if k in ("carry_init_status","carry_block_status","carry_scan_status",
+             "carry_summary_status","carry_emit_status","carry_emit_blocks_status"):
+        need(a>0 and c==0 and d==0,"carry push layout")
+        if k in ("carry_scan_status","carry_summary_status"):
+            need(0<b<a and b&(b-1)==0,"carry scan power-of-two stride")
+        elif k=="carry_emit_blocks_status":
+            need(b==(a+255)//256,"carry block summary count")
+        else:need(b==0,"reserved carry word")
+        return True
     if k in ("extension_project","refine_field_project"):
         p,chunk,cyclic,S=map(int,t[:4]);field(p)
         Q=a if k=="extension_project" else b
