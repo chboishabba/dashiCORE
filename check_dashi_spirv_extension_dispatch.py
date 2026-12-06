@@ -5,6 +5,7 @@ Uses original shaders and independent direct oracles. No Vulkan execution.
 import hashlib,json,random,shutil,tempfile
 from pathlib import Path
 from gpu_dashi_spirv_scalar import Module,MASK
+from gpu_dashi_shader_build import build as build_shader
 from check_dashi_spirv_geometry import call,chart
 
 R=1<<32
@@ -218,10 +219,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dashi-extension-dispatch-") as tmp:
         def load(kind,bindings,barrier,**abi):
             src=rootdir/("dashi_fft_"+kind+".comp");spv=Path(tmp)/(kind+".spv")
-            call(["glslc",str(src),"-o",str(spv)]);call(["spirv-val",str(spv)])
+            code,receipt=build_shader(kind,"u32");spv.write_bytes(code)
             m=Module(call(["spirv-dis","--raw-id",str(spv)]));m.abi(bindings,barrier,**abi)
             print(json.dumps({"shader":kind,"source_sha256":hashlib.sha256(src.read_bytes()).hexdigest(),
-                "binary_sha256":hashlib.sha256(spv.read_bytes()).hexdigest(),"physical_execution":False}),flush=True)
+                "binary_sha256":hashlib.sha256(spv.read_bytes()).hexdigest(),"build_key":receipt["key"],"physical_execution":False}),flush=True)
             return m
         for name,fn in (("extension",extension),("ntt",ntt),("crt",crt),("carry",carry)):
             print(json.dumps({"family":name,"dispatch_cases":fn(load,rng),"status":"PASS","physical_execution":False}),flush=True)
