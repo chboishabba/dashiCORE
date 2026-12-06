@@ -31,7 +31,8 @@ def leaf_paths(x,path):
 class Epoch:
     """Conservative word-level race and output ownership referee."""
     def __init__(self):
-        self.lane=0;self.accesses={};self.outputs=set()
+        self.lane=0;self.group=0;self.accesses={};self.outputs=set()
+        self.mutable_reads={};self.mutable_writes={}
     def clear(self):self.accesses.clear()
     def access(self,kind,key,path,value,write):
         need(kind!="output" or write,"output descriptor read")
@@ -40,6 +41,19 @@ class Epoch:
             if kind=="output":
                 need(loc not in self.outputs,"duplicate output word")
                 self.outputs.add(loc)
+            elif kind=="mutable":
+                # Across the entire dispatch, not just one barrier epoch.
+                # Only sparse scalar read/write descriptors are admitted.
+                need(len(leaf)==2 and leaf[0]==0,"mutable scalar address")
+                loc=(key,leaf[1]);inv=(self.group,self.lane)
+                readers=self.mutable_reads.setdefault(loc,set())
+                prior=self.mutable_writes.get(loc)
+                if write:
+                    need(prior is None and not (readers-{inv}),"mutable write conflict")
+                    self.mutable_writes[loc]=inv
+                else:
+                    need(prior is None or prior==inv,"mutable read conflict")
+                    readers.add(inv)
             else:
                 readers,writers=self.accesses.setdefault(loc,(set(),set()))
                 if write:
@@ -233,7 +247,7 @@ class Module:
         except StopIteration as e:return e.value
         raise ValueError("barrier in scalar invocation")
 
-    def dispatch(self,bindings,output,push,groups,*,fuel=2000000):
+    def dispatch(self,bindings,output,push,groups,*,fuel=2000000,mutable=None):
         """Execute integer entry point, one workgroup at a time.
 
         bindings maps index to scalar/vector arrays; output is one index or
@@ -255,6 +269,11 @@ class Module:
         single=isinstance(output,int)
         outputs=(output,) if single else tuple(output)
         need(outputs and len(set(outputs))==len(outputs) and all(b in bindings and len(bindings[b])>0 for b in outputs),"output shape")
+        mutable={} if mutable is None else {k:set(v) for k,v in mutable.items()}
+        need(set(mutable)<=set(outputs),"mutable descriptor output")
+        for b,indices in mutable.items():
+            need(all(type(x) is int and 0<=x<=MASK for x in bindings[b]) and
+                 all(type(i) is int and 0<=i<len(bindings[b]) for i in indices),"mutable scalar shape")
         tracker=Epoch();cells={};descriptors=set()
         def shape(x):
             if isinstance(x,list):return [shape(v) for v in x]
@@ -263,7 +282,7 @@ class Module:
         for b,v in bindings.items():
             need(isinstance(v,list),"descriptor array")
             blank=shape(v)
-            cells[b]=[[blank if b in outputs else deepcopy(v)]]
+            cells[b]=[[blank if b in outputs and b not in mutable else deepcopy(v)]]
         base=dict(self.constants)
         for id,a in self.variables.items():
             d=self.decorations.get(id,{})
@@ -271,14 +290,15 @@ class Module:
                 b=int(d["Binding"][0]);need(b in cells and b not in descriptors,"dispatch binding")
                 descriptors.add(b)
                 base[id]=Pointer(cells[b],writable=b in outputs,
-                    tracker=tracker if b in outputs else None,kind="output",key=id)
+                    tracker=tracker if b in outputs else None,kind="mutable" if b in mutable else "output",
+                    key=b if b in mutable else id)
             elif a[1]=="PushConstant":base[id]=Pointer([list(push)],writable=False)
             elif a[1] not in ("Input","Workgroup","Private"):
                 raise ValueError("unsupported dispatch global "+a[1])
         need(descriptors==set(bindings),"dispatch binding coverage")
         budget=[fuel]
         for group in range(groups):
-            tracker.clear()
+            tracker.group=group;tracker.clear()
             env=dict(base)
             for id,a in self.variables.items():
                 if a[1]=="Workgroup":
@@ -312,6 +332,8 @@ class Module:
                 if all(s is None for s in stops):break
                 need(stops[0] is not None and all(s==stops[0] for s in stops),"divergent barrier")
                 tracker.clear()
+        expected={(b,i) for b,indices in mutable.items() for i in indices}
+        need(set(tracker.mutable_writes)==expected,"sparse mutable write set mismatch")
         results={b:cells[b][0][0] for b in outputs}
         need(all(map(defined,results.values())),"incomplete output coverage")
         return results[output] if single else results
