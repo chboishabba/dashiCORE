@@ -60,14 +60,31 @@ def tensor_character_rows(op):
 
 def check_tensor_request(plan):
     """Bind the ordered selected-character contract to actual dispatch metadata."""
-    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline","spectral-delta","resident-successor","coarse-fine-mask")
+    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline","spectral-delta","resident-successor","coarse-fine-mask","rank20-selected-tensor","packed-selected-tensor")
     if not selected and plan.tensor_request is None:return
     need(selected and plan.tensor_request is not None,"missing or misplaced tensor request")
     depth,ks=plan.tensor_request
-    need(type(depth) is int and (1 if plan.algorithm=="spectral-delta" else 2)<=depth<=12 and isinstance(ks,tuple) and bool(ks),"tensor request layout")
+    need(type(depth) is int and (0 if plan.algorithm in ("rank20-selected-tensor","packed-selected-tensor") else 1 if plan.algorithm=="spectral-delta" else 2)<=depth<=12 and isinstance(ks,tuple) and bool(ks),"tensor request layout")
     need(all(type(k) is int and 0<=k<3**depth for k in ks),"tensor request frequency")
     need(len(set(ks))==len(ks),"duplicate tensor request")
     need(plan.dtype==np.dtype("uint32") and not plan.inverse and plan.modulus is None,"tensor request scalar contract")
+    if plan.algorithm in ("rank20-selected-tensor","packed-selected-tensor"):
+        from gpu_dashi_rank20 import compile_rank20_tensor
+        from gpu_dashi_packed_tensor import compile_packed_tensor
+        packed=plan.algorithm=="packed-selected-tensor"
+        n=3**depth;w=(n+(31 if packed else 19))//(32 if packed else 20)
+        need(len(plan.ops)==1 and plan.n==w*(2 if packed else 1) and plan.result_n==2*len(ks),"packed request extent")
+        op=plan.ops[0]
+        need(op.kind==("packed_eisenstein" if packed else "rank20_eisenstein") and
+             op.params==(w,n,len(ks),0) and op.n==2*len(ks),"packed request producer")
+        width=w*(2 if packed else 1)
+        need(op.table.shape==(width*len(ks),),"packed request table extent")
+        compile_row=compile_packed_tensor if packed else compile_rank20_tensor
+        # Check one row at a time; never duplicate the whole character atlas.
+        for i,k in enumerate(ks):
+            want=compile_row(depth,(k,)).ops[0]
+            need(np.array_equal(op.table[i*width:(i+1)*width],want.table),"packed ordered character mismatch")
+        return
     if plan.algorithm in ("spectral-delta","resident-successor"):
         need(len(plan.ops)==1,"spectral update producer count")
         op=plan.ops[0];successor=plan.algorithm=="resident-successor"
@@ -254,9 +271,44 @@ def check_metadata(op,seen):
         lut(t)
         for s,p in m[:18].reshape(-1,2):mask_pair(int(s),int(p),9)
         return True
+    if k=="packed_eisenstein":
+        need(b in tuple(3**j for j in range(13)) and a==(b+31)//32 and
+             0<c<=min(b,65535) and d==0 and len(t)==2*a*c,"packed character geometry")
+        rows=t.reshape(c,a,2)
+        need(not np.any(rows[:,:,0]&rows[:,:,1]),"overlapping phase classes")
+        if b%32:need(not np.any(rows[:,-1,:]>>np.uint32(b%32)),"packed phase tail")
+        return True
     if k=="rank20_eisenstein":
         lut(m)
         once(("rank20",id(t)),lambda:need(all(np.all(((t>>s)&255)<=242) for s in (0,8,16,24)),"Pack20 phase byte"))
+        return True
+    if k in ("crt_shell_project","crt_shell_ntt","crt_shell_finish","crt_shell_restore"):
+        from gpu_dashi_native_recursive_product import shells
+        R=1<<32
+        if k=="crt_shell_project":
+            field(d);jobs,_,_=shells(a)
+            need(len(jobs)>1 and b==(a+1)//2 and c==min(2*b,65535),"CRT projection carrier")
+        elif k=="crt_shell_ntt":
+            p,ni,r2,n=map(int,m[:4]);field(p,ni,r2)
+            jobs,F,I=shells(n)
+            need(b==len(jobs) and d in (0,1) and op.n==(I if d else F),"CRT shell job carrier")
+            for i,job in enumerate(jobs):
+                end,g,L,mm,packed,flags,ro,go,fo,io,shell,C,scale=map(int,m[a+13*i:a+13*(i+1)])
+                need((L,fo,io,shell,C)==(job.length,job.forward,job.inverse,job.m,job.components),"CRT shell identity")
+                need(scale==(pow(L,-1,p) if d else 1),"CRT shell normalization")
+                if flags&1024:
+                    need(flags==1024,"CRT idle flag")
+                    continue
+                need(flags&~(7|256|512|131072)==0 and (d or not flags&512),"CRT shell flags")
+                root_table(t,ro,L,p,ni,bool(d))
+                need(go+L<=a and np.array_equal(np.sort(m[go:go+L]),np.arange(L,dtype=np.uint32)),"CRT shell gather permutation")
+        elif k=="crt_shell_finish":
+            p=int(t[0]);field(p);jobs,_,_=shells(a)
+            need(b==(a+1)//2 and c==len(jobs) and d==0,"CRT shell finish carrier")
+            need(tuple(map(int,t[1:]))==tuple(v for j in jobs for v in (j.m,j.length,j.inverse)),"CRT shell finish chart")
+        else:
+            p,ni,scale=map(int,t[:3]);field(p,ni);jobs,_,_=shells(a)
+            need(b==c==d==0 and len(jobs)>1 and scale==pow(3,-1,p)*(R%p)%p,"CRT shell restore scale")
         return True
     if k=="eisenstein_tiled":
         p,ni,scale=map(int,m[:3]);field(p,ni);need(0<scale<p,"Eisenstein scale")
