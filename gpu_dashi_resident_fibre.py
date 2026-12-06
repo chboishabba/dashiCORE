@@ -72,6 +72,7 @@ class ResidentFibreCache:
             raise
         return r
     def _available(self):
+        self.r.h.resident_generation.validate(self.r._generation_receipt)
         if self.failed or self.r._closed or self.r._pending or self.r._poisoned:raise RuntimeError("cache unavailable")
     def advance(self,edits,expected_generation):
         self._available();rows,delta=self.cache.prepare(edits,expected_generation)
