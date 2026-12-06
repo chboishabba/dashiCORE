@@ -28,7 +28,7 @@ def compile_geometric(depth,indices,workspace_limit=256<<20):
     ks=tuple(indices)
     if not ks or any(not isinstance(k,(int,np.integer)) or not 0<=k<n for k in ks) or len(set(ks))!=len(ks):
         raise ValueError("distinct original frequencies required")
-    if len(ks)>MAX_N or 12*max(words,2*len(ks))+2*(972+12*len(ks))>workspace_limit:
+    if len(ks)>65535 or 12*max(words,2*len(ks))+2*(972+12*len(ks))>workspace_limit:
         raise ValueError("geometric payload budget")
     rows=[]
     for k in map(int,ks):
