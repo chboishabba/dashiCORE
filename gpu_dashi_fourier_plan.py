@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import numpy as np
 
-MAX_N=1<<20
+from gpu_dashi_fourier_word_admission import MAX_N,TILE as FUSED_TILE
 ZERO=np.uint32(0xffffffff)
 
 @dataclass(frozen=True)
@@ -131,7 +131,6 @@ def optimize(ops,dtype):
     return tuple(out)
 
 
-FUSED_TILE=256
 def fused_span(op):
     n,span,packed,flags=op.params
     for i in range(flags&7):
