@@ -60,7 +60,7 @@ def tensor_character_rows(op):
 
 def check_tensor_request(plan):
     """Bind the ordered selected-character contract to actual dispatch metadata."""
-    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline","spectral-delta","resident-successor")
+    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline","spectral-delta","resident-successor","coarse-fine-mask")
     if not selected and plan.tensor_request is None:return
     need(selected and plan.tensor_request is not None,"missing or misplaced tensor request")
     depth,ks=plan.tensor_request
@@ -80,6 +80,18 @@ def check_tensor_request(plan):
     need(plan.n==(3**(depth-2)+1)//2 and plan.result_n==2*len(ks),"tensor request extent")
     need(bool(plan.ops),"missing tensor producer")
     first=plan.ops[0];blocks=3**(depth-2);k=len(ks)
+    if plan.algorithm=="coarse-fine-mask":
+        # Reuse the original RREF, low-character and ordered consumer
+        # constructors. Their metadata is compact, not a source atlas.
+        from gpu_dashi_fibre_mask import compile_fibre
+        need(first.kind=="fibre_project" and len(first.table)>=5,"coarse-fine producer")
+        chunk=int(first.table[4])
+        expected,_=compile_fibre(depth,ks,workspace_limit=max(256<<20,12*plan.capacity+2*plan.metadata_bytes),chunk=chunk)
+        need(len(plan.ops)==len(expected.ops),"coarse-fine stage count")
+        for actual,want in zip(plan.ops,expected.ops):
+            need((actual.kind,actual.n,actual.params)==(want.kind,want.n,want.params),"coarse-fine stage chart")
+            need(np.array_equal(actual.table,want.table) and np.array_equal(actual.phase,want.phase),"coarse-fine ordered character chart")
+        return
     if plan.algorithm=="geometric-selected-tensor":
         need(len(plan.ops)==1 and first.kind=="geometric_eisenstein" and first.params==(plan.n,blocks,k,0) and first.n==2*k,"geometric request producer")
     else:
@@ -177,13 +189,6 @@ def check_metadata(op,seen):
     if k=="c9_crt":
         p,ni=map(int,m[:2]);field(p,ni)
         need((a,b,c,d)==(9,0,0,0) and len(m)==11 and np.all(m[2:]<p),"C9 fixed kernel layout")
-        return True
-    if k in ("spectral_delta","spectral_successor"):
-        need(1<=a<=3**12 and b<=a and d==0 and 1<=c<=65535 and len(t)==c,
-             "spectral correction extent")
-        n=a
-        while n%3==0:n//=3
-        need(n==1 and np.all(t<a) and len(np.unique(t))==c,"spectral correction frequency chart")
         return True
     if k=="refine_finish":
         need(a>0 and b>0 and c==(1 if d else 9),"refinement lane contract")
