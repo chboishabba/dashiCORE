@@ -20,7 +20,7 @@ def _payload(p):
     return 12*p.capacity+2*p.metadata_bytes
 
 from gpu_dashi_refinement_plan import refinement_plan
-from gpu_dashi_cached_query import compile_cached_tensor,compile_cached_extension,partition
+from gpu_dashi_cached_query import compile_cached_tensor,compile_cached_extension,partition,compile_cache_owner
 
 class ResidentFibreCache:
     def __init__(self,handles,depth,source,high=(0,),capacity=256,workspace_limit=256<<20):
@@ -49,8 +49,8 @@ class ResidentFibreCache:
         if geometry is None:geometry=self.geometry
         cap=self.capacity
         # coarse tail: coarse count, source-word count, two bounded record arrays.
-        op=Op("fibre_edit_both",size,(size,cap,self.modulus,len(self.words)),_table([0]))
-        p=NativePlan(size+2+4*cap,np.dtype("uint32"),False,(op,),"resident-fibre-edit",output_n=size,cache_geometry=geometry)
+        p=compile_cache_owner(geometry,self.modulus,cap)
+        if p.result_n!=size or p.ops[0].params[3]!=len(self.words):raise ValueError("cache geometry extent")
         if _payload(p)+_payload(self.fine.p)>self.limit:raise ValueError("fine/coarse workspace")
         r=ResidentFourier(self.handles,p,_device_bindings={(0,1):(self.fine,0,4*len(self.words))})
         try:
