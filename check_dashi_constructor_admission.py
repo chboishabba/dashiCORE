@@ -88,6 +88,7 @@ def geometry_cases(schedule):
     from gpu_dashi_binary_cyclic import compile_cyclic,padded_length
     from gpu_dashi_native_recursive_product import compile_recursive_product
     from gpu_dashi_spectral_delta import compile_delta
+    from gpu_dashi_resident_successor import compile_successor
     kernel=np.array([-1,0,1,0,-1,1,1,-1,0],dtype=np.int32)
     for batch in (1,2,3,63,64,65,257):
         yield compile_c9_rank(kernel,batch);yield compile_c9_bounded(kernel,batch)
@@ -118,6 +119,7 @@ def geometry_cases(schedule):
                 yield compile_swar(depth,ks,chunk=chunk)
                 yield compile_fibre(depth,ks,chunk=chunk)[0]
             yield compile_delta(depth,ks,min(3,n))
+            yield compile_successor(depth,ks,min(3,n))
         for p in (998244353,1004535809):
             for iv in (False,True):yield compile_tensor(depth,p,iv)
             if depth>=2:yield compile_packed_dense(depth,p)

@@ -78,11 +78,11 @@ def reconstruct(previous,receipt):
 def compile_delta(depth,indices,count,workspace_limit=256<<20):
     if not isinstance(depth,int) or not 1<=depth<=12:raise ValueError("admitted tensor depth")
     n=3**depth;ks=_ks(depth,indices);k=len(ks)
-    if not isinstance(count,int) or not 0<=count<=n:raise ValueError("correction count")
+    if not isinstance(count,int) or not 0<=count<=n or k>65535:raise ValueError("correction count")
     # Each correction packs 20-bit original address and 3-bit biased delta.
     op=Op("spectral_delta",2*k,(n,count,k,0),
           readonly(np.array(ks,dtype=np.uint32)),readonly(np.array([0],dtype=np.uint32)))
-    p=NativePlan(2*k+count,np.dtype("uint32"),False,(op,),"spectral-delta",output_n=2*k)
+    p=NativePlan(2*k+count,np.dtype("uint32"),False,(op,),"spectral-delta",output_n=2*k,tensor_request=(depth,ks))
     if 3*p.capacity*4+2*p.metadata_bytes>workspace_limit:raise ValueError("delta workspace budget")
     return p
 

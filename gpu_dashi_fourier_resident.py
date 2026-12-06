@@ -392,6 +392,9 @@ class ResidentFourier:
         if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded","coarse-fine-mask"):
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[0])
+        if self.p.algorithm=="resident-successor":
+            from gpu_dashi_resident_successor import validate_successor_words
+            validate_successor_words(self.p,x)
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)
@@ -454,6 +457,9 @@ class ResidentFourier:
         if self.p.algorithm in ("swar-phase-pipeline","packed-dense-tensor","c9-rank-bounded","coarse-fine-mask"):
             from gpu_dashi_c9_rank import validate_c9_rank
             validate_c9_rank(x,self.p.ops[0].params[0])
+        if self.p.algorithm=="resident-successor":
+            from gpu_dashi_resident_successor import validate_successor_words
+            validate_successor_words(self.p,x)
         if self.p.algorithm=="spectral-delta":
             from gpu_dashi_spectral_delta import validate_delta_words
             validate_delta_words(self.p,x)

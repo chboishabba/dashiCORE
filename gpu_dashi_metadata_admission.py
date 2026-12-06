@@ -60,14 +60,23 @@ def tensor_character_rows(op):
 
 def check_tensor_request(plan):
     """Bind the ordered selected-character contract to actual dispatch metadata."""
-    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline")
+    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline","spectral-delta","resident-successor")
     if not selected and plan.tensor_request is None:return
     need(selected and plan.tensor_request is not None,"missing or misplaced tensor request")
     depth,ks=plan.tensor_request
-    need(type(depth) is int and 2<=depth<=12 and isinstance(ks,tuple) and bool(ks),"tensor request layout")
+    need(type(depth) is int and (1 if plan.algorithm=="spectral-delta" else 2)<=depth<=12 and isinstance(ks,tuple) and bool(ks),"tensor request layout")
     need(all(type(k) is int and 0<=k<3**depth for k in ks),"tensor request frequency")
     need(len(set(ks))==len(ks),"duplicate tensor request")
     need(plan.dtype==np.dtype("uint32") and not plan.inverse and plan.modulus is None,"tensor request scalar contract")
+    if plan.algorithm in ("spectral-delta","resident-successor"):
+        need(len(plan.ops)==1,"spectral update producer count")
+        op=plan.ops[0];successor=plan.algorithm=="resident-successor"
+        need(op.kind==("spectral_successor" if successor else "spectral_delta"),"spectral update producer")
+        a,b,c,d=map(int,op.params)
+        need(a==3**depth and c==len(ks) and 0<=b<=a and d==0,"spectral update geometry")
+        need(op.n==plan.result_n==2*c and plan.n==2*c+b+(3 if successor else 0),"spectral update extent")
+        need(tuple(map(int,op.table))==ks,"ordered spectral update request mismatch")
+        return
     need(plan.n==(3**(depth-2)+1)//2 and plan.result_n==2*len(ks),"tensor request extent")
     need(bool(plan.ops),"missing tensor producer")
     first=plan.ops[0];blocks=3**(depth-2);k=len(ks)
@@ -121,6 +130,11 @@ def check_metadata(op,seen):
             need(np.all(m[4+a:4+2*a]<int(m[0])),"fixed spectrum residue")
         if k=="ntt_tiled" and d&32768:
             need(np.all(m[4+2*a:4+2*a+op.n]<int(m[0])),"image kernel residue")
+        return True
+    if k in ("spectral_delta","spectral_successor"):
+        need(a in tuple(3**j for j in range(2 if k=="spectral_successor" else 1,13)) and 0<=b<=a and 0<c<=min(a,65535) and d==0,"spectral update geometry")
+        need(t.dtype==np.dtype("uint32") and t.shape==(c,) and np.all(t<a) and len(np.unique(t))==c,"spectral update character addresses")
+        need(op.n==2*c,"spectral update output")
         return True
     if k=="ntt_fold":
         field(b)

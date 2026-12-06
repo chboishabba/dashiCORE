@@ -16,14 +16,34 @@ def compile_successor(depth,indices,capacity,workspace_limit=256<<20):
     if not isinstance(capacity,int) or not 0<=capacity<=n or k>65535:
         raise ValueError("bounded edit or consumer capacity")
     op=Op("spectral_successor",2*k,(n,capacity,k,0),readonly(np.array(ks,dtype=np.uint32)))
-    p=NativePlan(2*k+3+capacity,np.dtype("uint32"),False,(op,),"resident-successor",output_n=2*k)
+    p=NativePlan(2*k+3+capacity,np.dtype("uint32"),False,(op,),"resident-successor",output_n=2*k,tensor_request=(depth,ks))
     if 3*p.capacity*4+2*p.metadata_bytes>workspace_limit:raise ValueError("workspace")
     return p
+
+def validate_successor_tail(plan,words):
+    n,capacity,k,_=plan.ops[0].params
+    if words.dtype!=np.uint32 or words.shape!=(3+capacity,):
+        raise ValueError("successor tail layout")
+    count,shift,flip=map(int,words[:3])
+    if count>capacity or shift>=n or flip not in (0,1):
+        raise ValueError("successor header")
+    w=words[3:3+count];ix=w&((1<<20)-1);v=w>>20
+    if np.any(ix>=n) or np.any(v>4) or np.any(v==2) or np.any(ix[1:]<=ix[:-1]) or np.any(words[3+count:]):
+        raise ValueError("noncanonical successor correction")
+
+def validate_successor_words(plan,words):
+    n,capacity,k,_=plan.ops[0].params
+    if words.dtype!=np.uint32 or words.shape!=(2*k+3+capacity,):
+        raise ValueError("successor word layout")
+    a=words[:2*k].view(np.int32)
+    if np.any(a < -n) or np.any(a > n):
+        raise ValueError("successor prior pair bound")
+    validate_successor_tail(plan,words[2*k:])
 
 class ResidentSuccessor:
     def __init__(self,handles,source,depth,indices,capacity,workspace_limit=256<<20):
         self.depth=depth;self.indices=_ks(depth,indices);self.k=len(self.indices)
-        self.source=_trits(source,depth).copy();self.source.setflags(write=False)
+        self.source=readonly(_trits(source,depth))
         self.capacity=capacity;self.generation=0;self._failed=False
         p=compile_successor(depth,self.indices,capacity,workspace_limit)
         initial=compile_geometric(depth,self.indices,workspace_limit)
@@ -77,11 +97,11 @@ class ResidentSuccessor:
         if expected_generation!=self.generation:raise RuntimeError("stale predecessor")
         rec=make_receipt(self.source,current,self.depth,shift,sign)
         if len(rec.addresses)>self.capacity:raise ValueError("edit capacity; use full transform")
-        next_source=reconstruct(self.source,rec).copy();next_source.setflags(write=False)
+        next_source=readonly(reconstruct(self.source,rec))
         words=np.zeros(3+self.capacity,dtype=np.uint32)
         words[:3]=(len(rec.addresses),rec.shift,int(rec.sign==-1))
         words[3:3+len(rec.addresses)]=rec.addresses|((rec.differences.astype(np.int32)+2).astype(np.uint32)<<20)
-        r=self.r;_write_buffer(r.d,r.io[1],words)
+        r=self.r;validate_successor_tail(r.p,words);_write_buffer(r.d,r.io[1],words)
         try:
             r._enqueue([self.edit_cmd,r.compute,self.promote_cmd])
             elapsed=r._retire()
