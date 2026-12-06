@@ -8,7 +8,8 @@ does not assert workgroup or driver semantics.
 """
 import argparse,hashlib,json,random,shutil,subprocess,tempfile
 from pathlib import Path
-from gpu_dashi_spirv_scalar import Module,signed
+from gpu_dashi_spirv_scalar import Module
+from gpu_dashi_shader_build import build as build_shader,signed
 
 def call(args):
     return subprocess.run(args,check=True,capture_output=True,text=True,timeout=90).stdout
@@ -60,8 +61,9 @@ def main():
             ("packed_tensor_first",{0:1,1:2,2:2,3:1},False)]:
             stem="dashi_fft_"+kind;src=root/(stem+".comp")
             spv=(args.spv_dir/(stem+"_u32.spv")) if args.spv_dir else Path(tmp)/(stem+"_u32.spv")
-            if args.spv_dir is None:call(["glslc",str(src),"-o",str(spv)])
-            call(["spirv-val",str(spv)])
+            if args.spv_dir is None:
+                code,receipt=build_shader(kind,"u32");spv.write_bytes(code)
+            else:call(["spirv-val",str(spv)])
             m=Module(call(["spirv-dis","--raw-id",str(spv)]));m.abi(bindings,barrier);count=0
             def check(name,a,want,**kw):
                 nonlocal count
