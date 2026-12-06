@@ -1,0 +1,66 @@
+"""Bounded host-only P0 acceptance orchestration over existing owners.
+
+Never launches Vulkan, GPU benchmarks, CI or resets. Fixture schedules are
+not native Rust schedules. Compiled SPIR-V interpreter checks are opt-in.
+Every invocation creates fresh per-step logs and incrementally checkpoints.
+"""
+import argparse,json,os,subprocess,sys,time,shutil
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parent
+def main():
+    ap=argparse.ArgumentParser()
+    g=ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--fixture",action="store_true");g.add_argument("--rust",type=Path)
+    ap.add_argument("--compiled",action="store_true")
+    ap.add_argument("--output",type=Path,required=True)
+    ap.add_argument("--timeout",type=int,default=90)
+    args=ap.parse_args()
+    if args.timeout<1:ap.error("positive timeout")
+    if args.rust and not args.rust.is_file():ap.error("Rust schedule binary missing")
+    out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
+    mode=["--fixture"] if args.fixture else ["--rust",str(args.rust.resolve())]
+    steps=[("check_dashi_constructor_admission.py",mode+["--suite","all"]),
+           ("check_dashi_geometric_constructor_admission.py",mode),
+           ("check_dashi_quotient_constructor_admission.py",mode)]
+    steps += [(name,[]) for name in (
+        "check_dashi_descriptor_admission.py","check_dashi_metadata_admission.py",
+        "check_dashi_producer_admission.py","check_dashi_prefix_receipts.py",
+        "check_dashi_geometry_admission.py","check_dashi_tensor_character_admission.py",
+        "check_dashi_tensor_request.py","check_dashi_successor_admission.py",
+        "check_dashi_refinement_layout.py","check_dashi_refinement_graph.py",
+        "check_dashi_cached_query.py","check_dashi_resident_lease_model.py",
+        "check_dashi_vkfft_strict_owner.py","check_dashi_fourier_word_admission.py")]
+    if args.rust:steps.append(("check_dashi_fourier_native.py",mode))
+    if args.compiled:steps += [(name,[]) for name in (
+        "check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py",
+        "check_dashi_spirv_extension_dispatch.py")]
+    receipt={"schedule":"fixture" if args.fixture else "rust","compiled_requested":args.compiled,
+             "physical_execution":False,"timeout_seconds":args.timeout,"steps":[]}
+    def save():
+        tmp=out/"receipt.tmp";tmp.write_text(json.dumps(receipt,indent=2)+"\n")
+        os.replace(tmp,out/"receipt.json")
+    save()
+    for name,argv in steps:
+        log=out/(name+".log");start=time.monotonic()
+        row={"script":name,"args":argv,"log":log.name,"status":"RUNNING"}
+        receipt["steps"].append(row);save()
+        with log.open("wb") as stream:
+            if not (ROOT/name).is_file():
+                row["status"]="BLOCKED_MISSING_SOURCE"
+            elif name.startswith("check_dashi_spirv_") and any(not shutil.which(t) for t in ("glslc","spirv-val","spirv-dis")):
+                row["status"]="BLOCKED_TOOLCHAIN"
+            else:
+                try:
+                    result=subprocess.run([sys.executable,str(ROOT/name),*argv],cwd=ROOT,
+                        stdout=stream,stderr=subprocess.STDOUT,timeout=args.timeout)
+                    row["returncode"]=result.returncode
+                    row["status"]="PASS_STEP" if result.returncode==0 else "FAIL"
+                except subprocess.TimeoutExpired:row["status"]="TIMEOUT"
+        row["seconds"]=time.monotonic()-start
+        save()
+        print(json.dumps(row),flush=True)
+    receipt["status"]="PASS_SELECTED_HOST_STEPS" if all(r["status"]=="PASS_STEP" for r in receipt["steps"]) else "INCOMPLETE_OR_FAILED"
+    save()
+    return int(receipt["status"]!="PASS_SELECTED_HOST_STEPS")
+if __name__=="__main__":raise SystemExit(main())
