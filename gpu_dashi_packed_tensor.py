@@ -41,7 +41,7 @@ def compile_packed_tensor(depth,indices,workspace_limit=256<<20):
         masks[row,:,0]=_words(phase==0);masks[row,:,1]=_words(phase==1)
     dummy=readonly(np.array([0],dtype=np.uint32))
     op=Op("packed_eisenstein",2*k,(w,n,k,0),readonly(masks.reshape(-1)),dummy)
-    return NativePlan(2*w,np.dtype("uint32"),False,(op,),"packed-selected-tensor",output_n=2*k)
+    return NativePlan(2*w,np.dtype("uint32"),False,(op,),"packed-selected-tensor",output_n=2*k,tensor_request=(depth,tuple(map(int,ks))))
 
 def unpack_result(words):
     if words.dtype!=np.uint32 or words.ndim!=1 or len(words)%2:raise ValueError("signed pair word layout")
