@@ -43,7 +43,7 @@ def compile_swar(depth,indices,workspace_limit=256<<20,*,chunk=256):
     if groups>1:
         dummy=readonly(np.array([0],dtype=np.uint32))
         ops.append(Op("swar_phase_reduce",2*k,(k,groups,0,0),dummy))
-    return NativePlan(words,np.dtype("uint32"),False,tuple(ops),"swar-phase-pipeline",output_n=2*k)
+    return NativePlan(words,np.dtype("uint32"),False,tuple(ops),"swar-phase-pipeline",output_n=2*k,tensor_request=(depth,tuple(map(int,ks))))
 
 def compile_packed_dense(depth,p,workspace_limit=256<<20):
     if not isinstance(depth,int) or not 2<=depth<=12 or p not in PAPER9:raise ValueError("tensor field/depth")

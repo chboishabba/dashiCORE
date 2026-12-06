@@ -38,7 +38,7 @@ def compile_geometric(depth,indices,workspace_limit=256<<20):
         rows.extend((m0,m1,h))
     op=Op("geometric_eisenstein",2*len(ks),(words,blocks,len(ks),0),
           readonly(np.array(rows,dtype=np.uint32)),decode_table())
-    return NativePlan(words,np.dtype("uint32"),False,(op,),"geometric-selected-tensor",output_n=2*len(ks))
+    return NativePlan(words,np.dtype("uint32"),False,(op,),"geometric-selected-tensor",output_n=2*len(ks),tensor_request=(depth,tuple(map(int,ks))))
 
 def emulate_geometric(plan,x):
     op,=plan.ops

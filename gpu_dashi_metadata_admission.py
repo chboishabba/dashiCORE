@@ -41,7 +41,7 @@ def tensor_character_rows(op):
     width=4 if kind=="swar_phase" else 3
     count=b if kind=="swar_phase" else c
     need(0<count<=9*blocks and len(t)==width*count,"tensor character row extent")
-    seen=set()
+    seen=set(); ordered=[]
     for row in t.reshape(-1,width):
         x,y=map(int,row[:2]);f=low.get((x,y))
         need(f is not None,"noncharacter low phase masks")
@@ -55,7 +55,33 @@ def tensor_character_rows(op):
             need(0<=h<blocks,"high character outside tensor depth")
         k=f+9*h
         need(k not in seen,"duplicate tensor character")
-        seen.add(k)
+        seen.add(k);ordered.append(k)
+    return tuple(ordered)
+
+def check_tensor_request(plan):
+    """Bind the ordered selected-character contract to actual dispatch metadata."""
+    selected=plan.algorithm in ("geometric-selected-tensor","swar-phase-pipeline")
+    if not selected and plan.tensor_request is None:return
+    need(selected and plan.tensor_request is not None,"missing or misplaced tensor request")
+    depth,ks=plan.tensor_request
+    need(type(depth) is int and 2<=depth<=12 and isinstance(ks,tuple) and bool(ks),"tensor request layout")
+    need(all(type(k) is int and 0<=k<3**depth for k in ks),"tensor request frequency")
+    need(len(set(ks))==len(ks),"duplicate tensor request")
+    need(plan.dtype==np.dtype("uint32") and not plan.inverse and plan.modulus is None,"tensor request scalar contract")
+    need(plan.n==(3**(depth-2)+1)//2 and plan.result_n==2*len(ks),"tensor request extent")
+    need(bool(plan.ops),"missing tensor producer")
+    first=plan.ops[0];blocks=3**(depth-2);k=len(ks)
+    if plan.algorithm=="geometric-selected-tensor":
+        need(len(plan.ops)==1 and first.kind=="geometric_eisenstein" and first.params==(plan.n,blocks,k,0) and first.n==2*k,"geometric request producer")
+    else:
+        need(first.kind=="swar_phase" and len(first.params)==4,"SWAR request producer")
+        a,b,chunk,groups=first.params
+        need(a==blocks and b==k and 64<=chunk<=4096 and chunk%64==0 and groups==(plan.n+chunk-1)//chunk and first.n==2*k*groups,"SWAR request extent")
+        need(len(plan.ops)==(1 if groups==1 else 2),"SWAR request reduction count")
+        if groups>1:
+            last=plan.ops[1]
+            need(last.kind=="swar_phase_reduce" and last.params==(k,groups,0,0) and last.n==2*k,"SWAR request reduction order")
+    need(tensor_character_rows(first)==ks,"ordered tensor request mismatch")
 
 def check_metadata(op,seen):
     from gpu_dashi_ntt import check_field

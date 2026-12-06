@@ -8,7 +8,7 @@ from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
 from gpu_dashi_descriptor_admission import spans as descriptor_spans, fp_spans, admit as admit_descriptors
 from gpu_dashi_producer_admission import check_flow
 from gpu_dashi_prefix_receipts import Prefix,PrefixTransaction,shader_effects
-from gpu_dashi_metadata_admission import check_metadata,check_fp_metadata
+from gpu_dashi_metadata_admission import check_metadata,check_fp_metadata,check_tensor_request
 import ctypes
 import time
 import numpy as np
@@ -22,6 +22,7 @@ class ResidentFourier:
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
+        check_tensor_request(plan)
         handles.validate_owner()
         self.h=handles;self.p=plan;self.d=handles.device
         self.timing=bool(timing);self.query_pool=None;self.last_gpu_ms=None

@@ -14,7 +14,7 @@ from gpu_dashi_dual_product import compile_dual
 from gpu_dashi_limb_integer import compile_limb_integer,carry_routes
 from gpu_dashi_descriptor_admission import admit
 from gpu_dashi_producer_admission import check_flow
-from gpu_dashi_metadata_admission import check_metadata,check_fp_metadata
+from gpu_dashi_metadata_admission import check_metadata,check_fp_metadata,check_tensor_request
 from gpu_dashi_prefix_receipts import Prefix,PrefixTransaction,shader_effects
 from gpu_dashi_resident_generation import ResidentGeneration
 
@@ -32,6 +32,7 @@ def fixture_schedule(n,inverse):
     return dict(gather=[gather(i) for i in range(n)],stages=stages)
 
 def admit_plan(p):
+    check_tensor_request(p)
     routes=tuple((i%2,(i+1)%2,-1) for i in range(len(p.ops)));scratch=();final=len(p.ops)%2
     if p.algorithm=="dual-limb-integer":routes,scratch,final=carry_routes(p)
     w=p.dtype.itemsize//4;integer=p.dtype==np.dtype("uint32")
