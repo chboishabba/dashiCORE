@@ -145,3 +145,63 @@ def check_metadata(op,seen):
         p,ni,scale=map(int,m[:3]);field(p,ni);need(0<scale<p,"Eisenstein scale")
         return True
     return False
+
+def check_fp_metadata(op,dtype,seen):
+    """Check actual complex shader ABI and original phase/gather charts.
+
+    Fixed-kernel spectral values are finite setup payloads; this does not
+    independently prove the kernel transform or physical FP arithmetic.
+    """
+    from gpu_dashi_fourier_plan import phase_table,unpack_rank16
+    dtype=np.dtype(dtype)
+    need(dtype in (np.dtype("complex64"),np.dtype("complex128")),"complex precision")
+    k=op.kind;t=op.table;m=op.phase
+    def array(v,dt):
+        need(isinstance(v,np.ndarray) and v.ndim==1 and v.dtype==dt and
+             v.flags.c_contiguous and not v.flags.writeable,"metadata array ABI")
+    def finite(v):
+        key=("fp-finite",id(v))
+        if key not in seen:
+            need(np.all(np.isfinite(v)),"nonfinite complex metadata");seen.add(key)
+    def roots(n):
+        array(t,dtype);finite(t)
+        key=("fp-roots",id(t),n)
+        if key not in seen:
+            need(len(t)>=n and (np.array_equal(t[:n],phase_table(n,-1,dtype)) or
+                 np.array_equal(t[:n],phase_table(n,1,dtype))),"original complex root chart")
+            seen.add(key)
+    def gather(n,packed,side):
+        array(m,np.dtype("uint32"))
+        idx=unpack_rank16(m,n) if packed else m[:n]
+        need(len(idx)==n and np.array_equal(np.sort(idx),np.arange(side,n+side,dtype=np.uint32)),
+             "complex gather permutation")
+        if packed and n%2:need(int(m[-1])>>16==0,"packed gather tail")
+    if k in ("affine","gather"):
+        array(t,np.dtype("uint32"))
+        need(len(op.params)==1 and len(t)==op.n,"complex gather extent")
+        if k=="affine":
+            array(m,dtype);finite(m);need(len(m)==op.n,"affine phase extent")
+        return True
+    a,b,c,d=map(int,op.params)
+    if k=="selected":
+        roots(d);array(m,np.dtype("uint32"))
+        need(2<=b<=16 and c in (0,1) and len(m)==2*a*b and
+             np.all(m[a*b:]<d),"selected complex edge metadata")
+        return True
+    if k in ("first","stage","butterfly"):
+        roots(a)
+        need(d in ((0,1,2,3) if k=="first" else (0,1)),"complex normalize flag")
+        if k=="first":gather(a,bool(d&2),0)
+        return True
+    if k in ("fused","tiled","batch_tiled"):
+        roots(a)
+        allowed=7|256|512|1024
+        if k=="tiled":allowed|=2048|4096|8192
+        need(d&~allowed==0,"complex tiled flags")
+        need(not(d&1024) or d&256,"packed gather without gather")
+        need(not(d&(4096|8192)) or d&2048 and d&256,"Rader side gather flags")
+        need(not(d&4096 and d&8192),"inconsistent Rader side roles")
+        if d&4096:need(len(t)==2*a,"Rader fixed spectrum extent")
+        if d&256:gather(a,bool(d&1024),int(bool(d&8192)))
+        return True
+    return False
