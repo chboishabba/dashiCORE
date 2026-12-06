@@ -1,0 +1,115 @@
+"""Content admission at original integer geometry boundaries.
+
+These checks protect address constructors and exact field tables, not
+arbitrary semantic equality of a user-forged NativePlan. Work is charged
+to setup, and repeated immutable tables are checked once per build.
+"""
+import numpy as np
+from gpu_dashi_descriptor_admission import need
+from gpu_dashi_fourier_word_admission import root_receipt
+
+def mask_pair(s,p,bits):
+    need(0<=p<=s<(1<<bits) and p&s==p,"signed digit masks")
+
+def low_pair(a,b):
+    need(0<=a<512 and 0<=b<512 and not a&b,"phase class masks")
+
+def check_metadata(op,seen):
+    from gpu_dashi_ntt import check_field
+    from gpu_dashi_rank20 import decode_table
+    k=op.kind;t=op.table;m=op.phase if op.phase is not None else t
+    a,b,c,d=map(int,op.params)
+    def once(key,fn):
+        if key not in seen:
+            fn();seen.add(key)
+    def lut(v):
+        once(("lut",id(v)),lambda:need(np.array_equal(v,decode_table()),"Pack5 decode table"))
+    def field(p,ni=None,r2=None):
+        g=check_field(p)
+        if ni is not None:need(ni==-pow(p,-1,1<<32)%(1<<32),"Montgomery negative inverse")
+        if r2 is not None:need(r2==(1<<64)%p,"Montgomery encode constant")
+        return g
+    def root_table(v,off,n,p,ni,iv):
+        def test():
+            g=field(p,ni)
+            z,_,R=root_receipt(p,g,n,iv)
+            x=v[off:off+n].astype(np.uint64)
+            need(len(x)==n and int(x[0])==R and np.all(x<p),"Montgomery root table")
+            need(np.all((x[:-1]*np.uint64(z))%np.uint64(p)==x[1:]),"root table recurrence")
+        once(("roots",id(v),off,n,p,ni,iv),test)
+    if k in ("ntt_tiled","ntt_two_forward","ntt_dual"):
+        lanes=2 if k=="ntt_dual" else 1
+        for j in range(lanes):
+            p,ni,r2,scale=map(int,m[4*j:4*j+4])
+            field(p,ni,r2)
+            need(scale in (1,pow(a,-1,p)),"NTT normalization")
+            root_table(t,j*a,a,p,ni,scale!=1)
+        if d&256:
+            off=4*lanes
+            once(("permutation",id(m),off,a),lambda:need(
+                np.array_equal(np.sort(m[off:off+a]),np.arange(a,dtype=np.uint32)),"NTT gather not a permutation"))
+        if k=="ntt_tiled" and d&256 and d&4096:
+            need(np.all(m[4+a:4+2*a]<int(m[0])),"fixed spectrum residue")
+        if k=="ntt_tiled" and d&32768:
+            need(np.all(m[4+2*a:4+2*a+op.n]<int(m[0])),"image kernel residue")
+        return True
+    if k in ("extension_project","refine_field_project"):
+        p,chunk,cyclic,S=map(int,t[:4]);field(p)
+        Q=a if k=="extension_project" else b
+        need(cyclic in (0,1),"extension carrier flag")
+        if not cyclic:
+            u,v,w=map(int,t[4:7])
+            need(u>0 and w>0 and 81%u==0 and 243%w==0 and 0<=v<u and
+                 ((243//w)*v)%u==0 and Q==u*w and Q*S==19683,"Smith lattice address geometry")
+        return True
+    if k in ("extension_consume","extension_product_consume"):
+        p,ni,n,cyclic,base=map(int,m[:5]);field(p,ni)
+        root_table(t,0,n,p,ni,False)
+        if cyclic:
+            need(base==1 and n==a and np.all(m[5:5+b]<n),"cyclic character metadata")
+        else:
+            need(base>0 and 81%base==0 and a%base==0 and 243%(a//base)==0 and 243%n==0,"Smith character chart")
+            scale=243//n
+            for u,v in m[5:5+2*b].reshape(-1,2):
+                need(int(u)<81 and int(v)<243 and (3*int(u))%scale==0 and int(v)%scale==0,"Smith exponent scaling")
+        return True
+    if k in ("fibre_project","refine_tensor_project"):
+        lut(m)
+        r,f,L,_,chunk=map(int,t[:5]);off=5+f
+        free=list(map(int,t[5:off]));pivot=list(map(int,t[off:off+3*r:3]))
+        need(sorted(free+pivot)==[3**j for j in range(r+f)] and
+             free==sorted(free) and pivot==sorted(pivot),"tensor positional weights")
+        for j in range(r):
+            mask_pair(*map(int,t[off+3*j+1:off+3*j+3]),f)
+        if k=="fibre_project":
+            for x,y in t[off+3*r:off+3*r+2*L].reshape(-1,2):low_pair(int(x),int(y))
+        else:
+            slots=t[off+3*r:off+3*r+a]
+            need(len(np.unique(slots))==a,"duplicate refinement projection slot")
+        return True
+    if k in ("fibre_consume","fibre_cached_consume","swar_phase","geometric_eisenstein","packed_tensor_first"):
+        lut(m)
+        if k=="fibre_consume":
+            for _,s,p in t[:3*b].reshape(-1,3):mask_pair(int(s),int(p),10)
+        elif k=="fibre_cached_consume" or k=="swar_phase":
+            for x,y,s,p in t[:4*b].reshape(-1,4):
+                low_pair(int(x),int(y));mask_pair(int(s),int(p),10)
+        elif k=="geometric_eisenstein":
+            for x,y,h in t[:3*c].reshape(-1,3):
+                low_pair(int(x),int(y));need(int(h)<59049,"high rank")
+        else:
+            for x,y in t[:18].reshape(-1,2):low_pair(int(x),int(y))
+            field(b)
+        return True
+    if k in ("c9_rank","c9_rank_bounded"):
+        lut(t)
+        for s,p in m[:18].reshape(-1,2):mask_pair(int(s),int(p),9)
+        return True
+    if k=="rank20_eisenstein":
+        lut(m)
+        once(("rank20",id(t)),lambda:need(all(np.all(((t>>s)&255)<=242) for s in (0,8,16,24)),"Pack20 phase byte"))
+        return True
+    if k=="eisenstein_tiled":
+        p,ni,scale=map(int,m[:3]);field(p,ni);need(0<scale<p,"Eisenstein scale")
+        return True
+    return False
