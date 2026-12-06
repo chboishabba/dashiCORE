@@ -35,9 +35,17 @@ class ResidentFourier:
         # Private trusted graph bindings: (stage,binding) -> (owner,buffer index,byte range).
         # Only explicit internal commands may submit these plans; normal upload/run_io refuses.
         self._device_bindings=dict(_device_bindings or {})
+        if plan.algorithm=="resident-fibre-edit":
+            from gpu_dashi_cached_query import validate_cache_owner
+            validate_cache_owner(plan,self._device_bindings)
+        if plan.algorithm in ("cached-fibre-query","cached-extension-query") or any(op.kind=="fibre_cached_consume" for op in plan.ops):
+            from gpu_dashi_cached_query import validate_cached_query
+            validate_cached_query(plan,self._device_bindings)
         if plan.algorithm=="device-refine" or any(op.kind in ("refine_tensor_project","refine_field_project","refine_finish") for op in plan.ops):
             from gpu_dashi_refinement_layout import validate_refinement_bindings
             validate_refinement_bindings(plan,self._device_bindings)
+            from gpu_dashi_cached_query import validate_refinement_geometry
+            validate_refinement_geometry(plan,self._device_bindings)
         self._device_owners=[]
         for (stage,binding),(owner,index,nbytes) in self._device_bindings.items():
             if (not 0<=stage<len(plan.ops) or not 0<=binding<4 or owner.h is not handles or

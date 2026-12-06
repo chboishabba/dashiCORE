@@ -20,6 +20,7 @@ def _payload(p):
     return 12*p.capacity+2*p.metadata_bytes
 
 from gpu_dashi_refinement_plan import refinement_plan
+from gpu_dashi_cached_query import compile_cached_tensor,compile_cached_extension,partition
 
 class ResidentFibreCache:
     def __init__(self,handles,depth,source,high=(0,),capacity=256,workspace_limit=256<<20):
@@ -44,11 +45,12 @@ class ResidentFibreCache:
         self.cache._coarse=None
     @property
     def geometry(self):return self.cache.q if self.modulus else self.cache.fibre
-    def _new(self,size,coarse=None):
+    def _new(self,size,coarse=None,*,geometry=None):
+        if geometry is None:geometry=self.geometry
         cap=self.capacity
         # coarse tail: coarse count, source-word count, two bounded record arrays.
         op=Op("fibre_edit_both",size,(size,cap,self.modulus,len(self.words)),_table([0]))
-        p=NativePlan(size+2+4*cap,np.dtype("uint32"),False,(op,),"resident-fibre-edit",output_n=size)
+        p=NativePlan(size+2+4*cap,np.dtype("uint32"),False,(op,),"resident-fibre-edit",output_n=size,cache_geometry=geometry)
         if _payload(p)+_payload(self.fine.p)>self.limit:raise ValueError("fine/coarse workspace")
         r=ResidentFourier(self.handles,p,_device_bindings={(0,1):(self.fine,0,4*len(self.words))})
         try:
@@ -104,11 +106,11 @@ class ResidentFibreCache:
         old=self.geometry
         if new==old:return
         self._drop_query()
-        if new.q!=old.q:
+        if partition(new,self.modulus)!=partition(old,self.modulus):
             p=refinement_plan(old,new,self.modulus)
             size=p.result_n;new_capacity=size+2+4*self.capacity
             if _payload(self.fine.p)+_payload(self.r.p)+12*new_capacity+8+_payload(p)>self.limit:raise ValueError("refinement peak workspace")
-            target=self._new(size)
+            target=self._new(size,geometry=new)
             graph=None
             try:
                 graph=ResidentFourier(self.handles,p,_device_bindings={
@@ -140,11 +142,7 @@ class ResidentFibreCache:
     def selected(self,indices):
         self._available();ks=tuple(indices);f=self.cache.fibre
         if not ks or len(ks)>65535 or any(not isinstance(k,(int,np.integer)) or not 0<=k<3**self.cache.depth for k in ks):raise ValueError("query")
-        def build():
-            rows=[v for k in ks for v in (*low_masks(int(k)%9),*signed_digits(f.coefficients(int(k)//9)))]
-            op=Op("fibre_cached_consume",2*len(ks),(f.q,len(ks),0,0),_table(rows),decode_table())
-            return NativePlan(9*f.q,np.dtype("uint32"),False,(op,),"cached-fibre-query",output_n=2*len(ks))
-        return self._query_result((f,ks),build).view(np.int32).reshape(-1,2)
+        return self._query_result((f,ks),lambda:compile_cached_tensor(f,ks)).view(np.int32).reshape(-1,2)
     def _query_result(self,key,build):
         if key!=self._query_key:
             self._drop_query();p=build()
@@ -170,6 +168,4 @@ class ResidentExtensionCache(ResidentFibreCache):
         self._refine(new,expected_generation)
     def selected(self):
         self._available();q=self.cache.q
-        def build():
-            return NativePlan(q.q,np.dtype("uint32"),False,(extension_consumer(q,self.modulus),),"cached-extension-query",self.modulus,len(q.chars))
-        return self._query_result(q,build)
+        return self._query_result(q,lambda:compile_cached_extension(q,self.modulus))

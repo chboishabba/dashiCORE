@@ -31,6 +31,8 @@ class NativePlan:
     modulus: int | None=None
     output_n: int | None=None
     tensor_request: tuple | None=None
+    cache_geometry: object | None=None
+    cache_indices: tuple | None=None
     @property
     def result_n(self):
         return self.n if self.output_n is None else self.output_n
