@@ -62,5 +62,32 @@ def main():
             full=[[word(sum(want[i*groups+j][a] for j in range(groups))) for a in range(2)] for i in range(k)]
             if result!=full:raise ValueError("producer/receiver composition")
             cases+=1
+        # Canonical RREF chart: one pivot with arbitrary free row, plus
+        # zero-pivot and zero-free boundaries. Direct oracle uses ternary digits.
+        m=load("fibre_project",{0:1,1:2,2:1,3:1},True)
+        for d,r,chunk in ((0,0,1),(2,0,4),(2,2,1),(3,1,2),(5,1,65),(5,2,7)):
+            Q,S=3**r,3**(d-r);parts=(S+chunk-1)//chunk
+            rows=[rng.randrange(S) for _ in range(r)]
+            ranks=[rng.randrange(19683) for _ in range(Q*S)]
+            packed=[ranks[i]|((ranks[i+1] if i+1<len(ranks) else 0)<<15) for i in range(0,len(ranks),2)]
+            lows=[0,1,4,8]
+            meta=[r,d-r,len(lows),0,chunk]+[3**j for j in range(r,d)]
+            for j,h in enumerate(rows):meta.extend([3**j,*masks(h)])
+            for low in lows:
+                meta.extend(sum(1<<j for j in range(9) if phase(j,low)==q) for q in range(2))
+            want=[]
+            for low in lows:
+                for y in range(Q):
+                    for part in range(parts):
+                        c=[0,0,0]
+                        for z in range(part*chunk,min(S,(part+1)*chunk)):
+                            addr=Q*z+sum(3**j*((y//3**j-phase(z,h))%3) for j,h in enumerate(rows))
+                            rank=ranks[addr]
+                            for j in range(9):c[phase(j,low)]+=rank//3**j%3-1
+                        want.append([word(c[0]-c[2]),word(c[1]-c[2])])
+            got=m.dispatch({0:packed,1:[[0,0] for _ in want],2:meta,3:table},1,
+                [Q*S,Q,S,parts],Q*parts,fuel=20000000)
+            if got!=want:raise ValueError(("fibre_project",d,r,chunk,got,want))
+            cases+=1
     print(json.dumps({"dispatch_cases":cases,"status":"PASS","physical_execution":False}))
 if __name__=="__main__":main()
