@@ -6,6 +6,7 @@ use of handles while this object executes. Fence success precedes reuse.
 from pathlib import Path
 from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
 from gpu_dashi_descriptor_admission import spans as descriptor_spans, fp_spans, admit as admit_descriptors
+from gpu_dashi_producer_admission import check_flow
 import ctypes
 import time
 import numpy as np
@@ -201,6 +202,17 @@ class ResidentFourier:
             for words in scratch:
                 if words*4>props.maxStorageBufferRange:raise ValueError("carry summary resource")
                 self.buffers.append(self._buffer(words*4));self._buffer_sizes.append(words*4)
+        # Logical initialized extents, independently of allocation sizes.
+        # Private graph imports are declared here; their actual initialization
+        # and physical retirement are separate runtime obligations.
+        imports={(i,j):((id(owner),index),nbytes//4)
+                 for (i,j),(owner,index,nbytes) in self._device_bindings.items()}
+        if any(nbytes%4 for _,_,nbytes in self._device_bindings.values()):
+            raise ValueError("unaligned borrowed descriptor")
+        initial={} if self._direct_query or self._refine_graph else {0:p.n*p.dtype.itemsize//4}
+        logical_final=None if self._refine_graph else (0 if p.algorithm=="resident-fibre-edit" else final)
+        self.producer_span_receipts,_=check_flow(p.ops,routes,initial,logical_final,
+            p.result_n*p.dtype.itemsize//4,p.dtype.itemsize//4,p.dtype==np.dtype("uint32"),imports)
         if not p.ops:
             self.final=0; self.compute=None
             self._record_io()
