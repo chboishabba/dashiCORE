@@ -116,7 +116,8 @@ class _PlanCtx:
 
 
 class VkFFTExecutor:
-    """vkFFT-backed FFT executor with plan caching and safe NumPy fallback."""
+    """vkFFT executor; strict mode has no fallback and shares generation ownership."""
+    _strict_quarantine=[]
 
     def __init__(
         self,
@@ -134,8 +135,11 @@ class VkFFTExecutor:
         self.handles = handles
         self.strict = bool(strict)
         self._strict_poisoned = False
-        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=3):
+        self._strict_receipt=None
+        if self.strict and (vkfft_vulkan_py is None or getattr(vkfft_vulkan_py,"strict_contract_version",0)!=4):
             raise RuntimeError("rebuild checked VkFFT Vulkan binding for strict comparison")
+        if self.strict and handles is None:
+            raise ValueError("strict comparison requires shared Vulkan handles")
         if self.strict and fft_backend != "vkfft-vulkan":
             raise ValueError("strict comparison requires explicit Vulkan VkFFT")
         self.fft_backend = self._normalize_backend(fft_backend)
@@ -146,6 +150,23 @@ class VkFFTExecutor:
         self._timing_last: Dict[str, float] = {
             "vkfft_gpu_time_ms": 0.0,
         }
+
+    def _strict_owner(self,*,admit=False):
+        if not self.strict:return
+        if self._strict_poisoned:raise RuntimeError("strict plan poisoned")
+        self.handles.validate_owner()
+        generation=self.handles.resident_generation
+        if self._strict_receipt is None:
+            if not admit:raise RuntimeError("strict Vulkan resources not admitted")
+            self._strict_receipt=generation.admit()
+        generation.validate(self._strict_receipt)
+
+    def _poison_strict(self):
+        if not self.strict:return
+        self._strict_poisoned=True
+        if self._strict_receipt is not None:
+            self.handles.resident_generation.poison(self._strict_receipt)
+        if self not in self._strict_quarantine:self._strict_quarantine.append(self)
 
     def _normalize_backend(self, backend: str) -> str:
         allowed = {"numpy", "vkfft", "vkfft-opencl", "vkfft-vulkan"}
@@ -171,6 +192,7 @@ class VkFFTExecutor:
     def close(self) -> None:
         """Release any GPU resources owned by this executor (plans, pools)."""
         if self._strict_poisoned: raise RuntimeError("uncertain submission retirement; retain resources")
+        if self.strict and self._strict_receipt is not None:self._strict_owner()
         if vk is not None:
             for ctx in self._plans.values():
                 ctx.app = None  # retire VkFFT application before freeing its buffers
@@ -179,6 +201,9 @@ class VkFFTExecutor:
                 vk.vkDestroyCommandPool(self.handles.device, self._command_pool, None)  # type: ignore[arg-type]
                 self._command_pool = None
         self._plans.clear()
+        if self.strict and self._strict_receipt is not None:
+            self.handles.resident_generation.release(self._strict_receipt)
+            self._strict_receipt=None
 
     def get_last_timings(self) -> Dict[str, float]:
         return dict(self._timing_last) if self.timing_enabled else {}
@@ -270,7 +295,9 @@ class VkFFTExecutor:
 
     def _get_plan(self, arr: np.ndarray, direction: str) -> Optional[_PlanCtx]:
         key = _PlanKey(shape=tuple(arr.shape), dtype=arr.dtype, direction=direction, device_id=self._device_id())
+        if self.strict and self._strict_poisoned:raise RuntimeError("strict plan poisoned")
         if key in self._plans:
+            self._strict_owner()
             return self._plans[key]
         if not self._can_use_vkfft():
             return None
@@ -302,6 +329,7 @@ class VkFFTExecutor:
         assert self.handles is not None
         if self.strict and (arr.dtype not in (np.dtype("complex64"),np.dtype("complex128")) or not arr.flags.c_contiguous or (arr.dtype==np.dtype("complex128") and not self.handles.shader_float64_enabled)):
             raise ValueError("strict Vulkan precision/feature admission")
+        self._strict_owner(admit=True)
         try:
             bytes_len = arr.nbytes
             usage = (
@@ -371,7 +399,10 @@ class VkFFTExecutor:
                 scratch_memory=scratch_memory,
                 bytes_len=bytes_len,
             )
-        except Exception as exc:  # pragma: no cover - exercised only when vkFFT bindings misbehave
+        except BaseException as exc:  # construction may have submitted internal VkFFT work
+            if self.strict:
+                self._poison_strict();raise
+            if not isinstance(exc,Exception):raise
             self._warn_once(f"vkFFT binding failed ({exc}); using NumPy FFT.")
             return None
 
@@ -425,15 +456,19 @@ class VkFFTExecutor:
             self._upload(arr, plan)
             self._run_vkfft(plan, inverse=inverse)
             return self._download(plan, arr.shape, arr.dtype)
-        except Exception as exc:  # pragma: no cover - fallback path
-            if self.strict: self._strict_poisoned = True
+        except BaseException as exc:  # legacy non-strict fallback only
+            if self.strict:
+                self._poison_strict();raise
+            if not isinstance(exc,Exception):raise
             self._warn_once(f"vkFFT execution failed ({exc}); using NumPy FFT.")
             if inverse:
                 return np.fft.ifft2(arr)
             return np.fft.fft2(arr)
 
     def _upload(self, arr: np.ndarray, plan: _PlanCtx) -> None:
+        self._strict_owner()
         if plan.backend != "vulkan":
+            if self.strict:raise RuntimeError("strict upload requires Vulkan plan")
             return
         _write_buffer(self.handles.device, plan.staging_memory, arr)  # type: ignore[arg-type]
         cmd = self._allocate_command_buffer()
@@ -477,13 +512,16 @@ class VkFFTExecutor:
     def _run_vkfft(self, plan: _PlanCtx, *, inverse: bool) -> None:
         app = plan.app
         self._timing_reset()
-        if self.strict and self._strict_poisoned: raise RuntimeError("strict plan poisoned")
+        if self.strict:
+            self._strict_owner()
+            try:
+                if plan.backend!="vulkan":raise RuntimeError("strict Vulkan plan required")
+                if self.timing_enabled:self._timing_last["vkfft_gpu_time_ms"]=float(app.exec_timed())
+                else:app.exec()
+            except BaseException:
+                self._poison_strict();raise
+            return
         if hasattr(app, "exec"):
-            if self.strict and self.timing_enabled:
-                # No retry or alternate path after a timing/retirement error.
-                try:self._timing_last["vkfft_gpu_time_ms"] = float(app.exec_timed())
-                except BaseException:self._strict_poisoned=True;raise
-                return
             if hasattr(app, "exec_timed") and self.timing_enabled and not self.strict:
                 try:
                     self._timing_last["vkfft_gpu_time_ms"] = float(app.exec_timed())
@@ -531,6 +569,7 @@ class VkFFTExecutor:
         raise RuntimeError("pyvkfft VkFFTApp missing fft/ifft")
 
     def _download(self, plan: _PlanCtx, shape: Tuple[int, ...], dtype: np.dtype) -> np.ndarray:
+        self._strict_owner()
         if plan.backend != "vulkan":
             raise RuntimeError("download called for non-Vulkan plan")
         cmd = self._allocate_command_buffer()
@@ -600,6 +639,7 @@ class VkFFTExecutor:
     def _submit_and_wait(self, cmd):
         if self.handles is None:
             raise RuntimeError("Vulkan handles required for submit")
+        self._strict_owner()
         submit_info = vk.VkSubmitInfo(
             sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
             commandBufferCount=1,
@@ -608,10 +648,12 @@ class VkFFTExecutor:
         fence_info = vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
         fence = vk.vkCreateFence(self.handles.device, fence_info, None)  # type: ignore[arg-type]
         try:
-            vk.vkQueueSubmit(self.handles.queue, 1, [submit_info], fence)
-            vk.vkWaitForFences(self.handles.device, 1, [fence], vk.VK_TRUE, 90_000_000_000 if self.strict else 0xFFFFFFFFFFFFFFFF)
+            result=vk.vkQueueSubmit(self.handles.queue, 1, [submit_info], fence)
+            if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("VkFFT transfer submit unsuccessful")
+            result=vk.vkWaitForFences(self.handles.device, 1, [fence], vk.VK_TRUE, 90_000_000_000 if self.strict else 0xFFFFFFFFFFFFFFFF)
+            if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("VkFFT transfer retirement unsuccessful")
         except BaseException:
-            if self.strict: self._strict_poisoned = True
+            self._poison_strict()
             raise  # uncertain retirement: do not destroy fence or free cmd
         vk.vkDestroyFence(self.handles.device, fence, None)
         vk.vkFreeCommandBuffers(self.handles.device, self._command_pool, 1, [cmd])
