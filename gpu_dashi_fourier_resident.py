@@ -7,6 +7,7 @@ from pathlib import Path
 from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
 from gpu_dashi_descriptor_admission import spans as descriptor_spans, fp_spans, admit as admit_descriptors
 from gpu_dashi_producer_admission import check_flow
+from gpu_dashi_metadata_admission import check_metadata
 import ctypes
 import time
 import numpy as np
@@ -214,6 +215,12 @@ class ResidentFourier:
         logical_final=None if self._refine_graph else (0 if p.algorithm=="resident-fibre-edit" else final)
         self.producer_span_receipts,_=check_flow(p.ops,routes,initial,logical_final,
             p.result_n*p.dtype.itemsize//4,p.dtype.itemsize//4,p.dtype==np.dtype("uint32"),imports)
+        # Validate original metadata values after extent admission, before
+        # recording or submitting metadata transfers. Cache per immutable table.
+        seen_metadata=set()
+        self.metadata_content_coverage=tuple(
+            (op.kind,check_metadata(op,seen_metadata) if p.dtype==np.dtype("uint32") else False)
+            for op in p.ops)
         if not p.ops:
             self.final=0; self.compute=None
             self._record_io()
