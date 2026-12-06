@@ -13,7 +13,7 @@ import ctypes
 import time
 import numpy as np
 from gpu_vulkan_dispatcher import vk, HOST_VISIBLE_COHERENT, _write_buffer, _read_buffer
-from gpu_common_methods import compile_shader,resolve_shader,resolve_spv
+from gpu_dashi_shader_build import build as build_shader
 
 class ResidentFourier:
     # Constructor failure after uncertain submission must retain all borrowed owners.
@@ -60,9 +60,15 @@ class ResidentFourier:
                 _metadata_owner._metadata_owner is not None):
                 raise ValueError("incompatible immutable metadata owner")
             self._metadata=_metadata_owner._metadata
+        # Compile and validate the exact original source before any resident
+        # allocation or generation lease. The same builder is used by host gates.
+        start=time.perf_counter()
+        precision="u32" if plan.dtype==np.dtype("uint32") else ("f64" if plan.dtype==np.dtype("complex128") else "f32")
+        self._shader_artifacts={kind:build_shader(kind,precision)
+                                for kind in sorted({op.kind for op in plan.ops})}
+        self.shader_build_receipts={kind:receipt for kind,(_,receipt) in self._shader_artifacts.items()}
         self._generation_receipt=handles.resident_generation.admit()
         for owner in self._device_owners:owner._borrowers+=1
-        start=time.perf_counter()
         try:
             self._build()
         except BaseException:
@@ -71,6 +77,7 @@ class ResidentFourier:
             raise
         if self._metadata_owner is not None:
             self._metadata_owner._borrowers+=1;self._borrowed=True
+        self._shader_artifacts.clear()
         self.setup_ms=(time.perf_counter()-start)*1000
 
     def _own(self,obj,release):
@@ -272,11 +279,7 @@ class ResidentFourier:
             descriptorSetCount=len(p.ops),pSetLayouts=[sl]*len(p.ops)))
         pipelines={}
         for kind in sorted({op.kind for op in p.ops}):
-            name="dashi_fft_"+kind
-            fp64=p.dtype==np.dtype("complex128")
-            spv=resolve_spv(name+("_u32" if p.dtype==np.dtype("uint32") else ("_f64" if fp64 else "_f32")))
-            compile_shader(resolve_shader(name),spv,defines=["DASHI_FP64"] if fp64 else [])
-            code=spv.read_bytes()
+            code,_=self._shader_artifacts[kind]
             module=self._own(vk.vkCreateShaderModule(d,vk.VkShaderModuleCreateInfo(
                 sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,codeSize=len(code),pCode=code),None),vk.vkDestroyShaderModule)
             pipelines[kind]=self._own(vk.vkCreateComputePipelines(d,vk.VK_NULL_HANDLE,1,[
