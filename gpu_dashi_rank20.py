@@ -62,7 +62,7 @@ def compile_rank20_tensor(depth,indices,workspace_limit=256<<20):
         # Phase 0/1/2 encoded by same rank with trit -1/0/+1.
         phases[row]=pack_rank20(phase.astype(np.int8)-1)
     op=Op("rank20_eisenstein",2*k,(w,n,k,0),readonly(phases.reshape(-1)),decode_table())
-    return NativePlan(w,np.dtype("uint32"),False,(op,),"rank20-selected-tensor",output_n=2*k)
+    return NativePlan(w,np.dtype("uint32"),False,(op,),"rank20-selected-tensor",output_n=2*k,tensor_request=(depth,tuple(map(int,ks))))
 
 def emulate_rank20(plan,x):
     validate_rank20(x)
