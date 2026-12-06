@@ -101,7 +101,7 @@ def compile_fibre(depth,indices,workspace_limit=256<<20,*,chunk=256):
         ops.append(Op("fibre_join",2*L*Q,(L*Q,parts,0,0),readonly(np.array([0],dtype=np.uint32))))
     ops.append(Op("fibre_consume",2*len(ks),(Q,len(ks),L,0),readonly(np.array(consumer,dtype=np.uint32)),lut))
     ops=tuple(ops)
-    p=NativePlan((blocks+1)//2,np.dtype("uint32"),False,ops,"coarse-fine-mask",output_n=2*len(ks))
+    p=NativePlan((blocks+1)//2,np.dtype("uint32"),False,ops,"coarse-fine-mask",output_n=2*len(ks),tensor_request=(depth,ks))
     if 12*p.capacity+2*p.metadata_bytes>workspace_limit:raise ValueError("fibre workspace")
     return p,f
 
