@@ -35,6 +35,7 @@ def main():
         "check_dashi_vkfft_strict_owner.py","check_dashi_fourier_word_admission.py",
         "check_dashi_spirv_scalar_model.py","check_dashi_spirv_dispatch_model.py",
         "check_dashi_spirv_extended_model.py","check_dashi_shader_build.py")]
+    steps.append(("check_dashi_spirv_sparse_dispatch.py",["--synthetic-only"]))
     if args.rust:steps.append(("check_dashi_fourier_native.py",mode))
     if args.compiled:
         # One bounded subprocess per precision variant; no aggregate timeout
@@ -44,7 +45,8 @@ def main():
                      for precision in (("f32","f64") if kind in FP else ("u32",)))
     if args.compiled:steps += [(name,[]) for name in (
         "check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py",
-        "check_dashi_spirv_extension_dispatch.py")]
+        "check_dashi_spirv_extension_dispatch.py","check_dashi_spirv_production_dispatch.py",
+        "check_dashi_spirv_sparse_dispatch.py")]
     receipt={"schedule":"fixture" if args.fixture else "rust","compiled_requested":args.compiled,
              "physical_execution":False,"timeout_seconds":args.timeout,"steps":[]}
     def save():
@@ -52,7 +54,7 @@ def main():
         os.replace(tmp,out/"receipt.json")
     save()
     for name,argv in steps:
-        suffix="-"+"-".join(argv[1::2]) if name=="check_dashi_shader_variant.py" else ""
+        suffix="-"+"-".join(argv[1::2]) if name=="check_dashi_shader_variant.py" else "-synthetic" if argv==["--synthetic-only"] else ""
         log=out/(name+suffix+".log");start=time.monotonic()
         row={"script":name,"args":argv,"log":log.name,"status":"RUNNING"}
         receipt["steps"].append(row);save()
@@ -61,7 +63,7 @@ def main():
                 row["status"]="BLOCKED_MISSING_SOURCE"
             elif name=="check_dashi_shader_variant.py" and any(not shutil.which(t) for t in ("glslc","spirv-val")):
                 row["status"]="BLOCKED_TOOLCHAIN"
-            elif name in ("check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py","check_dashi_spirv_extension_dispatch.py") and any(not shutil.which(t) for t in ("glslc","spirv-val","spirv-dis")):
+            elif name in ("check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py","check_dashi_spirv_extension_dispatch.py","check_dashi_spirv_production_dispatch.py","check_dashi_spirv_sparse_dispatch.py") and argv!=["--synthetic-only"] and any(not shutil.which(t) for t in ("glslc","spirv-val","spirv-dis")):
                 row["status"]="BLOCKED_TOOLCHAIN"
             else:
                 try:
