@@ -69,5 +69,23 @@ def main():
         "OpBranchConditional %cond %wait %merge\n%wait = OpLabel\n"
         "OpControlBarrier %two %two %sem\nOpBranch %merge\n%merge = OpLabel")
     refused(lambda:run(divergent))
-    print("PASS synthetic barrier readback and ten refusals; no compiled shader claim")
+    # Same static barrier site, different dynamic loop iterations.
+    # Each lane reaches exactly one barrier, but not the same instance.
+    dyn=PROGRAM.replace("OpControlBarrier %two %two %sem",
+        "%first = OpIEqual %bool %i %z\\n"
+        "%wanted = OpSelect %u %first %z %one\\n"
+        "OpBranch %loop\\n%loop = OpLabel\\n"
+        "%jloop = OpPhi %u %z %entry %next %continue\\n"
+        "%more = OpULessThan %bool %jloop %two\\n"
+        "OpLoopMerge %done %continue None\\n"
+        "OpBranchConditional %more %body %done\\n%body = OpLabel\\n"
+        "%hit = OpIEqual %bool %jloop %wanted\\n"
+        "OpSelectionMerge %join None\\n"
+        "OpBranchConditional %hit %sync %join\\n%sync = OpLabel\\n"
+        "OpControlBarrier %two %two %sem\\nOpBranch %join\\n"
+        "%join = OpLabel\\nOpBranch %continue\\n%continue = OpLabel\\n"
+        "%next = OpIAdd %u %jloop %one\\nOpBranch %loop\\n%done = OpLabel")
+    # Keep all other memory behavior identical to the original fixture.
+    refused(lambda:run(dyn))
+    print("PASS synthetic barrier readback and eleven refusals; no compiled shader claim")
 if __name__=="__main__":main()
