@@ -8,6 +8,7 @@ from dataclasses import replace
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,readonly,dispatch_groups
 from gpu_dashi_ntt import compile_ntt
+from gpu_dashi_fourier_word_admission import tiled_receipt
 
 P0,P1=998244353,1004535809
 def _words(v):return [v&0xffffffff,v>>32]
@@ -31,6 +32,7 @@ def compile_dual(a,b,U,V,schedule,workspace_limit=256<<20,*,limb=False):
         for op in x.ops:
             n,m,r,f=op.params
             f=(f|65536) if inverse else (f&~512)
+            tiled_receipt(n,m,r,f,2 if inverse else 4)
             ops.append(Op("ntt_dual",(2 if inverse else 4)*M,(n,m,r,f),roots,meta))
     R=1<<32;ni=-pow(P1,-1,R)%R;inv=pow(P0,-1,P1)*(R%P1)%P1
     crt=readonly(np.array([ni,inv]+_words(P0*P1)+_words(P0*P1//2),dtype=np.uint32))
