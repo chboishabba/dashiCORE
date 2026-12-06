@@ -14,6 +14,7 @@ class Prefix:
 
 class PrefixTransaction:
     def __init__(self,generation,effects):
+        generation.available()
         self.generation=generation
         self.before={};self.after={};self.written=set();self.done=False
         for prefix,mode,start,end in effects:
@@ -40,6 +41,7 @@ class PrefixTransaction:
             else:raise ValueError("unknown device prefix effect")
     def commit(self):
         if self.done:raise RuntimeError("prefix transaction already retired")
+        self.generation.available()
         for p,old in self.before.items():
             self.generation.validate(p.owner)
             if (p.words,p.version)!=old:raise RuntimeError("device prefix changed in flight")
