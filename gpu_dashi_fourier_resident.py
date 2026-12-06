@@ -317,6 +317,7 @@ class ResidentFourier:
         vk.vkEndCommandBuffer(self.download_cmd)
 
     def upload(self,x):
+        self.h.resident_generation.validate(self._generation_receipt)
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if self._closed or self._poisoned or self._pending or self._batch or self._device_user is not None: raise RuntimeError("plan unavailable")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
@@ -346,6 +347,7 @@ class ResidentFourier:
         return t
 
     def execute(self):
+        self.h.resident_generation.validate(self._generation_receipt)
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if not self._loaded or self._ran: raise RuntimeError("upload fresh input before execute")
         if self._closed or self._poisoned or self._pending or self._batch or self._device_user is not None: raise RuntimeError("plan unavailable")
@@ -363,6 +365,7 @@ class ResidentFourier:
         return delta*self.timestamp_period/1e6
 
     def download(self):
+        self.h.resident_generation.validate(self._generation_receipt)
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if not self._ran or self._closed or self._poisoned or self._pending or self._batch or self._device_user is not None: raise RuntimeError("no completed result")
         t=self._submit(self.download_cmd)
@@ -375,6 +378,7 @@ class ResidentFourier:
         recording/submitting its commands again, or releasing any resources.
         Queue access is externally synchronized, as with the original owner.
         """
+        self.h.resident_generation.validate(self._generation_receipt)
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if self._pending or self._batch or self._poisoned or self._closed or self._device_user is not None:
             raise RuntimeError("slot not available")
@@ -412,6 +416,7 @@ class ResidentFourier:
             raise
 
     def retire_io(self):
+        self.h.resident_generation.validate(self._generation_receipt)
         if not self._batch:raise RuntimeError("no outstanding IO submission")
         t=self._retire()
         out=_read_buffer(self.d,self.io[1],(self.p.result_n,),self.p.dtype)
