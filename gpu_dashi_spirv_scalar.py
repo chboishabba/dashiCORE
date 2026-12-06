@@ -170,9 +170,9 @@ class Module:
         if op=="OpTypeStruct":return [self.undefined(x) for x in a]
         raise ValueError("unsupported uninitialized type "+op)
 
-    def abi(self,bindings,barrier):
+    def abi(self,bindings,barrier,*,local_size=64,push_words=4):
         # bindings maps index -> exact std430 scalar/vector word width.
-        need(self.entry in self.functions and self.local==(64,1,1),"compute ABI")
+        need(self.entry in self.functions and self.local==(local_size,1,1) and local_size in (64,256),"compute ABI")
         need(set(self.capabilities)=={"Shader"},"unexpected capability")
         actual=set()
         for id in self.variables:
@@ -206,8 +206,8 @@ class Module:
         typ=self.types[push[0][0]]
         need(typ[0]=="OpTypePointer" and typ[1][0]=="PushConstant","push pointer")
         fields=self.types[typ[1][1]]
-        need(fields[0]=="OpTypeStruct" and len(fields[1])==4 and all(self.types[x]==("OpTypeInt",["32","0"]) for x in fields[1]),"push word ABI")
-        for j in range(4):
+        need(fields[0]=="OpTypeStruct" and len(fields[1])==push_words and all(self.types[x]==("OpTypeInt",["32","0"]) for x in fields[1]),"push word ABI")
+        for j in range(push_words):
             need(self.member_decorations.get((typ[1][1],j),{}).get("Offset")== (str(4*j),),"push word offset")
 
     def invoke(self,name,args,*,buffers=None,push=None,fuel=100000):
@@ -236,15 +236,25 @@ class Module:
     def dispatch(self,bindings,output,push,groups,*,fuel=2000000):
         """Execute integer entry point, one workgroup at a time.
 
-        bindings maps index to scalar/vector arrays; the sole output binding
-        supplies its shape. Inputs immutable, output write-only and every
+        bindings maps index to scalar/vector arrays; output is one index or
+        a tuple of distinct output indices supplying shapes. Inputs immutable,
+        outputs write-only and every
         word must be stored once. No cross-group communication is admitted.
         """
         need(self.memory_model==("Logical","GLSL450"),"dispatch memory model")
-        need(self.local==(64,1,1) and self.entry in self.functions,"dispatch entry")
+        need(self.local in ((64,1,1),(256,1,1)) and self.entry in self.functions,"dispatch entry")
+        width=self.local[0]
         need(isinstance(groups,int) and 0<groups<=4096,"bounded group count")
-        need(len(push)==4 and all(isinstance(x,int) and 0<=x<=MASK for x in push),"push words")
-        need(output in bindings and len(bindings[output])>0,"output shape")
+        push_types=[self.types[self.types[a[0]][1][1]] for a in self.variables.values() if a[1]=="PushConstant"]
+        need(len(push_types)<=1,"push constant count")
+        if push_types:
+            need(push_types[0][0]=="OpTypeStruct" and len(push)==len(push_types[0][1]),"push shape")
+        else:
+            need(len(push) in (0,4),"synthetic push shape")
+        need(all(isinstance(x,int) and 0<=x<=MASK for x in push),"push words")
+        single=isinstance(output,int)
+        outputs=(output,) if single else tuple(output)
+        need(outputs and len(set(outputs))==len(outputs) and all(b in bindings and len(bindings[b])>0 for b in outputs),"output shape")
         tracker=Epoch();cells={};descriptors=set()
         def shape(x):
             if isinstance(x,list):return [shape(v) for v in x]
@@ -253,17 +263,17 @@ class Module:
         for b,v in bindings.items():
             need(isinstance(v,list),"descriptor array")
             blank=shape(v)
-            cells[b]=[[blank if b==output else deepcopy(v)]]
+            cells[b]=[[blank if b in outputs else deepcopy(v)]]
         base=dict(self.constants)
         for id,a in self.variables.items():
             d=self.decorations.get(id,{})
             if "Binding" in d:
                 b=int(d["Binding"][0]);need(b in cells and b not in descriptors,"dispatch binding")
                 descriptors.add(b)
-                base[id]=Pointer(cells[b],writable=b==output,
-                    tracker=tracker if b==output else None,kind="output",key=id)
+                base[id]=Pointer(cells[b],writable=b in outputs,
+                    tracker=tracker if b in outputs else None,kind="output",key=id)
             elif a[1]=="PushConstant":base[id]=Pointer([list(push)],writable=False)
-            elif a[1] not in ("Input","Workgroup"):
+            elif a[1] not in ("Input","Workgroup","Private"):
                 raise ValueError("unsupported dispatch global "+a[1])
         need(descriptors==set(bindings),"dispatch binding coverage")
         budget=[fuel]
@@ -275,13 +285,19 @@ class Module:
                     pt=self.types[a[0]];need(pt[0]=="OpTypePointer" and len(a)==2,"shared type")
                     env[id]=Pointer([self.undefined(pt[1][1])],tracker=tracker,kind="shared",key=id)
             lanes0=[]
-            for lane in range(64):
+            for lane in range(width):
                 local=dict(env)
                 for id,a in self.variables.items():
+                    if a[1]=="Private":
+                        pt=self.types[a[0]]
+                        need(pt[0]=="OpTypePointer" and pt[1][0]=="Private" and len(a) in (2,3),"private type")
+                        v=deepcopy(self.constants[a[2]]) if len(a)==3 else self.undefined(pt[1][1])
+                        local[id]=Pointer([v])
+                        continue
                     if a[1]!="Input":continue
                     name=self.decorations.get(id,{}).get("BuiltIn",())
                     values={("WorkgroupId",):[group,0,0],("LocalInvocationId",):[lane,0,0],
-                            ("GlobalInvocationId",):[64*group+lane,0,0],
+                            ("GlobalInvocationId",):[width*group+lane,0,0],
                             ("LocalInvocationIndex",):lane,("NumWorkgroups",):[groups,1,1]}
                     need(name in values,"unsupported builtin "+str(name))
                     local[id]=Pointer([values[name]],writable=False)
@@ -296,9 +312,9 @@ class Module:
                 if all(s is None for s in stops):break
                 need(stops[0] is not None and all(s==stops[0] for s in stops),"divergent barrier")
                 tracker.clear()
-        result=cells[output][0][0]
-        need(defined(result),"incomplete output coverage")
-        return result
+        results={b:cells[b][0][0] for b in outputs}
+        need(all(map(defined,results.values())),"incomplete output coverage")
+        return results[output] if single else results
 
     def _steps(self,id,args,global_env,budget,depth):
         need(depth<32,"call depth")
