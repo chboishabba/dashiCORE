@@ -2,15 +2,47 @@
 
 Input is spirv-dis --raw-id of the exact validated binary. Reject unknown
 instructions, out-of-range accesses, writes to descriptor memory, uninitialized
-loads and exhausted fuel. Does not interpret barriers, atomics, the driver,
-floating operations, or Vulkan memory visibility.
+loads and exhausted fuel. Whole integer dispatch mode models workgroup barrier
+ epochs and rejects conflicting word accesses. It does not model atomics,
+floating operations, the driver or physical Vulkan memory visibility.
 """
 from dataclasses import dataclass
 from copy import deepcopy
 import shlex
 
 MASK=(1<<32)-1
-UNDEF=object()
+class _Undefined:
+    def __deepcopy__(self,memo):return self
+UNDEF=_Undefined()
+
+def defined(x):
+    return x is not UNDEF and (not isinstance(x,list) or all(map(defined,x)))
+
+def leaf_paths(x,path):
+    if isinstance(x,list):
+        for i,v in enumerate(x):yield from leaf_paths(v,path+(i,))
+    else:yield path
+
+class Epoch:
+    """Conservative word-level race and output ownership referee."""
+    def __init__(self):
+        self.lane=0;self.accesses={};self.outputs=set()
+    def clear(self):self.accesses.clear()
+    def access(self,kind,key,path,value,write):
+        need(kind!="output" or write,"output descriptor read")
+        for leaf in leaf_paths(value,path):
+            loc=(key,leaf)
+            if kind=="output":
+                need(loc not in self.outputs,"duplicate output word")
+                self.outputs.add(loc)
+            else:
+                readers,writers=self.accesses.setdefault(loc,(set(),set()))
+                if write:
+                    need(not ((readers|writers)-{self.lane}),"shared write race")
+                    writers.add(self.lane)
+                else:
+                    need(not (writers-{self.lane}),"shared read race")
+                    readers.add(self.lane)
 
 def need(test,detail):
     if not test:raise ValueError(detail)
@@ -35,8 +67,11 @@ class Pointer:
     cell:list
     path:tuple=()
     writable:bool=True
+    tracker:object=None
+    kind:str=""
+    key:str=""
     def address(self,indices):
-        return Pointer(self.cell,self.path+tuple(indices),self.writable)
+        return Pointer(self.cell,self.path+tuple(indices),self.writable,self.tracker,self.kind,self.key)
     def _location(self):
         x=self.cell
         for i in self.path:
@@ -49,7 +84,8 @@ class Pointer:
         for i in self.path:
             need(isinstance(x,list) and 0<=i<len(x),"load bounds")
             x=x[i]
-        need(x is not UNDEF,"uninitialized word")
+        need(defined(x),"uninitialized word")
+        if self.tracker:self.tracker.access(self.kind,self.key,self.path,x,False)
         return deepcopy(x)
     def store(self,value):
         need(self.writable,"write to read-only descriptor")
@@ -58,13 +94,15 @@ class Pointer:
             need(isinstance(x,list) and 0<=i<len(x),"store bounds")
             x=x[i];i=j
         need(isinstance(x,list) and 0<=i<len(x),"store bounds")
+        need(defined(value),"store undefined word")
+        if self.tracker:self.tracker.access(self.kind,self.key,self.path,value,True)
         x[i]=deepcopy(value)
 
 class Module:
     def __init__(self,text):
         self.names={};self.types={};self.constants={};self.variables={}
         self.functions={};self.decorations={};self.member_decorations={};self.entry=None;self.local=None
-        self.capabilities=[];self.barriers=[]
+        self.capabilities=[];self.barriers=[];self.memory_model=None
         f=None;block=None
         for line in text.splitlines():
             line=line.strip()
@@ -77,6 +115,7 @@ class Module:
             elif op=="OpDecorate":self.decorations.setdefault(a[0],{})[a[1]]=tuple(a[2:])
             elif op=="OpMemberDecorate":self.member_decorations.setdefault((a[0],int(a[1])),{})[a[2]]=tuple(a[3:])
             elif op=="OpCapability":self.capabilities.append(a[0])
+            elif op=="OpMemoryModel":self.memory_model=tuple(a)
             elif op=="OpEntryPoint":
                 need(a[0]=="GLCompute" and self.entry is None,"compute entry")
                 self.entry=a[1]
@@ -116,6 +155,14 @@ class Module:
         if op=="OpTypeArray":return [self.zero(a[0]) for _ in range(self.constants[a[1]])]
         if op=="OpTypeStruct":return [self.zero(x) for x in a]
         raise ValueError("unsupported null type "+op)
+
+    def undefined(self,t):
+        op,a=self.types[t]
+        if op in ("OpTypeInt","OpTypeBool"):return UNDEF
+        if op=="OpTypeVector":return [self.undefined(a[0]) for _ in range(int(a[1]))]
+        if op=="OpTypeArray":return [self.undefined(a[0]) for _ in range(self.constants[a[1]])]
+        if op=="OpTypeStruct":return [self.undefined(x) for x in a]
+        raise ValueError("unsupported uninitialized type "+op)
 
     def abi(self,bindings,barrier):
         # bindings maps index -> exact std430 scalar/vector word width.
@@ -175,6 +222,79 @@ class Module:
         return self._call(ids[0],av,env,budget,0)
 
     def _call(self,id,args,global_env,budget,depth):
+        g=self._steps(id,args,global_env,budget,depth)
+        try:next(g)
+        except StopIteration as e:return e.value
+        raise ValueError("barrier in scalar invocation")
+
+    def dispatch(self,bindings,output,push,groups,*,fuel=2000000):
+        """Execute integer entry point, one workgroup at a time.
+
+        bindings maps index to scalar/vector arrays; the sole output binding
+        supplies its shape. Inputs immutable, output write-only and every
+        word must be stored once. No cross-group communication is admitted.
+        """
+        need(self.memory_model==("Logical","GLSL450"),"dispatch memory model")
+        need(self.local==(64,1,1) and self.entry in self.functions,"dispatch entry")
+        need(isinstance(groups,int) and 0<groups<=4096,"bounded group count")
+        need(len(push)==4 and all(isinstance(x,int) and 0<=x<=MASK for x in push),"push words")
+        need(output in bindings and len(bindings[output])>0,"output shape")
+        tracker=Epoch();cells={};descriptors=set()
+        def shape(x):
+            if isinstance(x,list):return [shape(v) for v in x]
+            need(isinstance(x,int) and 0<=x<=MASK,"descriptor word")
+            return UNDEF
+        for b,v in bindings.items():
+            need(isinstance(v,list),"descriptor array")
+            blank=shape(v)
+            cells[b]=[[blank if b==output else deepcopy(v)]]
+        base=dict(self.constants)
+        for id,a in self.variables.items():
+            d=self.decorations.get(id,{})
+            if "Binding" in d:
+                b=int(d["Binding"][0]);need(b in cells and b not in descriptors,"dispatch binding")
+                descriptors.add(b)
+                base[id]=Pointer(cells[b],writable=b==output,
+                    tracker=tracker if b==output else None,kind="output",key=id)
+            elif a[1]=="PushConstant":base[id]=Pointer([list(push)],writable=False)
+            elif a[1] not in ("Input","Workgroup"):
+                raise ValueError("unsupported dispatch global "+a[1])
+        need(descriptors==set(bindings),"dispatch binding coverage")
+        budget=[fuel]
+        for group in range(groups):
+            tracker.clear()
+            env=dict(base)
+            for id,a in self.variables.items():
+                if a[1]=="Workgroup":
+                    pt=self.types[a[0]];need(pt[0]=="OpTypePointer" and len(a)==2,"shared type")
+                    env[id]=Pointer([self.undefined(pt[1][1])],tracker=tracker,kind="shared",key=id)
+            lanes0=[]
+            for lane in range(64):
+                local=dict(env)
+                for id,a in self.variables.items():
+                    if a[1]!="Input":continue
+                    name=self.decorations.get(id,{}).get("BuiltIn",())
+                    values={("WorkgroupId",):[group,0,0],("LocalInvocationId",):[lane,0,0],
+                            ("GlobalInvocationId",):[64*group+lane,0,0],
+                            ("LocalInvocationIndex",):lane,("NumWorkgroups",):[groups,1,1]}
+                    need(name in values,"unsupported builtin "+str(name))
+                    local[id]=Pointer([values[name]],writable=False)
+                lanes0.append(self._steps(self.entry,[],local,budget,0))
+            while True:
+                stops=[]
+                for lane,g in enumerate(lanes0):
+                    tracker.lane=lane
+                    try:stops.append(next(g))
+                    except StopIteration as e:
+                        need(e.value is None,"entry return");stops.append(None)
+                if all(s is None for s in stops):break
+                need(stops[0] is not None and all(s==stops[0] for s in stops),"divergent barrier")
+                tracker.clear()
+        result=cells[output][0][0]
+        need(defined(result),"incomplete output coverage")
+        return result
+
+    def _steps(self,id,args,global_env,budget,depth):
         need(depth<32,"call depth")
         f=self.functions[id];need(len(args)==len(f["params"]),"call arity")
         env=dict(global_env);env.update((p[0],x) for p,x in zip(f["params"],args))
@@ -189,7 +309,7 @@ class Module:
                 src=[a[i] for i in range(1,len(a),2) if a[i+1]==previous]
                 need(len(src)==1,"phi predecessor");phis[dest]=get(src[0])
             env.update(phis);target=None
-            for dest,op,a in block:
+            for ordinal,(dest,op,a) in enumerate(block):
                 budget[0]-=1;need(budget[0]>=0,"instruction fuel")
                 if op in ("OpPhi","OpLine","OpNoLine","OpLoopMerge","OpSelectionMerge","OpNop"):continue
                 if op=="OpBranch":target=a[0];break
@@ -201,19 +321,25 @@ class Module:
                     break
                 if op=="OpReturnValue":return get(a[0])
                 if op=="OpReturn":return None
+                if op=="OpControlBarrier":
+                    need(depth==0,"nested barrier unsupported")
+                    e,m,s=map(get,a)
+                    need(e==2 and m==2 and s&256 and s&(8|16),"barrier scope/semantics")
+                    yield (id,here,ordinal)
+                    continue
                 if op=="OpStore":get(a[0]).store(get(a[1]));continue
                 need(dest is not None,"unsupported effect "+op)
                 t,*b=a
                 if op=="OpVariable":
                     need(b[0]=="Function","nonlocal variable")
                     pt=self.types[t];need(pt[0]=="OpTypePointer","local pointer type")
-                    value=get(b[1]) if len(b)>1 else UNDEF
+                    value=get(b[1]) if len(b)>1 else self.undefined(pt[1][1])
                     env[dest]=Pointer([value]);continue
                 if op in ("OpAccessChain","OpInBoundsAccessChain"):
                     env[dest]=get(b[0]).address([get(i) for i in b[1:]]);continue
                 if op=="OpLoad":env[dest]=get(b[0]).load();continue
                 if op=="OpFunctionCall":
-                    env[dest]=self._call(b[0],[get(x) for x in b[1:]],global_env,budget,depth+1);continue
+                    env[dest]=yield from self._steps(b[0],[get(x) for x in b[1:]],global_env,budget,depth+1);continue
                 if op=="OpCompositeConstruct":
                     v=[get(x) for x in b]
                     if self.types[t][0]=="OpTypeVector":v=[y for x in v for y in (x if isinstance(x,list) else [x])]
