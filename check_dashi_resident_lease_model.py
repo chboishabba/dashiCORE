@@ -35,7 +35,7 @@ def main():
         o._device_owners=list(owners);o._device_user=None;o._leased_owners=[]
         o._pending=o._poisoned=o._closed=o._batch=o._borrowed=False
         gen=owners[0].h.resident_generation if owners else (generation or ResidentGeneration())
-        o._cleanup=[];o._borrowers=0;o.d=o.fence=object();o.h=SimpleNamespace(queue=object(),resident_generation=gen)
+        o._cleanup=[];o._borrowers=0;o.d=o.fence=object();o.h=SimpleNamespace(queue=object(),resident_generation=gen,validate_owner=gen.available)
         o._generation_receipt=gen.admit()
         for owner in owners:owner._borrowers+=1
         return o
