@@ -166,6 +166,33 @@ def check_metadata(op,seen):
             need(b==(a+255)//256,"carry block summary count")
         else:need(b==0,"reserved carry word")
         return True
+    if k in ("fibre_join","swar_phase_reduce","extension_join"):
+        need(a>0 and b>1 and d==0 and a*b<1<<31,"partial reduction extent")
+        if k=="extension_join":
+            field(c)
+            need(op.n==a,"extension reduction output")
+        else:
+            need(c==0 and op.n==2*a,"signed pair reduction output")
+        return True
+    if k=="c9_crt":
+        p,ni=map(int,m[:2]);field(p,ni)
+        need((a,b,c,d)==(9,0,0,0) and len(m)==11 and np.all(m[2:]<p),"C9 fixed kernel layout")
+        return True
+    if k in ("spectral_delta","spectral_successor"):
+        need(1<=a<=3**12 and b<=a and d==0 and 1<=c<=65535 and len(t)==c,
+             "spectral correction extent")
+        n=a
+        while n%3==0:n//=3
+        need(n==1 and np.all(t<a) and len(np.unique(t))==c,"spectral correction frequency chart")
+        return True
+    if k=="refine_finish":
+        need(a>0 and b>0 and c==(1 if d else 9),"refinement lane contract")
+        if d:field(d)
+        return True
+    if k in ("fibre_edit","fibre_edit_both"):
+        need(a>0 and b>0 and (d>0 if k=="fibre_edit_both" else d==0),"sparse edit layout")
+        if c:field(c)
+        return True
     if k in ("extension_project","refine_field_project"):
         p,chunk,cyclic,S=map(int,t[:4]);field(p)
         Q=a if k=="extension_project" else b
