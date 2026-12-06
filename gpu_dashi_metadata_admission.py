@@ -57,6 +57,8 @@ def check_metadata(op,seen):
         p,chunk,cyclic,S=map(int,t[:4]);field(p)
         Q=a if k=="extension_project" else b
         need(cyclic in (0,1),"extension carrier flag")
+        if k=="refine_field_project":
+            need(len(np.unique(t[7:7+a]))==a,"duplicate field refinement slot")
         if not cyclic:
             u,v,w=map(int,t[4:7])
             need(u>0 and w>0 and 81%u==0 and 243%w==0 and 0<=v<u and
