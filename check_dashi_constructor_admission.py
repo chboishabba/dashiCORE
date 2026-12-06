@@ -14,7 +14,7 @@ from gpu_dashi_dual_product import compile_dual
 from gpu_dashi_limb_integer import compile_limb_integer,carry_routes
 from gpu_dashi_descriptor_admission import admit
 from gpu_dashi_producer_admission import check_flow
-from gpu_dashi_metadata_admission import check_metadata
+from gpu_dashi_metadata_admission import check_metadata,check_fp_metadata
 from gpu_dashi_prefix_receipts import Prefix,PrefixTransaction,shader_effects
 from gpu_dashi_resident_generation import ResidentGeneration
 
@@ -43,7 +43,7 @@ def admit_plan(p):
         infos=[(("buf",src),4*capacities[src]),(("buf",dst),4*capacities[dst]),(("meta",id(a)),a.nbytes),(("meta",id(b)),b.nbytes)]
         if aux>=0:infos[2]=(("buf",aux),4*capacities[aux])
         if not admit(op.kind,infos,dict(required),1<<32):raise ValueError("unknown descriptor")
-        if integer and check_metadata(op,seen):covered+=1
+        if (check_metadata(op,seen) if integer else check_fp_metadata(op,p.dtype,seen)):covered+=1
         else:missing.add(op.kind)
         if not 0<dispatch_groups(op)<=65535:raise ValueError("dispatch bound")
     gen=ResidentGeneration();owner=gen.admit();prefixes=[Prefix(gen,owner,c) for c in capacities]
