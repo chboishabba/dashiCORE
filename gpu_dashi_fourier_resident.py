@@ -7,6 +7,7 @@ from pathlib import Path
 from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
 from gpu_dashi_descriptor_admission import spans as descriptor_spans, fp_spans, admit as admit_descriptors
 from gpu_dashi_producer_admission import check_flow
+from gpu_dashi_prefix_receipts import Prefix,PrefixTransaction,shader_effects
 from gpu_dashi_metadata_admission import check_metadata
 import ctypes
 import time
@@ -29,6 +30,7 @@ class ResidentFourier:
         self._metadata_owner=_metadata_owner;self._borrowers=0;self._borrowed=False
         self._metadata={}
         self._device_user=None;self._leased_owners=[]
+        self._prefix_commands={};self._prefix_transaction=None
         # Private trusted graph bindings: (stage,binding) -> (owner,buffer index,byte range).
         # Only explicit internal commands may submit these plans; normal upload/run_io refuses.
         self._device_bindings=dict(_device_bindings or {})
@@ -97,6 +99,10 @@ class ResidentFourier:
             seen.add(id(o));owners.append(o);todo.extend(o._device_owners)
         return owners
 
+    def _record_prefix_effects(self,cmd,effects):
+        if cmd in self._prefix_commands:raise RuntimeError("duplicate command receipt")
+        self._prefix_commands[cmd]=tuple(effects)
+
     def _enqueue(self,commands):
         # Queue access and this lease transition use the original externally
         # synchronized single-owner contract. No thread-safety claim.
@@ -108,7 +114,11 @@ class ResidentFourier:
         if any(o._closed or o._pending or o._poisoned or o._batch or o._device_user is not None for o in owners):
             raise RuntimeError("borrowed device owner unavailable")
         if not commands: raise ValueError("empty submission")
-        if self._leased_owners:raise RuntimeError("stale submission lease")
+        if self._leased_owners or self._prefix_transaction is not None:raise RuntimeError("stale submission lease")
+        if any(cmd not in self._prefix_commands for cmd in commands):raise RuntimeError("unrecorded command effects")
+        transaction=PrefixTransaction(self.h.resident_generation,
+            (effect for cmd in commands for effect in self._prefix_commands[cmd]))
+        self._prefix_transaction=transaction
         for o in owners:o._device_user=self
         self._leased_owners=owners
         self._pending=True
@@ -134,6 +144,8 @@ class ResidentFourier:
             if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("fence wait unsuccessful")
             if any(o._device_user is not self for o in self._leased_owners):
                 raise RuntimeError("borrowed device lease changed before retirement")
+            if self._prefix_transaction is None:raise RuntimeError("missing in-flight prefix transaction")
+            self._prefix_transaction.commit()
         except BaseException:
             self._poisoned=True
             # Keep all leases and resource references on uncertain retirement.
@@ -141,6 +153,7 @@ class ResidentFourier:
             raise
         for o in self._leased_owners:o._device_user=None
         self._leased_owners=[]
+        self._prefix_transaction=None
         self._pending=False
         return (time.perf_counter()-self._submit_start)*1000
 
@@ -204,6 +217,11 @@ class ResidentFourier:
             for words in scratch:
                 if words*4>props.maxStorageBufferRange:raise ValueError("carry summary resource")
                 self.buffers.append(self._buffer(words*4));self._buffer_sizes.append(words*4)
+        # The same allocation prefix object follows every physical alias.
+        self._prefixes=[Prefix(self.h.resident_generation,self._generation_receipt,n//4) for n in self._buffer_sizes]
+        if self._direct_query or self._refine_graph:
+            owner,index,_=self._device_bindings[0,0]
+            self._prefixes[0]=owner._prefixes[index]
         # Logical initialized extents, independently of allocation sizes.
         # Private graph imports are declared here; their actual initialization
         # and physical retirement are separate runtime obligations.
@@ -215,6 +233,8 @@ class ResidentFourier:
         logical_final=None if self._refine_graph else (0 if p.algorithm=="resident-fibre-edit" else final)
         self.producer_span_receipts,_=check_flow(p.ops,routes,initial,logical_final,
             p.result_n*p.dtype.itemsize//4,p.dtype.itemsize//4,p.dtype==np.dtype("uint32"),imports)
+        borrowed_prefixes={(i,j):owner._prefixes[index] for (i,j),(owner,index,_) in self._device_bindings.items()}
+        compute_effects=shader_effects(p.ops,routes,self.producer_span_receipts,self._prefixes,borrowed_prefixes)
         # Validate original metadata values after extent admission, before
         # recording or submitting metadata transfers. Cache per immutable table.
         seen_metadata=set()
@@ -292,7 +312,7 @@ class ResidentFourier:
         if upload is not None:
             self._barrier(upload,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT)
-            vk.vkEndCommandBuffer(upload);self._submit(upload)
+            vk.vkEndCommandBuffer(upload);self._record_prefix_effects(upload,());self._submit(upload)
         self.compute=self._command();self._begin(self.compute)
         if self.timing:
             families=vk.vkGetPhysicalDeviceQueueFamilyProperties(self.h.physical_device)
@@ -322,6 +342,7 @@ class ResidentFourier:
         if self.query_pool is not None:
             vk.vkCmdWriteTimestamp(self.compute,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,self.query_pool,1)
         vk.vkEndCommandBuffer(self.compute)
+        self._record_prefix_effects(self.compute,compute_effects)
         self.final=final
         self._record_io()
 
@@ -337,6 +358,7 @@ class ResidentFourier:
             self._barrier(self.upload_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT)
             vk.vkEndCommandBuffer(self.upload_cmd)
+            self._record_prefix_effects(self.upload_cmd,((self._prefixes[0],"replace",0,n//4),))
         self.download_cmd=self._command();self._begin(self.download_cmd)
         # The staging buffer was read by upload and is now overwritten by
         # download. Include the transfer read->write dependency even for N=1.
@@ -347,6 +369,7 @@ class ResidentFourier:
         self._barrier(self.download_cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
                       vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
         vk.vkEndCommandBuffer(self.download_cmd)
+        self._record_prefix_effects(self.download_cmd,((self._prefixes[self.final],"read",0,result_bytes//4),))
 
     def upload(self,x):
         self.h.resident_generation.validate(self._generation_receipt)
@@ -467,7 +490,7 @@ class ResidentFourier:
         if self._borrowers:
             raise RuntimeError("immutable metadata still borrowed")
         for release in reversed(self._cleanup):release()
-        self._cleanup.clear();self._closed=True
+        self._cleanup.clear();self._prefix_commands.clear();self._closed=True
         if self._borrowed:
             self._metadata_owner._borrowers-=1;self._borrowed=False
         for owner in self._device_owners:owner._borrowers-=1
