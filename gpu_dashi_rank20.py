@@ -49,6 +49,7 @@ def compile_rank20_tensor(depth,indices,workspace_limit=256<<20):
     if not ks or len(set(ks))!=len(ks) or any(not isinstance(k,(int,np.integer)) or not 0<=k<n for k in ks):
         raise ValueError("distinct original tensor frequencies")
     w=(n+19)//20;k=len(ks)
+    if k>65535:raise ValueError("rank20 dispatch bound; split consumer")
     if max(w,2*k)>2*MAX_N:raise ValueError("carrier limit")
     if 12*max(w,2*k)+2*(4*w*k+243*4)>workspace_limit:
         raise ValueError("rank20 workspace limit")
