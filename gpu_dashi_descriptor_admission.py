@@ -11,10 +11,13 @@ MASK=(1<<32)-1
 def need(ok,reason):
     if not ok:raise ValueError(reason)
 
-def ceil(n,d):return (n+d-1)//d if d>0 else (_ for _ in ()).throw(ValueError("zero descriptor divisor"))
+def ceil(n,d):
+    need(d>0,"zero descriptor divisor")
+    return (n+d-1)//d
 
 def spans(kind,params,out,table,phase=None):
     a,b,c,d=map(int,params)
+    need(all(0<=v<=MASK for v in (a,b,c,d)),"push word range")
     t=table;m=table if phase is None else phase
     def take(v,n):
         need(len(v)>=n,"truncated shader metadata")
@@ -27,8 +30,8 @@ def spans(kind,params,out,table,phase=None):
         inverse=dual and bool(d&65536);lanes=(2 if inverse else 4) if dual else 2 if two else 1
         tiled_receipt(a,b,c,d,lanes)
         off=8 if dual else 4
-        take(m,off+n);need(len(t)>=n*(2 if dual else 1),"root table extent")
-        gather=tuple(map(int,m[off:off+n]));need(all(0<=j<n for j in gather),"gather index")
+        need(len(m)>=off+n and len(t)>=n*(2 if dual else 1),"root or metadata extent")
+        if d&256:need(all(0<=int(j)<n for j in m[off:off+n]),"gather index")
         nr=off+n;src=lanes*n;dst=lanes*n
         if d&256:
             if inverse:src=4*n
@@ -45,7 +48,7 @@ def spans(kind,params,out,table,phase=None):
             need(not dual and not two,"compact scatter lane count")
             take(m,off+2*n);idx=[int(j) for j in m[off+n:off+2*n] if int(j)!=MASK]
             need(idx and sorted(idx)==list(range(len(idx))),"compact image scatter");dst=len(idx);nr=off+2*n+dst
-        take(m,nr)
+        need(len(m)>=nr,"truncated shader metadata")
         return result(src,dst,n*(2 if dual else 1),nr)
     if kind=="ntt_fold":return result(2*a-1,a)
     if kind=="ntt_spectral_cut":
@@ -102,12 +105,99 @@ def spans(kind,params,out,table,phase=None):
         return result(ceil(a,2),2*b*d,4*b,243)
     if kind=="swar_phase_reduce":return result(2*a*b,2*a)
     if kind=="packed_tensor_first":return result(ceil(a,2),18*a,18,243)
+    if kind=="c9_crt":
+        need(a==9,"C9 carrier");return result(9,9,0,11)
+    if kind in ("c9_rank","c9_rank_bounded"):
+        return result(ceil(a,2),(9 if kind=="c9_rank" else 2)*a,243,18)
+    if kind=="packed_eisenstein":
+        need(a==ceil(b,32),"packed bitplane extent");return result(2*a,2*c,2*a*c)
+    if kind=="rank20_eisenstein":
+        need(a==ceil(b,20),"Pack20 extent");return result(a,2*c,a*c,243)
+    if kind=="geometric_eisenstein":
+        need(a==ceil(b,2),"geometric packed extent");return result(a,2*c,3*c,243)
     if kind=="eisenstein_tiled":
+        need(all(1+((c>>(4*h))&15)==3 for h in range(d&7)),"Eisenstein radix")
         tiled_receipt(a,b,c,d);return result(2*a,2*a,0,3)
+    if kind=="crt_shell_project":
+        need(a>0 and b==(a+1)//2 and 0<c<=2*b,"CRT shell project geometry")
+        return result(2*a,2*a)
+    if kind=="crt_shell_ntt":
+        need(a>=4 and b>0 and c>0 and d in (0,1),"CRT job header")
+        take(m,a+13*b);n=int(m[3]);src=0;roots=1;prior=0;intervals=[]
+        for job in range(b):
+            end,g,L,mm,packed,flags,ro,go,fo,io,shell,C,scale=map(int,m[a+13*job:a+13*(job+1)])
+            need(L>0 and C in (1,3) and g>0,"CRT job shape")
+            lanes=C*(1 if d else 2);start=io if d else fo;limit=start+lanes*L
+            intervals.append((start,limit));need(end-prior==g*lanes,"CRT job dispatch partition");prior=end
+            if flags&1024:
+                need(g==ceil(L,64),"idle CRT job groups");src=max(src,limit);continue
+            if L==1:
+                need(mm==1 and packed==0 and flags&7==0 and g==1,"singleton CRT job")
+            else:
+                need(tiled_receipt(L,mm,packed,flags)[2]==g,"CRT tile groups")
+            roots=max(roots,ro+L)
+            if flags&256:
+                need(go+L<=a and all(0<=int(j)<L for j in m[go:go+L]),"CRT gather")
+                if d:src=max(src,fo+2*C*L)
+                else:
+                    need((shell==0 and C==1) or (shell>0 and C==3 and 3*shell<=n and L>=2*shell-1),"CRT source shell")
+                    src=max(src,n+(3*shell if shell else 1))
+            else:src=max(src,limit)
+        cursor=0
+        for start,end in sorted(intervals):
+            need(start==cursor,"CRT output interval partition");cursor=end
+        need(prior==c and cursor==out,"CRT dispatch/output coverage")
+        return result(src,cursor,roots,a+13*b)
+    if kind=="crt_shell_finish":
+        take(t,1+3*c);need(a>0 and b==(a+1)//2 and c>0,"CRT finish geometry")
+        src=1;mm=1
+        for k in range(1,c):
+            shell,L,off=map(int,t[1+3*k:4+3*k]);need(shell==mm and L>=2*mm-1,"CRT finish shell")
+            src=max(src,off+3*L);mm*=3
+        need(mm==a,"CRT shell depth");return result(src,a,1+3*c)
+    if kind=="crt_shell_restore":return result(a,a,3)
     if kind=="spectral_delta":return result(2*c+b,2*c,c)
     if kind=="spectral_successor":return result(2*c+3+b,2*c,c)
     if kind=="fibre_edit":return {0:a+1+2*b}
     if kind=="fibre_edit_both":return {0:a+2+4*b,1:d}
+    return None
+
+def fp_spans(kind,params,out,table,phase,item_words):
+    need(item_words in (2,4),"complex word width")
+    def result(s,w,t=0,m=0):
+        need(w==out,"complex output extent")
+        return {i:n for i,n in enumerate((s*item_words,w*item_words,t,m)) if n}
+    def gather(n,packed,limit):
+        need(phase is not None and len(phase)>=(ceil(n,2) if packed else n),"complex gather extent")
+        idx=[(int(phase[j//2])>>(16*(j%2)))&65535 if packed else int(phase[j]) for j in range(n)]
+        need(all(0<=j<limit for j in idx),"complex gather address")
+        return ceil(n,2) if packed else n,max(idx)+1
+    if kind in ("affine","gather"):
+        n=int(params[0]);need(len(table)>=n,"affine index extent")
+        valid=[int(j) for j in table[:n] if kind!="affine" or int(j)!=MASK]
+        return result(max(valid,default=0)+1,n,n,n*item_words if kind=="affine" else 0)
+    a,b,c,d=map(int,params)
+    if kind in ("first","stage","butterfly"):
+        need(2<=c<=16 and b%c==0 and a%b==0 and (c-1)*a<1<<32,"complex stage geometry")
+        if kind=="first":
+            need(b==c,"first span");mw,src=gather(a,bool(d&2),a)
+        else:mw,src=0,a
+        if kind=="butterfly":need(c in (2,3,4),"butterfly radix")
+        return result(src,a,a*item_words,mw)
+    if kind in ("fused","tiled","batch_tiled"):
+        R,B,_,_=tiled_receipt(a,b,c,d)
+        if kind=="fused":need(b*R<=256,"contiguous fused tile")
+        side=kind=="tiled" and bool(d&2048);batch=out//a if kind=="batch_tiled" else 1
+        need(batch>0 and out==batch*a+int(side),"complex batch or side extent")
+        mw=0;src=out
+        if d&256:
+            mw,extent=gather(a,bool(d&1024),a+int(side))
+            src=out if side or batch>1 else extent
+        return result(src,out,a*item_words*(2 if kind=="tiled" and d&4096 else 1),mw)
+    if kind=="selected":
+        need(phase is not None and len(phase)>=2*a*b,"selected edge extent")
+        edge=list(map(int,phase[:2*a*b]));need(a*b>0,"selected geometry")
+        return result(max(edge[:a*b])+1,a,(max(edge[a*b:])+1)*item_words,2*a*b)
     return None
 
 def admit(kind,infos,required,max_range):
