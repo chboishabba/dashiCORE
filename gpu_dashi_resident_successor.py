@@ -65,6 +65,7 @@ class ResidentSuccessor:
         vk.vkEndCommandBuffer(self.read_cmd)
 
     def _available(self):
+        self.r.h.resident_generation.validate(self.r._generation_receipt)
         if self._failed or self.r._closed or self.r._pending or self.r._poisoned:
             raise RuntimeError("successor state unavailable")
 
