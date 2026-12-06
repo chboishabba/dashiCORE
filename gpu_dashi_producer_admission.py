@@ -33,9 +33,9 @@ def check_flow(ops,routes,initial,final,output_words,item_words,integer,imports=
             if (i,binding) in imports:
                 key,extent=imports[i,binding]
                 keys[binding]=key
-                if binding not in write or binding in readwrite:
+                if binding not in write or binding in readwrite or op.kind=="fibre_edit_both":
                     state.setdefault(key,extent)
-                    need(state[key]<=extent,"inconsistent imported prefix")
+                    need(req[binding]<=extent,"inconsistent imported prefix")
             if binding not in keys:
                 # Metadata is immutable and available in full after upload.
                 need(binding not in write,"missing output route")
