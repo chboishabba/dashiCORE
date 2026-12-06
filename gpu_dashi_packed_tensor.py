@@ -26,6 +26,7 @@ def compile_packed_tensor(depth,indices,workspace_limit=256<<20):
     if not ks or len(set(ks))!=len(ks) or any(not isinstance(k,(int,np.integer)) or not 0<=k<n for k in ks):
         raise ValueError("distinct original frequencies")
     w=(n+31)//32;k=len(ks)
+    if k>65535:raise ValueError("packed dispatch bound; split consumer")
     # Metadata stores just two phase masks; phase2 is derived by subtraction.
     # Payload budget includes setup staging and two amplitude + IO buffers.
     if 3*max(2*w,2*k)*4+2*(8*w*k+4)>workspace_limit:
