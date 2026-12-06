@@ -16,13 +16,14 @@ def main():
     ap.add_argument("--output",type=Path,required=True)
     ap.add_argument("--timeout",type=int,default=90)
     args=ap.parse_args()
-    if args.timeout<1:ap.error("positive timeout")
+    if not 1<=args.timeout<=90:ap.error("timeout must be in 1..90 seconds")
     if args.rust and not args.rust.is_file():ap.error("Rust schedule binary missing")
     out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
     mode=["--fixture"] if args.fixture else ["--rust",str(args.rust.resolve())]
     steps=[("check_dashi_constructor_admission.py",mode+["--suite","all"]),
            ("check_dashi_geometric_constructor_admission.py",mode),
-           ("check_dashi_quotient_constructor_admission.py",mode)]
+           ("check_dashi_quotient_constructor_admission.py",mode),
+           ("check_dashi_cached_constructor_admission.py",[])]
     steps += [(name,[]) for name in (
         "check_dashi_descriptor_admission.py","check_dashi_metadata_admission.py",
         "check_dashi_producer_admission.py","check_dashi_prefix_receipts.py",
@@ -30,7 +31,9 @@ def main():
         "check_dashi_tensor_request.py","check_dashi_successor_admission.py",
         "check_dashi_refinement_layout.py","check_dashi_refinement_graph.py",
         "check_dashi_cached_query.py","check_dashi_resident_lease_model.py",
-        "check_dashi_vkfft_strict_owner.py","check_dashi_fourier_word_admission.py")]
+        "check_dashi_vkfft_strict_owner.py","check_dashi_fourier_word_admission.py",
+        "check_dashi_spirv_scalar_model.py","check_dashi_spirv_dispatch_model.py",
+        "check_dashi_spirv_extended_model.py")]
     if args.rust:steps.append(("check_dashi_fourier_native.py",mode))
     if args.compiled:steps += [(name,[]) for name in (
         "check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py",
@@ -48,7 +51,7 @@ def main():
         with log.open("wb") as stream:
             if not (ROOT/name).is_file():
                 row["status"]="BLOCKED_MISSING_SOURCE"
-            elif name.startswith("check_dashi_spirv_") and any(not shutil.which(t) for t in ("glslc","spirv-val","spirv-dis")):
+            elif name in ("check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py","check_dashi_spirv_extension_dispatch.py") and any(not shutil.which(t) for t in ("glslc","spirv-val","spirv-dis")):
                 row["status"]="BLOCKED_TOOLCHAIN"
             else:
                 try:
