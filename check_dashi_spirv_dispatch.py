@@ -2,6 +2,7 @@
 import hashlib,json,random,shutil,subprocess,tempfile
 from pathlib import Path
 from gpu_dashi_spirv_scalar import Module,MASK
+from gpu_dashi_shader_build import build as build_shader
 from check_dashi_spirv_geometry import call,lut,phase,masks
 
 def word(x):return x&MASK
@@ -15,11 +16,10 @@ def main():
         def load(kind,bindings,barrier):
             src=root/("dashi_fft_"+kind+".comp")
             spv=Path(tmp)/(kind+".spv")
-            call(["glslc",str(src),"-o",str(spv)])
-            call(["spirv-val",str(spv)])
+            code,receipt=build_shader(kind,"u32");spv.write_bytes(code)
             m=Module(call(["spirv-dis","--raw-id",str(spv)]));m.abi(bindings,barrier)
             print(json.dumps({"shader":kind,"source_sha256":hashlib.sha256(src.read_bytes()).hexdigest(),
-                "binary_sha256":hashlib.sha256(spv.read_bytes()).hexdigest(),"physical_execution":False}),flush=True)
+                "binary_sha256":hashlib.sha256(spv.read_bytes()).hexdigest(),"build_key":receipt["key"],"physical_execution":False}),flush=True)
             return m
         for kind in ("swar_phase_reduce","fibre_join"):
             m=load(kind,{0:2,1:2},kind=="swar_phase_reduce")
