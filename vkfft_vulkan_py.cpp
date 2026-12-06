@@ -197,9 +197,10 @@ struct PyVkFFTPlan {
         VkCommandBuffer cmd=timed?timed_cmd:plain_cmd;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount=1;si.pCommandBuffers=&cmd;
+        // A failed reset is itself an uncertain device-generation event.
+        uncertain_retirement=true;
         if (vkResetFences(device,1,&fence)!=VK_SUCCESS) throw std::runtime_error("vkResetFences failed");
         auto start=std::chrono::steady_clock::now();
-        uncertain_retirement=true;
         if (vkQueueSubmit(queue,1,&si,fence)!=VK_SUCCESS) throw std::runtime_error("VkFFT submit uncertain");
         if (vkWaitForFences(device,1,&fence,VK_TRUE,90000000000ULL)!=VK_SUCCESS)
             throw std::runtime_error("VkFFT fence did not retire");
@@ -224,7 +225,7 @@ struct PyVkFFTPlan {
 };
 
 PYBIND11_MODULE(vkfft_vulkan_py, m) {
-    m.attr("strict_contract_version") = 3;
+    m.attr("strict_contract_version") = 4;
     py::class_<PyVkFFTPlan>(m, "VkFFTPlan")
         .def(py::init([](py::object physical_device,
                          py::object device,
