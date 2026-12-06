@@ -4,6 +4,7 @@ import ctypes
 import time
 from dataclasses import dataclass, field
 from gpu_dashi_resident_generation import ResidentGeneration
+from gpu_dashi_raw_device_owner import RAW_DEVICES,raw_device_address
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
@@ -69,19 +70,43 @@ class VulkanHandles:
     shader_float64_enabled: bool = False
     resident_generation: ResidentGeneration = field(default_factory=ResidentGeneration, init=False, repr=False, compare=False)
 
-    def create_buffer(self, size: int, usage: int, required_flags: int):
+    def __post_init__(self):
+        if not self.owns_device and self.owns_instance:
+            raise ValueError("borrowed device cannot own its instance")
+        self._raw_address=raw_device_address(vk,self.device)
+        self._raw_owner=object()
+        RAW_DEVICES.claim(self._raw_address,self._raw_owner)
+
+    def __copy__(self):
+        raise TypeError("VulkanHandles is a unique raw-device owner")
+
+    def __deepcopy__(self,memo):
+        raise TypeError("VulkanHandles is a unique raw-device owner")
+
+    def __reduce_ex__(self,protocol):
+        raise TypeError("VulkanHandles cannot be serialized")
+
+    def validate_owner(self):
+        if raw_device_address(vk,self.device)!=self._raw_address:
+            raise RuntimeError("raw device changed under wrapper")
+        RAW_DEVICES.validate(self._raw_address,self._raw_owner)
         self.resident_generation.available()
+
+    def create_buffer(self, size: int, usage: int, required_flags: int):
+        self.validate_owner()
         return _create_buffer(self.device, self.mem_props, size, usage, required_flags)
 
     def destroy_buffer(self, buffer, memory) -> None:
-        self.resident_generation.available()
+        self.validate_owner()
         vk.vkDestroyBuffer(self.device, buffer, None)
         vk.vkFreeMemory(self.device, memory, None)
 
     def close(self) -> None:
+        self.validate_owner()
         self.resident_generation.seal()
         if self.device and self.owns_device:
             vk.vkDestroyDevice(self.device, None)
+            RAW_DEVICES.destroyed(self._raw_address,self._raw_owner)
         if self.instance and self.owns_instance:
             vk.vkDestroyInstance(self.instance, None)
 
@@ -295,6 +320,7 @@ class VulkanCarrierDispatcher:
         if active_handles is None:
             active_handles = create_vulkan_handles(self.dispatch_config)
 
+        active_handles.validate_owner()
         device = active_handles.device
         queue = active_handles.queue
         mem_props = active_handles.mem_props
