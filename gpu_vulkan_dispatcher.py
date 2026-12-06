@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from gpu_dashi_resident_generation import ResidentGeneration
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
@@ -66,15 +67,19 @@ class VulkanHandles:
     owns_device: bool = True
     owns_instance: bool = True
     shader_float64_enabled: bool = False
+    resident_generation: ResidentGeneration = field(default_factory=ResidentGeneration, init=False, repr=False, compare=False)
 
     def create_buffer(self, size: int, usage: int, required_flags: int):
+        self.resident_generation.available()
         return _create_buffer(self.device, self.mem_props, size, usage, required_flags)
 
     def destroy_buffer(self, buffer, memory) -> None:
+        self.resident_generation.available()
         vk.vkDestroyBuffer(self.device, buffer, None)
         vk.vkFreeMemory(self.device, memory, None)
 
     def close(self) -> None:
+        self.resident_generation.seal()
         if self.device and self.owns_device:
             vk.vkDestroyDevice(self.device, None)
         if self.instance and self.owns_instance:
