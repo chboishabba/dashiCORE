@@ -20,7 +20,7 @@ class ResidentFourier:
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
-        handles.resident_generation.available()
+        handles.validate_owner()
         self.h=handles;self.p=plan;self.d=handles.device
         self.timing=bool(timing);self.query_pool=None;self.last_gpu_ms=None
         self._cleanup=[];self._pending=False;self._poisoned=False;self._closed=False
@@ -99,6 +99,7 @@ class ResidentFourier:
     def _enqueue(self,commands):
         # Queue access and this lease transition use the original externally
         # synchronized single-owner contract. No thread-safety claim.
+        self.h.validate_owner()
         self.h.resident_generation.validate(self._generation_receipt)
         if self._pending or self._poisoned or self._closed or self._device_user is not None:
             raise RuntimeError("resident plan cannot submit")
