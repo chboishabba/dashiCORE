@@ -5,7 +5,7 @@ use of handles while this object executes. Fence success precedes reuse.
 """
 from pathlib import Path
 from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
-from gpu_dashi_descriptor_admission import spans as descriptor_spans, admit as admit_descriptors
+from gpu_dashi_descriptor_admission import spans as descriptor_spans, fp_spans, admit as admit_descriptors
 import ctypes
 import time
 import numpy as np
@@ -255,8 +255,15 @@ class ResidentFourier:
                 if (i,j) in self._device_bindings:
                     owner,index,nbytes=self._device_bindings[i,j]
                     infos[j]=(owner.buffers[index][0],nbytes)
-            required=descriptor_spans(op.kind,op.params,op.n,op.table,op.phase) if p.dtype==np.dtype("uint32") else None
+            if p.dtype==np.dtype("uint32"):
+                required=descriptor_spans(op.kind,op.params,op.n,op.table,op.phase)
+            elif p.dtype in (np.dtype("complex64"),np.dtype("complex128")):
+                required=fp_spans(op.kind,op.params,op.n,op.table,op.phase,p.dtype.itemsize//4)
+            else:
+                raise ValueError("unsupported descriptor dtype")
             covered=admit_descriptors(op.kind,infos,required,props.maxStorageBufferRange)
+            if not covered:
+                raise ValueError(f"unadmitted descriptor stage: {op.kind}")
             self.descriptor_span_coverage.append((op.kind,covered))
             writes=[vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 dstSet=ds,dstBinding=j,descriptorCount=1,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
