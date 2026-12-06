@@ -12,6 +12,7 @@ def _table(x):return readonly(np.array(x,dtype=np.uint32))
 from gpu_dashi_refinement_layout import child_layout
 
 def refinement_plan(old,new,p,chunk=256):
+    from gpu_dashi_fourier_word_admission import extension_receipt
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded refinement chunk")
     if p:
         check_field(p);validate_quotient(old);validate_quotient(new)
@@ -40,6 +41,7 @@ def refinement_plan(old,new,p,chunk=256):
         for j,row in zip(new.pivots,new.rows):layout.extend((3**j,*signed_digits(rank(row[i] for i in new.free))))
         kind="refine_tensor_project";lut=decode_table()
     Q=new.q;parts=(S+chunk-1)//chunk
+    if kind=="refine_field_project":extension_receipt(Q,S,parts,chunk,new.order)
     active,finish=child_layout(mapping,old.q)
     if len(active)*parts>65535:raise ValueError("refinement dispatch bound")
     layout.extend(active)
