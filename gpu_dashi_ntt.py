@@ -5,6 +5,7 @@ This receiver extends its scalar arithmetic to the Fourier tile geometry.
 Positive forward root convention follows Paper9. No GPU fallback.
 """
 from math import isqrt
+from gpu_dashi_fourier_word_admission import root_receipt,tiled_receipt
 from functools import lru_cache
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,FUSED_TILE,readonly,validate_schedule,fuse_global,tiled_geometry
@@ -30,19 +31,13 @@ def check_field(p):
 
 def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True,generic=False):
     g=check_field(p)
-    if not 1<=n<=MAX_N or (p-1)%n:
-        raise ValueError("incompatible NTT length")
+    z,ni,R=root_receipt(p,g,n,inverse)
     dtype=np.dtype("uint32")
     if n==1:return NativePlan(n,dtype,inverse,(),"ntt",p)
     if 12*n>workspace_limit:raise ValueError("workspace budget exceeded")
     # Reuse the checked original schedule without constructing complex roots.
     manifest=schedule(n,inverse)
     idx,validated=validate_schedule(n,inverse,manifest)
-    z=pow(g,(p-1)//n,p)
-    if inverse:z=pow(z,-1,p)
-    word=1<<32
-    ni=(-pow(p,-1,word))%word
-    R=word%p
     values=np.empty(n,dtype=dtype);v=R
     for i in range(n):
         values[i]=v;v=v*z%p
@@ -65,6 +60,7 @@ def compile_ntt(n,p,inverse,schedule,workspace_limit=256<<20,*,fuse=True,generic
             nn,s,r,norm=op.params;m=s//r;packed=r-1;flags=1
         flags|=(256 if i==0 else 0)|(512 if i==len(partition)-1 else 0)|(131072 if generic else 0)
         node=Op("ntt_tiled",n,(n,m,packed,flags),roots,meta)
+        tiled_receipt(*node.params)
         tiled_geometry(node)
         ops.append(node)
     plan=NativePlan(n,dtype,inverse,tuple(ops),"ntt",p)
