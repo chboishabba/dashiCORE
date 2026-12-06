@@ -9,7 +9,8 @@ does not assert workgroup or driver semantics.
 import argparse,hashlib,json,random,shutil,subprocess,tempfile
 from pathlib import Path
 from gpu_dashi_spirv_scalar import Module
-from gpu_dashi_shader_build import build as build_shader,signed
+from gpu_dashi_shader_build import build as build_shader
+from gpu_dashi_spirv_scalar import signed
 
 def call(args):
     return subprocess.run(args,check=True,capture_output=True,text=True,timeout=90).stdout
@@ -125,5 +126,6 @@ def main():
                         check("address",[y,z],want,buffers={2:meta,3:table})
             print(json.dumps({"shader":kind,"source_sha256":sha(src),"binary_sha256":sha(spv),
                  "compiler":"installed (source association not authenticated)" if args.spv_dir else call(["glslc","--version"]).strip(),
+                 "build_key":None if args.spv_dir else receipt["key"],
                  "scalar_comparisons":count,"abi":"PASS","physical_execution":False}),flush=True)
 if __name__=="__main__":main()
