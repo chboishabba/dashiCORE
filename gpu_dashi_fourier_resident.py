@@ -24,13 +24,14 @@ class ResidentFourier:
         self._loaded=False;self._ran=False;self._batch=False
         self._metadata_owner=_metadata_owner;self._borrowers=0;self._borrowed=False
         self._metadata={}
+        self._device_user=None;self._leased_owners=[]
         # Private trusted graph bindings: (stage,binding) -> (owner,buffer index,byte range).
         # Only explicit internal commands may submit these plans; normal upload/run_io refuses.
         self._device_bindings=dict(_device_bindings or {})
         self._device_owners=[]
         for (stage,binding),(owner,index,nbytes) in self._device_bindings.items():
             if (not 0<=stage<len(plan.ops) or not 0<=binding<4 or owner.h is not handles or
-                owner._closed or owner._pending or owner._poisoned or owner._batch or index not in (0,1) or
+                owner._closed or owner._pending or owner._poisoned or owner._batch or owner._device_user is not None or index not in (0,1) or
                 not 0<nbytes<=owner._buffer_sizes[index]):
                 raise ValueError("invalid resident graph binding")
             if owner not in self._device_owners:self._device_owners.append(owner)
@@ -81,18 +82,38 @@ class ResidentFourier:
     def _copy(self,cmd,src,dst,n):
         vk.vkCmdCopyBuffer(cmd,src,dst,1,[vk.VkBufferCopy(srcOffset=0,dstOffset=0,size=n)])
 
+    def _mutable_owner_closure(self):
+        # A graph owner can itself alias another graph's device buffers.
+        # Retain the complete transitive owner closure for each submission.
+        seen={id(self)};owners=[];todo=list(self._device_owners)
+        while todo:
+            o=todo.pop()
+            if id(o) in seen:continue
+            seen.add(id(o));owners.append(o);todo.extend(o._device_owners)
+        return owners
+
     def _enqueue(self,commands):
-        if self._pending or self._poisoned or self._closed:
+        # Queue access and this lease transition use the original externally
+        # synchronized single-owner contract. No thread-safety claim.
+        if self._pending or self._poisoned or self._closed or self._device_user is not None:
             raise RuntimeError("resident plan cannot submit")
-        if any(o._closed or o._pending or o._poisoned or o._batch for o in self._device_owners):
+        owners=self._mutable_owner_closure()
+        if any(o._closed or o._pending or o._poisoned or o._batch or o._device_user is not None for o in owners):
             raise RuntimeError("borrowed device owner unavailable")
         if not commands: raise ValueError("empty submission")
-        vk.vkResetFences(self.d,1,[self.fence])
+        if self._leased_owners:raise RuntimeError("stale submission lease")
+        for o in owners:o._device_user=self
+        self._leased_owners=owners
         self._pending=True
         self._submit_start=time.perf_counter()
         try:
-            vk.vkQueueSubmit(self.h.queue,1,[vk.VkSubmitInfo(
+            # Fail closed even if the binding returns a non-success VkResult
+            # rather than raising. Do not reopen uncertain device resources.
+            result=vk.vkResetFences(self.d,1,[self.fence])
+            if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("fence reset unsuccessful")
+            result=vk.vkQueueSubmit(self.h.queue,1,[vk.VkSubmitInfo(
                 sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,commandBufferCount=len(commands),pCommandBuffers=commands)],self.fence)
+            if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("queue submit unsuccessful")
         except BaseException:
             self._poisoned=True
             raise
@@ -101,11 +122,16 @@ class ResidentFourier:
         if not self._pending or self._poisoned or self._closed:
             raise RuntimeError("no admissible in-flight submission")
         try:
-            vk.vkWaitForFences(self.d,1,[self.fence],vk.VK_TRUE,90_000_000_000)
+            result=vk.vkWaitForFences(self.d,1,[self.fence],vk.VK_TRUE,90_000_000_000)
+            if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("fence wait unsuccessful")
+            if any(o._device_user is not self for o in self._leased_owners):
+                raise RuntimeError("borrowed device lease changed before retirement")
         except BaseException:
             self._poisoned=True
-            # Uncertain retirement: preserve all resources and prohibit reuse.
+            # Keep all leases and resource references on uncertain retirement.
             raise
+        for o in self._leased_owners:o._device_user=None
+        self._leased_owners=[]
         self._pending=False
         return (time.perf_counter()-self._submit_start)*1000
 
@@ -287,7 +313,7 @@ class ResidentFourier:
 
     def upload(self,x):
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
-        if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
+        if self._closed or self._poisoned or self._pending or self._batch or self._device_user is not None: raise RuntimeError("plan unavailable")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
         if self.p.modulus is not None and self.p.algorithm!="packed-dense-tensor" and np.any(x>=self.p.modulus):
@@ -317,7 +343,7 @@ class ResidentFourier:
     def execute(self):
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
         if not self._loaded or self._ran: raise RuntimeError("upload fresh input before execute")
-        if self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("plan unavailable")
+        if self._closed or self._poisoned or self._pending or self._batch or self._device_user is not None: raise RuntimeError("plan unavailable")
         t=0 if self.compute is None else self._submit(self.compute)
         self.last_gpu_ms=self._read_gpu_ms(t) if self.query_pool is not None else None
         self._ran=True
@@ -333,7 +359,7 @@ class ResidentFourier:
 
     def download(self):
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
-        if not self._ran or self._closed or self._poisoned or self._pending or self._batch: raise RuntimeError("no completed result")
+        if not self._ran or self._closed or self._poisoned or self._pending or self._batch or self._device_user is not None: raise RuntimeError("no completed result")
         t=self._submit(self.download_cmd)
         return _read_buffer(self.d,self.io[1],(self.p.result_n,),self.p.dtype),t
 
@@ -345,7 +371,7 @@ class ResidentFourier:
         Queue access is externally synchronized, as with the original owner.
         """
         if self._device_bindings:raise RuntimeError("explicit resident graph submission required")
-        if self._pending or self._batch or self._poisoned or self._closed:
+        if self._pending or self._batch or self._poisoned or self._closed or self._device_user is not None:
             raise RuntimeError("slot not available")
         if x.shape!=(self.p.n,) or x.dtype!=self.p.dtype or not x.flags.c_contiguous:
             raise ValueError("explicit input shape, dtype and layout required")
@@ -393,7 +419,7 @@ class ResidentFourier:
 
     def close(self):
         if self._closed:return
-        if self._pending or self._batch:
+        if self._pending or self._batch or self._device_user is not None or self._leased_owners:
             raise RuntimeError("outstanding or uncertain submission retirement; retain resources")
         if self._borrowers:
             raise RuntimeError("immutable metadata still borrowed")
