@@ -6,6 +6,7 @@ No per-source address atlas or per-frequency phase mask.
 """
 from dataclasses import dataclass
 from math import gcd
+from gpu_dashi_fourier_word_admission import root_receipt,extension_receipt
 from gpu_dashi_smith_kernel import kernel_chain
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly,MAX_N
@@ -87,12 +88,12 @@ def relative_address(q,y,z):
 
 def extension_consumer(q,p):
     validate_quotient(q);g=check_field(p)
-    if (p-1)%q.order:raise ValueError("field lacks original quotient root")
+    z,ni,R=root_receipt(p,g,q.order)
     Q,K=q.q,len(q.chars)
     if not 1<=K<=65535:raise ValueError("consumer dispatch bound")
-    cyclic=q.kind=="cyclic";z=pow(g,(p-1)//q.order,p);R=1<<32
-    roots=readonly(np.array([pow(z,j,p)*(R%p)%p for j in range(q.order)],dtype=np.uint32))
-    meta=[p,-pow(p,-1,R)%R,q.order,int(cyclic),1 if cyclic else q.lattice[0]]
+    cyclic=q.kind=="cyclic"
+    roots=readonly(np.array([pow(z,j,p)*R%p for j in range(q.order)],dtype=np.uint32))
+    meta=[p,ni,q.order,int(cyclic),1 if cyclic else q.lattice[0]]
     if cyclic:meta.extend(q.chars)
     else:meta.extend(v for row in q.chars for v in row)
     return Op("extension_consume",K,(Q,K,1,0),roots,readonly(np.array(meta,dtype=np.uint32)))
@@ -100,6 +101,7 @@ def extension_consumer(q,p):
 def compile_extension(q,p,workspace_limit=256<<20,*,chunk=256):
     if not isinstance(chunk,int) or not 64<=chunk<=4096 or chunk%64:raise ValueError("bounded chunk")
     validate_quotient(q);Q,S,K=q.q,q.s,len(q.chars);parts=(S+chunk-1)//chunk
+    extension_receipt(Q,S,parts,chunk,q.order)
     if Q*parts>65535:raise ValueError("dispatch bound")
     consumer=extension_consumer(q,p)
     cyclic=q.kind=="cyclic"
