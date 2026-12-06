@@ -8,7 +8,7 @@ from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
 from gpu_dashi_descriptor_admission import spans as descriptor_spans, fp_spans, admit as admit_descriptors
 from gpu_dashi_producer_admission import check_flow
 from gpu_dashi_prefix_receipts import Prefix,PrefixTransaction,shader_effects
-from gpu_dashi_metadata_admission import check_metadata
+from gpu_dashi_metadata_admission import check_metadata,check_fp_metadata
 import ctypes
 import time
 import numpy as np
@@ -239,7 +239,7 @@ class ResidentFourier:
         # recording or submitting metadata transfers. Cache per immutable table.
         seen_metadata=set()
         self.metadata_content_coverage=tuple(
-            (op.kind,check_metadata(op,seen_metadata) if p.dtype==np.dtype("uint32") else False)
+            (op.kind,check_metadata(op,seen_metadata) if p.dtype==np.dtype("uint32") else check_fp_metadata(op,p.dtype,seen_metadata))
             for op in p.ops)
         if not p.ops:
             self.final=0; self.compute=None
