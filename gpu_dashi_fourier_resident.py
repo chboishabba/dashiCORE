@@ -5,6 +5,7 @@ use of handles while this object executes. Fence success precedes reuse.
 """
 from pathlib import Path
 from gpu_dashi_fourier_plan import dispatch_groups, FUSED_TILE
+from gpu_dashi_descriptor_admission import spans as descriptor_spans, admit as admit_descriptors
 import ctypes
 import time
 import numpy as np
@@ -244,6 +245,7 @@ class ResidentFourier:
                 _write_buffer(d,src[1],a);self._copy(upload,src[0],dst[0],a.nbytes)
                 metadata[key]=(dst[0],a.nbytes)
             return metadata[key]
+        self.descriptor_span_coverage=[]
         for i,(op,ds) in enumerate(zip(p.ops,sets)):
             a=table(op.table);b=table(op.phase) if op.phase is not None else a
             src,dst,aux=routes[i]
@@ -253,6 +255,9 @@ class ResidentFourier:
                 if (i,j) in self._device_bindings:
                     owner,index,nbytes=self._device_bindings[i,j]
                     infos[j]=(owner.buffers[index][0],nbytes)
+            required=descriptor_spans(op.kind,op.params,op.n,op.table,op.phase) if p.dtype==np.dtype("uint32") else None
+            covered=admit_descriptors(op.kind,infos,required,props.maxStorageBufferRange)
+            self.descriptor_span_coverage.append((op.kind,covered))
             writes=[vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 dstSet=ds,dstBinding=j,descriptorCount=1,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=buf,offset=0,range=n)]) for j,(buf,n) in enumerate(infos)]
