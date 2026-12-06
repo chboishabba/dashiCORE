@@ -74,6 +74,7 @@ class VulkanHandles:
         if not self.owns_device and self.owns_instance:
             raise ValueError("borrowed device cannot own its instance")
         self._raw_address=raw_device_address(vk,self.device)
+        self._ownership=(self.owns_device,self.owns_instance)
         self._raw_owner=object()
         RAW_DEVICES.claim(self._raw_address,self._raw_owner)
 
@@ -87,6 +88,8 @@ class VulkanHandles:
         raise TypeError("VulkanHandles cannot be serialized")
 
     def validate_owner(self):
+        if (self.owns_device,self.owns_instance)!=self._ownership:
+            raise RuntimeError("raw device ownership flags changed")
         if raw_device_address(vk,self.device)!=self._raw_address:
             raise RuntimeError("raw device changed under wrapper")
         RAW_DEVICES.validate(self._raw_address,self._raw_owner)
