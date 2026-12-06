@@ -25,6 +25,18 @@ def extents(geometry,modulus):
     if modulus:return geometry.size,geometry.q
     return (3**geometry.depth+1)//2,9*geometry.q
 
+def compile_cache_owner(geometry,modulus,capacity):
+    """Original retained coarse edit allocation, before Vulkan construction."""
+    need(type(capacity) is int and 1<=capacity<=65535,"edit capacity")
+    fine_words,size=extents(geometry,modulus)
+    if modulus:
+        from gpu_dashi_ntt import check_field
+        check_field(modulus)
+    op=Op("fibre_edit_both",size,(size,capacity,modulus,fine_words),
+          readonly(np.array([0],dtype=np.uint32)))
+    return NativePlan(size+2+4*capacity,np.dtype("uint32"),False,(op,),
+                      "resident-fibre-edit",output_n=size,cache_geometry=geometry)
+
 def compile_cached_tensor(f,indices):
     validate_fibre(f)
     ks=tuple(indices)
