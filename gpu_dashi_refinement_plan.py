@@ -9,7 +9,7 @@ from gpu_dashi_extension_fibre import quotient_address,relative_address,validate
 from gpu_dashi_ntt import check_field
 
 def _table(x):return readonly(np.array(x,dtype=np.uint32))
-from gpu_dashi_refinement_layout import child_layout
+from gpu_dashi_refinement_layout import child_layout,validate_refinement_graph
 
 def refinement_plan(old,new,p,chunk=256):
     from gpu_dashi_fourier_word_admission import extension_receipt
@@ -48,4 +48,6 @@ def refinement_plan(old,new,p,chunk=256):
     a=Op(kind,len(active)*parts*lanes,(len(active),Q,S,parts),_table(layout),lut)
     b=Op("refine_finish",Q*lanes,(Q,parts,lanes,p),_table(finish))
     # input descriptor is borrowed; local scratch only stores partial sums.
-    return NativePlan(1,np.dtype("uint32"),False,(a,b),"device-refine",output_n=Q*lanes)
+    plan=NativePlan(1,np.dtype("uint32"),False,(a,b),"device-refine",output_n=Q*lanes)
+    validate_refinement_graph(plan)
+    return plan
