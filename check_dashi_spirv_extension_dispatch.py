@@ -125,6 +125,48 @@ def ntt(load,rng):
         check(got,[(v[i]+(v[i+n] if i<n-1 else 0))%p for i in range(n)],"fold");cases+=1
     return cases
 
+def crt(load,rng):
+    """Actual compiled signed and grouped CRT, including refusal bits."""
+    signed=load("dual_crt_signed",{0:1,1:4,2:1},False)
+    group=load("dual_crt_group",{0:1,1:4,2:1},False)
+    p0,p1=FIELDS[:2];M=p0*p1;H=1<<45
+    def split(x):return [x&MASK,(x>>32)&MASK]
+    meta=[-pow(p1,-1,R)%R,pow(p0,-1,p1)*(R%p1)%p1]+split(M)+split(M//2)
+    cases=0
+    for n in (2,64,66,128):
+        active=n-1
+        for negative in (False,True):
+            data=[rng.randrange(-H,H+1) if negative else rng.randrange(H+1) for _ in range(active)]+[0]
+            data[0]=-H if negative else H
+            src=[x%p0 for x in data]+[x%p1 for x in data]
+            for bad in ("none","canonical","padding","bound"):
+                raw=src.copy()
+                if bad=="canonical":raw[0]=p0
+                if bad=="padding":raw[n-1]=1
+                if bad=="bound":raw[0]=(H+1)%p0;raw[n]=(H+1)%p1
+                def lift(i,centered):
+                    a,b=raw[i],raw[n+i]
+                    if a>=p0 or b>=p1:return 0,1
+                    if i>=active:return 0,2 if a or b else 0
+                    z=a+p0*((b-a)*pow(p0,-1,p1)%p1)
+                    if centered and z>M//2:z-=M
+                    if abs(z)>H:
+                        return (z if centered else 0),4
+                    return z,0
+                want=[]
+                for i in range(n):
+                    z,flag=lift(i,True)
+                    want.append(split(z)+[flag,0])
+                check(signed.dispatch({0:raw,1:[[0]*4 for _ in range(n)],2:meta},1,
+                    [n,active,*split(H)],ceil(n,64)),want,"centered CRT "+bad);cases+=1
+                want=[]
+                for i in range(0,n,2):
+                    a,fa=lift(i,False);b,fb=lift(i+1,False);z=a+(b<<16)
+                    want.append([z&MASK,(z>>32)&MASK,z>>64,fa|fb])
+                check(group.dispatch({0:raw,1:[[0]*4 for _ in range(n//2)],2:meta},1,
+                    [n,active,*split(H)],ceil(n//2,64)),want,"grouped CRT "+bad);cases+=1
+    return cases
+
 def carry(load,rng):
     init=load("carry_init_status",{0:4,1:4},False,push_words=1)
     scan=load("carry_scan_status",{0:4,1:4},False,push_words=2)
@@ -181,6 +223,6 @@ def main():
             print(json.dumps({"shader":kind,"source_sha256":hashlib.sha256(src.read_bytes()).hexdigest(),
                 "binary_sha256":hashlib.sha256(spv.read_bytes()).hexdigest(),"physical_execution":False}),flush=True)
             return m
-        for name,fn in (("extension",extension),("ntt",ntt),("carry",carry)):
+        for name,fn in (("extension",extension),("ntt",ntt),("crt",crt),("carry",carry)):
             print(json.dumps({"family":name,"dispatch_cases":fn(load,rng),"status":"PASS","physical_execution":False}),flush=True)
 if __name__=="__main__":main()
