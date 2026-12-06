@@ -1,7 +1,7 @@
 """Strict matched conventional FFT benchmark, same shared physical device.
 
 Run local only. Host preparation, GPU submit-to-fence and transfers separately.
-FP64 admission is explicit in binding v3; no physical acceptance implied.
+FP64 and shared-generation admission require binding v4; no physical acceptance implied.
 """
 import argparse,json,time,sys
 from pathlib import Path
@@ -57,7 +57,7 @@ def main():
                     _,u2=ms(v._upload,arr,vp);_,t2=ms(v._run_vkfft,vp,inverse=inv)
                     got2,r2=ms(v._download,vp,arr.shape,arr.dtype)
                 except BaseException:
-                    v._strict_poisoned=True;raise
+                    v._poison_strict();raise
                 e=compare(p,x,got);e2=compare(p,x,got2.ravel())
                 if rep:
                     dt.append(t);vt.append(t2);du.append(u);vu.append(u2);dd.append(r);vd.append(r2)
