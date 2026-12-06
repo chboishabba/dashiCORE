@@ -5,7 +5,7 @@ residues in Fp[omega]/(omega**2+omega+1), interleaved as uint32 words.
 Original Paper10 axis order is preserved (no cyclic digit reversal).
 """
 import numpy as np
-from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,readonly,tiled_geometry,fuse_global
+from gpu_dashi_fourier_plan import NativePlan,Op,MAX_N,readonly,tiled_geometry,fuse_global,dispatch_groups
 from gpu_dashi_ntt import check_field
 
 PAPER9=(998244353,1004535809)
@@ -30,7 +30,9 @@ def compile_tensor(depth,p,inverse=False,workspace_limit=256<<20,*,fuse=True):
             nn,s,r,_=op.params;m=s//r;packed=r-1;flags=1
         flags|=(1024 if inverse else 0)|(512 if inverse and i==len(groups)-1 else 0)
         node=Op("eisenstein_tiled",2*n,(n,m,packed,flags),meta,meta)
-        tiled_geometry(node);ops.append(node)
+        tiled_geometry(node)
+        if dispatch_groups(node)>65535:raise ValueError("tensor dispatch bound; use admitted fusion")
+        ops.append(node)
     out=NativePlan(2*n,dtype,inverse,tuple(ops),"eisenstein-tensor",p)
     if 3*out.capacity*4+2*out.metadata_bytes>workspace_limit:raise ValueError("tensor workspace limit")
     return out
