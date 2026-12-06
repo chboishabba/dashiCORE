@@ -18,6 +18,11 @@ UNDEF=_Undefined()
 def defined(x):
     return x is not UNDEF and (not isinstance(x,list) or all(map(defined,x)))
 
+def same_shape(a,b):
+    if isinstance(a,list) or isinstance(b,list):
+        return isinstance(a,list) and isinstance(b,list) and len(a)==len(b) and all(same_shape(x,y) for x,y in zip(a,b))
+    return True
+
 def leaf_paths(x,path):
     if isinstance(x,list):
         for i,v in enumerate(x):yield from leaf_paths(v,path+(i,))
@@ -95,6 +100,7 @@ class Pointer:
             x=x[i];i=j
         need(isinstance(x,list) and 0<=i<len(x),"store bounds")
         need(defined(value),"store undefined word")
+        need(same_shape(x[i],value),"store shape mismatch")
         if self.tracker:self.tracker.access(self.kind,self.key,self.path,value,True)
         x[i]=deepcopy(value)
 
