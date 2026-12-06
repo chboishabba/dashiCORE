@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import time
 from gpu_dashi_resident_generation import ResidentGeneration
+from gpu_dashi_prefix_receipts import PrefixTransaction
 
 def load():
     path=Path(__file__).resolve().parent/"gpu_dashi_fourier_resident.py"
@@ -19,7 +20,7 @@ def load():
     vk=SimpleNamespace(VK_SUCCESS=0,VK_TRUE=1,VK_STRUCTURE_TYPE_SUBMIT_INFO=1,
         VkSubmitInfo=lambda **kw:kw,vkResetFences=lambda *a:0,
         vkQueueSubmit=lambda *a:0,vkWaitForFences=lambda *a:0)
-    env={"time":time,"vk":vk}
+    env={"time":time,"vk":vk,"PrefixTransaction":PrefixTransaction}
     exec(compile(ast.Module(body=[cls],type_ignores=[]),str(path),"exec"),env)
     return env["ResidentFourier"],vk
 
@@ -33,6 +34,7 @@ def main():
     def obj(*owners, generation=None):
         o=cls()
         o._device_owners=list(owners);o._device_user=None;o._leased_owners=[]
+        o._prefix_commands={1:()};o._prefix_transaction=None
         o._pending=o._poisoned=o._closed=o._batch=o._borrowed=False
         gen=owners[0].h.resident_generation if owners else (generation or ResidentGeneration())
         o._cleanup=[];o._borrowers=0;o.d=o.fence=object();o.h=SimpleNamespace(queue=object(),resident_generation=gen,validate_owner=gen.available)
