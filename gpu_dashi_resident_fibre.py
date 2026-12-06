@@ -62,10 +62,12 @@ class ResidentFibreCache:
             r._barrier(r.edit_cmd,tr|cs,tr,rr|tw|sr|sw,tw)
             vk.vkCmdCopyBuffer(r.edit_cmd,r.io[0],r.buffers[0][0],1,[vk.VkBufferCopy(srcOffset=0,dstOffset=4*size,size=4*(2+4*cap))])
             r._barrier(r.edit_cmd,tr,cs,tw,sr|sw);vk.vkEndCommandBuffer(r.edit_cmd)
+            r._record_prefix_effects(r.edit_cmd,((r._prefixes[0],"extend",size,size+2+4*cap),))
             r.read_cmd=r._command();r._begin(r.read_cmd)
             r._barrier(r.read_cmd,tr|cs,tr,rr|tw|sw,rr|tw)
             r._copy(r.read_cmd,r.buffers[0][0],r.io[0],4*size)
             r._barrier(r.read_cmd,tr,vk.VK_PIPELINE_STAGE_HOST_BIT,tw,vk.VK_ACCESS_HOST_READ_BIT);vk.vkEndCommandBuffer(r.read_cmd)
+            r._record_prefix_effects(r.read_cmd,((r._prefixes[0],"read",0,size),))
         except BaseException:
             if not r._pending:r.close()
             else:self._uncertain.append(r)
