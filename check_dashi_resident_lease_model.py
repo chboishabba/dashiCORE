@@ -7,6 +7,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 import time
+from gpu_dashi_resident_generation import ResidentGeneration
 
 def load():
     path=Path(__file__).resolve().parent/"gpu_dashi_fourier_resident.py"
@@ -29,11 +30,13 @@ def refused(f):
 
 def main():
     cls,vk=load()
-    def obj(*owners):
+    def obj(*owners, generation=None):
         o=cls()
         o._device_owners=list(owners);o._device_user=None;o._leased_owners=[]
         o._pending=o._poisoned=o._closed=o._batch=o._borrowed=False
-        o._cleanup=[];o._borrowers=0;o.d=o.fence=object();o.h=SimpleNamespace(queue=object())
+        gen=owners[0].h.resident_generation if owners else (generation or ResidentGeneration())
+        o._cleanup=[];o._borrowers=0;o.d=o.fence=object();o.h=SimpleNamespace(queue=object(),resident_generation=gen)
+        o._generation_receipt=gen.admit()
         for owner in owners:owner._borrowers+=1
         return o
     base=obj();middle=obj(base);top=obj(middle,base);sibling=obj(base)
@@ -61,6 +64,8 @@ def main():
                 owner._enqueue([1]);refused(owner._retire)
             else:refused(lambda:owner._enqueue([1]))
             assert owner._pending and owner._poisoned and base._device_user is owner
+            refused(base.h.resident_generation.may_close)
+            refused(lambda:obj(generation=base.h.resident_generation))
             refused(lambda:base._enqueue([1]))
             refused(lambda:peer._enqueue([1]))
             refused(base.close);refused(owner.close)
