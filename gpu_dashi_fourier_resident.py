@@ -22,6 +22,8 @@ class ResidentFourier:
         if vk is None: raise RuntimeError("Vulkan unavailable")
         if plan.dtype==np.dtype("complex128") and not handles.shader_float64_enabled:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
+        from gpu_dashi_audio_projection import validate_audio_plan
+        validate_audio_plan(plan)
         check_tensor_request(plan)
         handles.validate_owner()
         self.h=handles;self.p=plan;self.d=handles.device
@@ -195,6 +197,8 @@ class ResidentFourier:
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
+        if any(op.kind=="audio_project" for op in p.ops) and props.maxComputeSharedMemorySize<64*p.dtype.itemsize:
+            raise ValueError("audio projection LDS limit")
         if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta","spectral_successor") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
         if any(op.kind in ("fibre_project","refine_tensor_project") for op in p.ops) and props.maxComputeSharedMemorySize<2304:

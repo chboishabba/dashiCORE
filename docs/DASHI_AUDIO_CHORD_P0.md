@@ -315,3 +315,28 @@ At N=16384 and two 45-note dictionaries, transfer target is 90
 projections plus ONE shared energy scalar vs 8193 magnitude bins,
 90.03x fewer equal-width values (not a measured throughput increase).
 Actual GPU producer, precision bounds and device-resident fusion unpaid.
+
+## P6. Actual resident packed-real projection graph
+
+[Audio plan](../gpu_dashi_audio_projection.py) appends two real-audio
+stages to the existing smooth half-length forward CT plan. The first
+[unpacks and takes magnitudes](../gpu_shaders/dashi_fft_audio_magnitude.comp)
+on device; the second [projects pairs of rows](../gpu_shaders/dashi_fft_audio_project.comp)
+with 64-lane reductions, computing one shared energy scalar in its
+designated lane. Padding lane is canonical zero. No intermediate
+host spectrum or second FFT, no alternative device manager. 90
+dictionary rows => 46 complex results = 92 scalar slots (91 useful);
+8193/92 = 89.05x physical equal-width readback reduction. Input
+PCM windowing/packing remains on host, projection weights resident;
+dense projection repeats magnitude reads per pair, so runtime and
+memory benefit must be measured rather than assumed. FP32/FP64
+explicit; same dictionary effective precision required for consumer.
+No automatic normalization of caller rows, exact metadata receipt
+binds serialized weights (not an authenticated physical model).
+Original descriptor spans, initialized producer prefix, shader build
+identity, generation lease, barriers and retirement retained. Audio
+graph shape, direction, root chart, row normalization, zero energy/
+padding weights and LDS limits admitted; no CPU FFT fallback.
+Current wrapper supplies actual resident statistics; downstream Rust
+projected receiver remains the owner, cross-process transport still
+needs integration. No GPU/GLSL execution or performance claim.

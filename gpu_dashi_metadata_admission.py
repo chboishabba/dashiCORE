@@ -352,6 +352,21 @@ def check_fp_metadata(op,dtype,seen):
             array(m,dtype);finite(m);need(len(m)==op.n,"affine phase extent")
         return True
     a,b,c,d=map(int,op.params)
+    if k=="audio_magnitude":
+        array(t,dtype);finite(t)
+        want=phase_table(2*a,-1,dtype)[:b].copy();want[0]=1;want[-1]=-1
+        need(b==a+1 and np.array_equal(t,want),"audio real phase chart")
+        return True
+    if k=="audio_project":
+        array(t,dtype);finite(t)
+        need(len(t)==a*c and c==(b+2)//2,"audio projection metadata extent")
+        w=t.reshape(c,a)
+        for j in range(2*c):
+            v=w[j//2].imag if j%2 else w[j//2].real
+            need(np.all(v>=0),"negative audio dictionary weight")
+            if j>=b:need(np.all(v==0),"nonzero energy/padding weight")
+            else:need(np.isclose(np.sum(v.astype(np.float64)**2),1.,rtol=2e-6 if dtype.itemsize==8 else 1e-12,atol=0.),"audio dictionary norm")
+        return True
     if k=="selected":
         roots(d);array(m,np.dtype("uint32"))
         need(2<=b<=16 and c in (0,1) and len(m)==2*a*b and
