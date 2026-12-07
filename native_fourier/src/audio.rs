@@ -25,7 +25,15 @@ pub struct Fit {
 impl HarmonicReceiver {
     /// Caller supplies window/tuning/instrument matched magnitude columns.
     /// Columns are normalized here; returned amplitudes are in that basis.
-    pub fn new(notes: Vec<u8>, mut columns: Vec<Vec<f64>>) -> Result<Self, &'static str> {
+    pub fn new(notes: Vec<u8>, columns: Vec<Vec<f64>>) -> Result<Self, &'static str> {
+        Self::construct(notes,columns,false)
+    }
+    /// Reuse an exact exported normalized dictionary, without rescaling.
+    pub fn from_normalized(notes:Vec<u8>,columns:Vec<Vec<f64>>)->Result<Self,&'static str>{
+        Self::construct(notes,columns,true)
+    }
+    pub fn normalized_columns(&self)->&[Vec<f64>]{&self.columns}
+    fn construct(notes:Vec<u8>, mut columns:Vec<Vec<f64>>, normalized:bool)->Result<Self,&'static str>{
         let n=notes.len();
         if n==0 || n>128 || n!=columns.len() || notes.iter().any(|&p| p>127)
             || notes.windows(2).any(|w| w[0]>=w[1]) {return Err("invalid note axis");}
@@ -36,7 +44,9 @@ impl HarmonicReceiver {
             if c.len()!=bins || c.iter().any(|v| !v.is_finite() || *v<0.0) {return Err("invalid column");}
             let norm=c.iter().map(|v|v*v).sum::<f64>().sqrt();
             if !norm.is_finite() || norm<=0.0 {return Err("invalid column norm");}
-            for v in c {*v/=norm;}
+            if normalized {
+                if (norm-1.).abs()>1e-12{return Err("dictionary not normalized");}
+            }else{for v in c {*v/=norm;}}
         }
         let gram=columns.iter().map(|a|columns.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect();
         let mass=columns.iter().map(|c|c.iter().sum()).collect();

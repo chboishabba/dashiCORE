@@ -6,7 +6,7 @@ Input is already windowed real PCM; no capture permission is acquired.
 """
 import hashlib
 import numpy as np
-from gpu_dashi_fourier_plan import NativePlan,Op,readonly,compile_plan,phase_table
+from gpu_dashi_fourier_plan import NativePlan,Op,readonly,compile_plan,phase_table,smooth
 
 def _need(ok,msg):
     if not ok:raise ValueError(msg)
@@ -30,6 +30,7 @@ def compile_audio_projection(n,dtype,schedule,columns,workspace_limit=256<<20):
     for j,row in enumerate(a):
         if j%2:w[j//2].imag=row
         else:w[j//2].real=row
+    _need(smooth(n//2),"audio packed plan requires smooth half length")
     base=compile_plan(n//2,False,dtype,schedule,workspace_limit)
     _need(base.algorithm=="mixed-radix","audio packed plan requires smooth half length")
     roots=phase_table(n,-1,dtype)[:bins].copy()
@@ -57,11 +58,23 @@ def validate_audio_plan(p):
     _need(all(op.kind in ("first","stage","butterfly","fused","tiled") and op.n==p.n
               for op in p.ops[:-2]),"audio graph Fourier prefix")
     _need(bool(p.ops[:-2]) or p.n==1,"missing packed FFT prefix")
-    for op in p.ops[:-2]:
+    span=1
+    for i,op in enumerate(p.ops[:-2]):
+        n,s,r,flags=map(int,op.params)
+        _need(n==p.n,"audio stage carrier")
+        if op.kind in ("fused","tiled"):
+            count=flags&7
+            _need(1<=count<=4 and s==span and bool(flags&256)==(i==0),"audio fused prefix order")
+            for j in range(count):span*=1+((r>>(4*j))&15)
+        else:
+            _need((op.kind=="first")== (i==0) and s==span*r and 2<=r<=16,"audio stage prefix order")
+            span=s
+        _need(span<=p.n and p.n%span==0,"audio stage span")
         _need(np.array_equal(op.table,phase_table(p.n,-1,p.dtype)),"audio forward root chart")
         flags=op.params[3]
         _need(not(flags & (512|2048|4096|8192)) if op.kind in ("fused","tiled") else not(flags&1),
               "audio forward-only stage")
+    _need(span==p.n,"incomplete audio Fourier prefix")
     seen=set()
     for op in (a,b):
         fp_spans(op.kind,op.params,op.n,op.table,op.phase,p.dtype.itemsize//4)

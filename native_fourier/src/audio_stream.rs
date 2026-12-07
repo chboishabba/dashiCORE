@@ -146,6 +146,7 @@ impl<B:MagnitudeBackend> AcousticStream<B>{
         }
         Ok(Self{backend,receivers,pcm,sweeps,bass_fraction})
     }
+    pub fn receivers(&self)->&[HarmonicReceiver]{&self.receivers}
     pub fn backend_identity(&self)->&'static str{self.backend.identity()}
     pub fn next_sample(&self)->u64{self.pcm.next_sample()}
     pub fn reset(&mut self,start:u64){self.pcm.reset(start);}
