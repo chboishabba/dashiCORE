@@ -9,7 +9,7 @@ layout(std430,set=0,binding=3) readonly buffer Decode { uint lut[]; };
 layout(push_constant) uniform Params { uint wordsN; uint blocks; uint count; uint reserved; } p;
 shared ivec2 sums[64];
 int signedSum(uint s,uint pos,uint mask){
- uint active=s&mask;return 2*bitCount(active&pos)-bitCount(active);
+ uint selectedSupport=s&mask;return 2*bitCount(selectedSupport&pos)-bitCount(selectedSupport);
 }
 uint phase(uint j,uint k){
  uint v=0u;

@@ -8,8 +8,8 @@ layout(std430,set=0,binding=2) readonly buffer Masks { uvec2 masks[]; };
 layout(push_constant) uniform Params { uint wordsN; uint n; uint count; uint reserved; } p;
 shared ivec2 sum[64];
 int signedSum(uint s,uint positive,uint mask){
- uint active=s&mask;
- return 2*bitCount(active&positive)-bitCount(active);
+ uint selectedSupport=s&mask;
+ return 2*bitCount(selectedSupport&positive)-bitCount(selectedSupport);
 }
 void main(){
  uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;

@@ -9,8 +9,8 @@ layout(std430,set=0,binding=3) readonly buffer Decode { uint decodeTable[]; };
 layout(push_constant) uniform Params { uint wordsN; uint n; uint count; uint reserved; } p;
 shared ivec2 sum[64];
 int signedSum(uint s,uint positive,uint mask){
- uint active=s&mask;
- return 2*bitCount(active&positive)-bitCount(active);
+ uint selectedSupport=s&mask;
+ return 2*bitCount(selectedSupport&positive)-bitCount(selectedSupport);
 }
 uvec2 unpack20(uint v){
  uint s=0u,pos=0u;

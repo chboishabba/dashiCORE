@@ -670,3 +670,29 @@ against independent reference; not physical error certificates.
 Near ties may conservatively fail the reference test; no fallback,
 no recovery on uncertainty. Separate strict VkFFT gate remains
 unchanged. Harness source-written, not compiled or GPU-executed.
+
+## P9.3 Local compiled acceptance and residual build cut
+
+User-provided local receipt, pinned dashiCORE 8ab698030d30c6bef55c63131500c2c4a668d809:
+native_fourier cargo test 29/29 (0.70 s); release bins build PASS
+(3.27 s); actual audio_projected native_host revision PASS, including
+disjoint projection revision refusal; shader build stub positive 11,
+refusals 11; audio host graph 70 dense plans/410 refusals, 40 sparse
+plans/120 refusals, 160 nested queries. Zero GPU execution.
+Broad glslc -O0 and spirv-val sweep: 148 successful shaders, three
+legacy integer Eisenstein shaders failed with reserved identifier
+active. This tranche renames that local identifier only in
+geometric_eisenstein, packed_eisenstein and rank20_eisenstein; no
+change to arithmetic, masks, phase conventions, or ABI. No shadow
+copies at spv/comp for these three in the pinned tree.
+[Real compiler gate](../check_dashi_shader_native.py) now calls the
+actual content-bound build owner for all 68 registered precision
+variants (13 FP kinds x2, 42 integer kinds), with target, defines,
+source and tool receipts, fresh cache by default, no Vulkan import.
+The broad file sweep is not a substitute for explicit FP64 variants.
+New shader sources and actual gate still require local execution.
+Host acceptance is paid for the pinned earlier revision only; no
+physical audio benchmark or directed-rounded calibration receipt.
+X369 lease/checkpoint state stays independent; no reset, CI or GPU
+dispatch requested here. Formal lane requires separate Mathlib
+project; see dashi_agda acoustic roadmap.
