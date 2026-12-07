@@ -532,3 +532,17 @@ and same-dictionary provenance. No live microphone calibration,
 GPU execution, or real corpus claim. Runtime integration still
 requires a callback to the existing Rust executable (not a Python
 NNLS or chord implementation).
+
+### P8.2 Persistent native revision protocol
+
+The existing projected Rust CLI dense mode still requires strictly
+increasing timestamps. Bounded mode explicitly admits equal-timestamp
+revisions, intersects their projection/energy bands and refuses
+disjoint or backward revisions. The driver finishes one frame before
+starting another. RustBoundedFitProcess uses one native process and
+exact exported dictionary identity, bounded POSIX nonblocking pipes,
+a 90-second maximum per request, finite reply size, and explicit
+failure/close; no reloading the dictionary on each refinement.
+It has no GPU ownership. Caller must preserve the local dictionary
+file during process startup and supply actual calibrated error bounds.
+No device dispatch or native compilation executed here.

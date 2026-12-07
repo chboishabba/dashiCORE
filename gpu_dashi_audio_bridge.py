@@ -83,3 +83,58 @@ class RustSparseAudioProjection:
         raw=bounded_frame_bytes(end,h,t,e,energy);self.last=end
         return raw,ms
     def close(self):self.owner.close()
+
+class RustBoundedFitProcess:
+    """One persistent native fit process, bounded nonblocking POSIX transport.
+    It owns no Vulkan resources. Errors terminate this fit stream rather than
+    retry a different dictionary or silently emit a different result.
+    """
+    def __init__(self,binary,dictionary,chart,timeout=90):
+        import os,subprocess
+        rate,n,rows,digest=load_dictionary(dictionary)
+        if chart.dtype!=np.dtype("complex128") or chart.bins!=n//2+1 or chart.rows!=90 or hashlib.sha256(rows.tobytes()).hexdigest()!=chart.digest:
+            raise ValueError("native bounded dictionary mismatch")
+        if not 0<timeout<=90:raise ValueError("bounded native timeout")
+        self.timeout=timeout;self.dictionary_sha256=digest;self.rate=rate;self.n=n
+        self.proc=subprocess.Popen([str(binary),"fit-bounded",str(dictionary)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0)
+        self.buf=bytearray();self.failed=False
+        os.set_blocking(self.proc.stdin.fileno(),False);os.set_blocking(self.proc.stdout.fileno(),False)
+    def __call__(self,raw):
+        import os,select,time,json
+        if self.failed or self.proc.poll() is not None or len(raw)!=8+182*8:
+            raise RuntimeError("native fit stream unavailable or malformed record")
+        deadline=time.monotonic()+self.timeout
+        def remaining():
+            t=deadline-time.monotonic()
+            if t<=0:raise TimeoutError("native fit deadline")
+            return t
+        try:
+            fd=self.proc.stdin.fileno();v=memoryview(raw)
+            while v:
+                if not select.select([], [fd], [], remaining())[1]:raise TimeoutError("native fit write")
+                try:n=os.write(fd,v)
+                except BlockingIOError:continue
+                if n<=0:raise RuntimeError("native fit write closed")
+                v=v[n:]
+            fd=self.proc.stdout.fileno()
+            while b"\n" not in self.buf:
+                if not select.select([fd], [], [], remaining())[0]:raise TimeoutError("native fit read")
+                try:b=os.read(fd,65536)
+                except BlockingIOError:continue
+                if not b:raise RuntimeError("native fit exited")
+                self.buf.extend(b)
+                if len(self.buf)>1_048_576:raise RuntimeError("native fit output budget")
+            line,_,tail=self.buf.partition(b"\n");self.buf=bytearray(tail)
+            value=json.loads(line)
+            if not isinstance(value,dict):raise RuntimeError("invalid native JSON")
+            return value
+        except BaseException:self.failed=True;raise
+    def close(self):
+        import subprocess
+        if not self.proc.stdin.closed:self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill();self.proc.wait(timeout=5)
+        finally:self.proc.stdout.close()
+        if self.proc.returncode!=0 and not self.failed:raise RuntimeError("native fit exit failure")

@@ -140,6 +140,7 @@ def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8)
     from gpu_dashi_audio_bridge import bounded_frame_bytes
     need(owner.chart.rows==90 and owner.chart.dtype==np.dtype("complex128"),"Rust two-family FP64 ABI")
     need(type(rounds) is int and 1<=rounds<=64 and type(batch_pairs) is int and 1<=batch_pairs<=45,"adaptive budget")
+    need(type(end) is int and 2*(owner.chart.bins-1)<=end<2**64,"audio frame timestamp")
     token,state,ms=owner.begin(frame);last=None
     try:
         for i in range(rounds):

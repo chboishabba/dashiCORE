@@ -39,14 +39,27 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     if f.read(&mut [0u8;1])?!=0{return Err("dictionary trailing bytes".into());}
     let mut input=io::stdin().lock();let mut out=io::BufWriter::new(io::stdout().lock());
     let mut last=None;
+    let mut previous:Option<(Vec<f64>,Vec<f64>,(f64,f64))>=None;
     loop{
         let mut ts=[0u8;8];if input.read(&mut ts[..1])?==0{break;}input.read_exact(&mut ts[1..])?;
         let end=u64::from_le_bytes(ts);
-        if end<n as u64||last.map_or(false,|x|end<=x){return Err("unordered projection frame".into());}last=Some(end);
+        if end<n as u64||last.map_or(false,|x|end<x||(!bounded&&end==x)){return Err("unordered projection frame".into());}
+        let revision=last==Some(end);last=Some(end);
         let mut z=Vec::with_capacity(ROWS);for _ in 0..ROWS{z.push(get_f64(&mut input)?);}
         if bounded{
             let mut hi=Vec::with_capacity(ROWS);for _ in 0..ROWS{hi.push(get_f64(&mut input)?);}
-            let energy=(get_f64(&mut input)?,get_f64(&mut input)?);
+            let mut energy=(get_f64(&mut input)?,get_f64(&mut input)?);
+            if z.iter().zip(&hi).any(|(&l,&u)|!l.is_finite()||!u.is_finite()||l<0.||l>u)||
+                !energy.0.is_finite()||!energy.1.is_finite()||energy.0<0.||energy.0>energy.1{
+                return Err("invalid projection revision".into());
+            }
+            if revision{
+                let (l,u,q)=previous.as_ref().ok_or("missing prior revision")?;
+                for j in 0..ROWS{z[j]=z[j].max(l[j]);hi[j]=hi[j].min(u[j]);}
+                energy=(energy.0.max(q.0),energy.1.min(q.1));
+                if z.iter().zip(&hi).any(|(l,u)|l>u)||energy.0>energy.1{return Err("disjoint projection revisions".into());}
+            }
+            previous=Some((z.clone(),hi.clone(),energy));
             let mut fits=Vec::new();
             for (j,r) in receivers.iter().enumerate(){
                 fits.push(r.fit_bounded(&z[j*NOTES..(j+1)*NOTES],&hi[j*NOTES..(j+1)*NOTES],energy,32,0.1)?);
