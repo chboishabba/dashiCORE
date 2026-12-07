@@ -274,3 +274,21 @@ NNLS, including duplicate columns; not Rust execution.
 Next: GPU packed-real lowering, actual device-resident projection,
 calibrated error bands, original NNLS chroma baseline reproduction,
 real corpus. No SOTA claim from these arithmetic checks.
+
+### P5.1 Controlled ternary power recovery
+
+For coherent stationary sources a,b and controlled rotation of a only,
+p_j=|b+a omega^j|^2=S+q omega^j+conj(q) omega^(-j), where
+S=|a|^2+|b|^2, q=a conj(b). The normalized C3 Fourier readback
+recovers S and q even though each reading is a real nonnegative power.
+The unordered source powers solve t^2-S t+|q|^2=0.
+Discriminant is (|a|^2-|b|^2)^2. Recover small root by product
+over large root to avoid cancellation. Equal powers are ill-conditioned,
+and the identities of the two roots are not recovered without an
+independent reference. Native audio_phase369::phase_power uses scaled
+floating arithmetic and refuses incompatible powers, but is NOT a
+calibrated interval solver. [Independent checker](../scripts/check_audio_phase_power.py)
+ran 10006 cases with maximum unordered power error 2.1073424560924536e-08.
+Checker blob 8aab14938bc2904221e7e8ac5bd986fe997d2698. No Rust/GPU
+execution. This is controlled active measurement, not passive
+microphone source identification.
