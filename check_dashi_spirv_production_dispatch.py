@@ -4,7 +4,7 @@ The actual validated shader bytes and actual constructor metadata are used.
 Independent direct finite sums, convolution and explicit coefficient lifts
 are the oracles. No Vulkan, CPU result substitution or physical claim.
 """
-import json,random,tempfile
+import argparse,json,random,tempfile,time
 from pathlib import Path
 import numpy as np
 from gpu_dashi_shader_build import build
@@ -96,11 +96,26 @@ def cyclic(a,b,p,n):
 def dft(a,p,w,ks):return [sum(int(x)*pow(w,j*k,p) for j,x in enumerate(a))%p for k in ks]
 
 def main():
+    ap=argparse.ArgumentParser()
+    mode=ap.add_mutually_exclusive_group()
+    mode.add_argument("--list-cases",action="store_true")
+    mode.add_argument("--case",type=int)
+    args=ap.parse_args()
+    if args.case is not None and args.case<0:ap.error("case index must be nonnegative")
     rng=random.Random(369);modules={};covered=set();cases=stages=0
+    manifest=[];current=None
+    def select(label):
+        nonlocal current
+        current=len(manifest);manifest.append(label)
+        chosen=not args.list_cases and (args.case is None or args.case==current)
+        if chosen:print(json.dumps(dict(event="case_start",case_index=current,label=label)),flush=True)
+        return chosen
     with tempfile.TemporaryDirectory(prefix="dashi-production-dispatch-") as tmp:
         def stage(op,src,extra=None):
             nonlocal stages
             k=op.kind;bindings,barrier=ABI[k]
+            started=time.monotonic()
+            print(json.dumps(dict(event="stage_start",case_index=current,kind=k,params=list(map(int,op.params)))),flush=True)
             if k not in modules:
                 code,receipt=build(k,"u32")
                 spv=Path(tmp)/(k+".spv");spv.write_bytes(code)
@@ -111,9 +126,13 @@ def main():
             values.update(extra or {})
             got=modules[k].dispatch({j:shaped(values[j],w) for j,w in bindings.items()},1,
                 list(map(int,op.params)),dispatch_groups(op),fuel=80000000)
-            covered.add(k);stages+=1;return flat(got)
+            covered.add(k);stages+=1
+            print(json.dumps(dict(event="stage_end",case_index=current,kind=k,seconds=time.monotonic()-started)),flush=True)
+            return flat(got)
         def run(plan,x,want):
             nonlocal cases
+            if not select(dict(algorithm=plan.algorithm,n=int(plan.n),inverse=bool(plan.inverse),
+                               kinds=[op.kind for op in plan.ops])):return
             admit_plan(plan)
             assert len(x)==plan.n
             for op in plan.ops:x=stage(op,x)
@@ -169,8 +188,9 @@ def main():
             if depth>2:
                 old=common_fibre(depth-2,[0]);new=common_fibre(depth-2,[1])
                 plan=refinement_plan(old,new,0,64);a,b=plan.ops
-                partial=stage(a,packed);got=stage(b,partial,{3:coarse(old)})
-                assert got==coarse(new);cases+=1
+                if select(dict(algorithm="retained_refinement",n=n,inverse=False,kinds=[a.kind,b.kind])):
+                    partial=stage(a,packed);got=stage(b,partial,{3:coarse(old)})
+                    assert got==coarse(new);cases+=1
             for p in PAPER9:
                 if depth<=4:
                     for iv in (False,True):
@@ -187,8 +207,23 @@ def main():
             # zero shift and flipped orientation: exact source relation.
             next_src=-prior;next_src[0]=1;next_src[-1]=-1
             run(compile_successor(depth,ks,3),flat(pred)+[2,0,1]+corrections+[0],tensor(next_src,ks))
+    expected=sorted(ABI)
+    manifest_kinds=sorted({k for entry in manifest for k in entry["kinds"]})
+    if args.list_cases:
+        print(json.dumps(dict(status="PRODUCTION_CASE_MANIFEST",manifest=manifest,
+            expected_kinds=expected,physical_execution=False)),flush=True)
+        return
+    if args.case is not None:
+        if args.case>=len(manifest) or cases!=1:raise RuntimeError(("missing requested case",args.case))
+        if sorted(covered)!=sorted(set(manifest[args.case]["kinds"])) or stages!=len(manifest[args.case]["kinds"]):
+            raise RuntimeError("incomplete selected-case dispatch")
+        print(json.dumps(dict(status="PASS_COMPILED_PRODUCTION_CASE",case_index=args.case,
+            manifest_cases=len(manifest),label=manifest[args.case],cases=cases,stages=stages,
+            kinds=sorted(covered),physical_execution=False)),flush=True)
+        return
     missing=set(ABI)-covered
-    if missing:raise RuntimeError(("unexercised production stage",sorted(missing)))
+    if missing or cases!=len(manifest) or manifest_kinds!=expected:
+        raise RuntimeError(("incomplete production dispatch",sorted(missing),cases,len(manifest)))
     print(json.dumps(dict(status="PASS_COMPILED_SELECTED_DISPATCH",cases=cases,stages=stages,
         kinds=sorted(covered),physical_execution=False)),flush=True)
 if __name__=="__main__":main()

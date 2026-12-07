@@ -45,8 +45,10 @@ def main():
                      for precision in (("f32","f64") if kind in FP else ("u32",)))
     if args.compiled:steps += [(name,[]) for name in (
         "check_dashi_spirv_geometry.py","check_dashi_spirv_dispatch.py",
-        "check_dashi_spirv_extension_dispatch.py","check_dashi_spirv_production_dispatch.py",
-        "check_dashi_spirv_sparse_dispatch.py")]
+        "check_dashi_spirv_extension_dispatch.py","check_dashi_spirv_sparse_dispatch.py")]
+    production="check_dashi_spirv_production_dispatch.py"
+    if args.compiled:steps.append((production,["--list-cases"]))
+    manifest=None;expected_kinds=set();accepted={}
     receipt={"schedule":"fixture" if args.fixture else "rust","compiled_requested":args.compiled,
              "physical_execution":False,"timeout_seconds":args.timeout,"steps":[]}
     def save():
@@ -55,6 +57,7 @@ def main():
     save()
     for name,argv in steps:
         suffix="-"+"-".join(argv[1::2]) if name=="check_dashi_shader_variant.py" else "-synthetic" if argv==["--synthetic-only"] else ""
+        if name==production:suffix="-manifest" if argv==["--list-cases"] else "-case-"+argv[1]
         log=out/(name+suffix+".log");start=time.monotonic()
         row={"script":name,"args":argv,"log":log.name,"status":"RUNNING"}
         receipt["steps"].append(row);save()
@@ -72,10 +75,46 @@ def main():
                     row["returncode"]=result.returncode
                     row["status"]="PASS_STEP" if result.returncode==0 else "FAIL"
                 except subprocess.TimeoutExpired:row["status"]="TIMEOUT"
+        if name==production and row["status"]=="PASS_STEP":
+            try:
+                last=json.loads(log.read_text().splitlines()[-1])
+                if last.get("physical_execution") is not False:raise ValueError("host-only receipt required")
+                if argv==["--list-cases"]:
+                    if last.get("status")!="PRODUCTION_CASE_MANIFEST":raise ValueError("missing production manifest")
+                    entries=last["manifest"];kinds=set(last["expected_kinds"])
+                    if not isinstance(entries,list) or not entries or not kinds:raise ValueError("empty production inventory")
+                    if any(not isinstance(e,dict) or not isinstance(e.get("kinds"),list)
+                           or not e["kinds"] or not set(e["kinds"])<=kinds for e in entries):
+                        raise ValueError("invalid case inventory")
+                    manifest=entries;expected_kinds=kinds
+                    receipt["production_manifest"]={"cases":len(manifest),"expected_kinds":sorted(expected_kinds)}
+                    steps.extend((production,["--case",str(i)]) for i in range(len(manifest)))
+                else:
+                    i=int(argv[1])
+                    if (manifest is None or i in accepted or last.get("status")!="PASS_COMPILED_PRODUCTION_CASE"
+                        or last.get("case_index")!=i or last.get("manifest_cases")!=len(manifest)
+                        or last.get("label")!=manifest[i] or last.get("cases")!=1
+                        or last.get("stages")!=len(manifest[i]["kinds"])
+                        or last.get("kinds")!=sorted(set(manifest[i]["kinds"]))):
+                        raise ValueError("incomplete or mismatched production case")
+                    accepted[i]=last
+                    row["production_case"]=last
+            except (ValueError,TypeError,KeyError,IndexError,OSError) as exc:
+                row["status"]="FAIL_RECEIPT";row["receipt_error"]=str(exc)
         row["seconds"]=time.monotonic()-start
         save()
         print(json.dumps(row),flush=True)
-    receipt["status"]="PASS_SELECTED_HOST_STEPS" if all(r["status"]=="PASS_STEP" for r in receipt["steps"]) else "INCOMPLETE_OR_FAILED"
+    production_ok=True
+    if args.compiled:
+        covered={k for case in accepted.values() for k in case["kinds"]}
+        missing_cases=sorted(set(range(len(manifest or [])))-set(accepted))
+        production_ok=(manifest is not None and not missing_cases and covered==expected_kinds)
+        receipt["production_dispatch"]={"status":"PASS" if production_ok else "INCOMPLETE_OR_FAILED",
+            "expected_cases":len(manifest or []),"accepted_cases":len(accepted),
+            "missing_cases":missing_cases,"stages":sum(c["stages"] for c in accepted.values()),
+            "covered_kinds":sorted(covered),"missing_kinds":sorted(expected_kinds-covered),
+            "physical_execution":False}
+    receipt["status"]="PASS_SELECTED_HOST_STEPS" if production_ok and all(r["status"]=="PASS_STEP" for r in receipt["steps"]) else "INCOMPLETE_OR_FAILED"
     save()
     return int(receipt["status"]!="PASS_SELECTED_HOST_STEPS")
 if __name__=="__main__":raise SystemExit(main())
