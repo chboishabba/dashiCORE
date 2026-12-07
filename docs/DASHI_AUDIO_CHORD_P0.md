@@ -630,3 +630,23 @@ Uniform and legacy width controls remain explicit. Default uniform,
 can outweigh sparse entry savings. Costed policy is opt-in until physical
 latency measurements justify a different default. All strategies retain
 the identical uncertainty and stop semantics.
+
+### P9.1 Independent execution
+
+[Shared-score and costed controls](../scripts/check_audio_costed.py):
+3000 boxes, 12000 sampled chord winner retentions, 204 template
+controls. Strict improvement in 2741 boxes, 302783 -> 67817 total
+distinct surviving masks. The separate run_music entry point uses
+both nominal harmonic families as competing dictionaries, ideal additive
+magnitude input from one known generating family, and the conditioned
+radius (not the Rust Gram-box intersection). All 12 cases resolve:
+legacy width batch8 63894 paired entries /193 queries; costed batch45
+charge256 64528 /62; uniform batch45 69168 /42. Initial query counted.
+At proxy charge256, aggregate cost 113302, 80400, 79920 respectively.
+No timing, held-out corpus or physical certainty. Uniform default
+is a conservative choice given these results; costed remains opt-in.
+[Strong objective control](../scripts/check_audio_p9_gap.py): 600
+enclosures against SciPy NNLS, 200 singular refusals, tighter than
+shifted dual gap in 97 cases. These are independent Python diagnostics.
+Executed blobs 8c32c9105eb248210cc6c4949e1f42de06366675 and
+e04bff6480253b325736a9fead5576ebed3da788.
