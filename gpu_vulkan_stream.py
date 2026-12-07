@@ -18,7 +18,7 @@ import numpy as np
 from gpu_common_methods import compile_shader, resolve_shader, resolve_spv
 from gpu_vulkan_dispatcher import (
     HOST_VISIBLE_COHERENT, VulkanDispatchConfig, create_vulkan_handles,
-    _create_buffer, _read_buffer, _write_buffer, _require_vk, vk,
+    _create_buffer, _read_buffer, _write_buffer, _require_vk, vk, setup_call, setup_span,
 )
 
 @dataclass(frozen=True)
@@ -63,7 +63,7 @@ def validate_plan(sizes, stages, uploads, downloads):
 
 class ResidentStream:
     def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None, shader_dir=None,
-                 queue_policy="auto", queue_family_index=None, fence_timeout_ns=None):
+                 queue_policy="auto", queue_family_index=None, fence_timeout_ns=None, setup_only=False):
         _require_vk()
         if type(max_allocation_bytes) is not int or max_allocation_bytes<=0:
             raise ValueError("explicit stream allocation budget")
@@ -71,6 +71,8 @@ class ResidentStream:
         if directory is not None and not directory.is_dir():raise ValueError("shader directory")
         if fence_timeout_ns is not None and (type(fence_timeout_ns) is not int or not 0<fence_timeout_ns<2**64-1):
             raise ValueError("explicit finite fence deadline")
+        if type(setup_only) is not bool:raise ValueError('explicit setup-only policy')
+        self.setup_only=setup_only
         self.fence_timeout_ns=fence_timeout_ns
         self.submission_state="idle"
         self.handles=create_vulkan_handles(VulkanDispatchConfig(device_index=device_index,memory_mode="device_local",
@@ -84,7 +86,7 @@ class ResidentStream:
         self.compiled=None
         try:
             self.compiled=tempfile.TemporaryDirectory(prefix="dashi-spv-stream-")
-            props=vk.vkGetPhysicalDeviceProperties(self.handles.physical_device)
+            props=setup_call('vkGetPhysicalDeviceProperties',vk.vkGetPhysicalDeviceProperties,self.handles.physical_device)
             if props.deviceType not in (vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU):
                 raise ValueError("physical GPU required; no software fallback")
             if vendor_id is not None and props.vendorID!=vendor_id:raise ValueError("registered GPU vendor mismatch")
@@ -98,7 +100,7 @@ class ResidentStream:
                 maxComputeWorkGroupCount=tuple(int(props.limits.maxComputeWorkGroupCount[i]) for i in range(3)))
             self.device_info=dict(vendor_id=int(props.vendorID),device_id=int(props.deviceID),
                 device_name=str(props.deviceName),device_type=int(props.deviceType))
-            families=vk.vkGetPhysicalDeviceQueueFamilyProperties(self.handles.physical_device)
+            families=setup_call('queue_inventory',vk.vkGetPhysicalDeviceQueueFamilyProperties,self.handles.physical_device)
             self.device_info.update(queue_policy=queue_policy,queue_family_index=self.handles.queue_family_index,
                 queue_index=0,queue_flags=int(families[self.handles.queue_family_index].queueFlags),
                 queue_families=[dict(index=i,flags=int(f.queueFlags),count=int(f.queueCount)) for i,f in enumerate(families)])
@@ -138,7 +140,8 @@ class ResidentStream:
         n=math.prod(shape)*dtype.itemsize
         if n>self.limits.maxStorageBufferRange:raise ValueError("storage buffer range")
         usage=vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT|vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT
-        b,m=self._allocate(n,vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,usage)
+        with setup_span('resident.buffer',name=name,bytes=n):
+            b,m=self._allocate(n,vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,usage)
         self.slots[name]=(b,m,shape,dtype,n)
 
     def _stage(self,name):
@@ -149,7 +152,7 @@ class ResidentStream:
         return self.staging[name]
 
     def _own(self,create,destroy,info):
-        v=create(self.device,info,None)
+        v=setup_call(getattr(create,'__name__','vkCreateObject'),create,self.device,info,None)
         self.destroy.append(lambda v=v:destroy(self.device,v,None))
         return v
 
@@ -168,7 +171,8 @@ class ResidentStream:
         private=Path(self.compiled.name)/(source_hash+".comp")
         spv=private.with_suffix(".spv")
         private.write_bytes(source_bytes)
-        compile_shader(private,spv);code=spv.read_bytes()
+        setup_call('shader.compile',compile_shader,private,spv,shader=stage.shader,source_sha256=source_hash)
+        code=spv.read_bytes()
         bindings=[vk.VkDescriptorSetLayoutBinding(binding=i,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptorCount=1,stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(len(stage.ports))]
         layout=self._own(vk.vkCreateDescriptorSetLayout,vk.vkDestroyDescriptorSetLayout,
@@ -180,8 +184,8 @@ class ResidentStream:
         sm=self._own(vk.vkCreateShaderModule,vk.vkDestroyShaderModule,
             vk.VkShaderModuleCreateInfo(codeSize=len(code),pCode=code))
         si=vk.VkPipelineShaderStageCreateInfo(stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=sm,pName="main")
-        pipe=vk.vkCreateComputePipelines(self.device,vk.VK_NULL_HANDLE,1,
-            [vk.VkComputePipelineCreateInfo(stage=si,layout=pl)],None)[0]
+        pipe=setup_call('vkCreateComputePipelines',vk.vkCreateComputePipelines,self.device,vk.VK_NULL_HANDLE,1,
+            [vk.VkComputePipelineCreateInfo(stage=si,layout=pl)],None,shader=stage.shader,source_sha256=source_hash)[0]
         self.destroy.append(lambda:vk.vkDestroyPipeline(self.device,pipe,None))
         result=(layout,pl,pipe,source_hash,hashlib.sha256(code).hexdigest())
         self.pipeline_cache[key]=result;return result
@@ -190,12 +194,12 @@ class ResidentStream:
         pool=self._own(vk.vkCreateDescriptorPool,vk.vkDestroyDescriptorPool,
             vk.VkDescriptorPoolCreateInfo(maxSets=1,poolSizeCount=1,pPoolSizes=[
                 vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,descriptorCount=len(ports))]))
-        ds=vk.vkAllocateDescriptorSets(self.device,vk.VkDescriptorSetAllocateInfo(
+        ds=setup_call('vkAllocateDescriptorSets',vk.vkAllocateDescriptorSets,self.device,vk.VkDescriptorSetAllocateInfo(
             descriptorPool=pool,descriptorSetCount=1,pSetLayouts=[layout]))[0]
         infos=[vk.VkDescriptorBufferInfo(buffer=self.slots[p.name][0],offset=0,range=self.slots[p.name][-1]) for p in ports]
         writes=[vk.VkWriteDescriptorSet(dstSet=ds,dstBinding=i,dstArrayElement=0,descriptorCount=1,
             descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,pBufferInfo=[info]) for i,info in enumerate(infos)]
-        vk.vkUpdateDescriptorSets(self.device,len(writes),writes,0,None);return ds
+        setup_call('vkUpdateDescriptorSets',vk.vkUpdateDescriptorSets,self.device,len(writes),writes,0,None);return ds
 
     def _barrier(self,cmd,src_stage,dst_stage,src_access,dst_access):
         # Conservative full-memory dependency, including RAW/WAR/WAW.
@@ -203,6 +207,11 @@ class ResidentStream:
         vk.vkCmdPipelineBarrier(cmd,src_stage,dst_stage,0,1,[b],0,None,0,None)
 
     def record(self,stages,*,uploads=(),downloads=()):
+        stages=tuple(stages);uploads=tuple(uploads);downloads=tuple(downloads)
+        with setup_span('resident.record',program=len(self.programs),shaders=[s.shader for s in stages],uploads=list(uploads),downloads=list(downloads)):
+            return self._record(stages,uploads=uploads,downloads=downloads)
+
+    def _record(self,stages,*,uploads=(),downloads=()):
         self._active();stages=tuple(stages);uploads=tuple(uploads);downloads=tuple(downloads)
         required,produced=validate_plan(self.slots,stages,uploads,downloads)
         for n in uploads+downloads:self._stage(n)
@@ -212,7 +221,7 @@ class ResidentStream:
             commandPool=pool,level=vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY,commandBufferCount=1))[0]
         fence=self._own(vk.vkCreateFence,vk.vkDestroyFence,vk.VkFenceCreateInfo())
         hashes=[]
-        vk.vkBeginCommandBuffer(cmd,vk.VkCommandBufferBeginInfo(flags=0))
+        setup_call('vkBeginCommandBuffer',vk.vkBeginCommandBuffer,cmd,vk.VkCommandBufferBeginInfo(flags=0))
         all_dev=vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
         rw=vk.VK_ACCESS_MEMORY_READ_BIT|vk.VK_ACCESS_MEMORY_WRITE_BIT
         # Dependencies across earlier submissions on this same exclusive
@@ -244,7 +253,7 @@ class ResidentStream:
                 [vk.VkBufferCopy(srcOffset=0,dstOffset=0,size=self.slots[n][-1])])
         if downloads:self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
             vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
-        vk.vkEndCommandBuffer(cmd)
+        setup_call('vkEndCommandBuffer',vk.vkEndCommandBuffer,cmd)
         p=Program(self,cmd,fence,uploads,downloads,required,produced,tuple(hashes),len(stages))
         self.programs.append(p);return p
 
@@ -257,14 +266,14 @@ class ResidentStream:
             raise RuntimeError("unretired Vulkan submission: quarantine until process teardown")
         # Do not free potentially in-flight resources on a failed wait.
         lost=getattr(vk,"VkErrorDeviceLost",())
-        try:vk.vkDeviceWaitIdle(self.device)
+        try:setup_call('vkDeviceWaitIdle',vk.vkDeviceWaitIdle,self.device)
         except lost:self.poisoned=True
         # Device loss permits destruction; other failed waits do not.
         errors=[]
         for destroy in reversed(self.destroy):
             try:destroy()
             except Exception as e:errors.append(e)
-        try:self.handles.close()
+        try:setup_call('handles.close',self.handles.close)
         except Exception as e:errors.append(e)
         finally:self.compiled.cleanup();self.closed=True
         if errors:raise RuntimeError("resident cleanup failed") from errors[0]
@@ -282,7 +291,9 @@ class Program:
     stages: int
 
     def run(self,inputs=None):
-        o=self.owner;o._active();inputs={} if inputs is None else inputs
+        o=self.owner
+        if getattr(o,'setup_only',False):raise RuntimeError('setup-only stream forbids every submission')
+        o._active();inputs={} if inputs is None else inputs
         if set(inputs)!=set(self.uploads) or not self.required<=o.initialized:
             raise ValueError("uninitialized or missing resident source port")
         for n in self.uploads:
