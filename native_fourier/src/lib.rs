@@ -147,3 +147,6 @@ mod tests {
 
 // Exact packed support/sign consumers; separate from general complex amplitudes.
 pub mod packed;
+
+// Exact higher-root scalar execution of the existing stage plan.
+pub mod cyclotomic;
