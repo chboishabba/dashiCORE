@@ -230,3 +230,47 @@ Distinct names for same mask remain ambiguous. Checker blob
 Next: real corpus and open-set/no-chord calibration, mixed timbres,
 tuning, bass/context scoring, family uncertainty, calibrated band
 producer, actual native Rust acceptance and admitted Vulkan consumer.
+
+## P5. 369 phase fibre and real-input Fourier
+
+[Real packing](../native_fourier/src/audio_real_fft.rs) uses the classical
+even+i*odd packing and half-length complex DFT. Original CPU Plan gather
+and stages now run at N/2 for even audio lengths; the final one-sided
+complex spectrum is reconstructed with cached original-N phase roots.
+Odd lengths use the original full complex plan. DC and Nyquist retained;
+complex phase is exposed before the magnitude boundary. This is an
+algebraic work reduction, not a measured speedup against VkFFT. The
+existing GPU resident plan can consume the same packed input, but the
+actual GPU-side reconstruction/fused window and projection binding
+remain unpaid. No GPU admission weakened. [Independent checker](../scripts/check_audio_real_pack.py):
+252 transforms, 900760 complex bins, max absolute error 4.01e-12
+against NumPy rFFT, executed blob 535af526853347fe936675a14e4ffb340519d6d5.
+Rust source tests compare real and imaginary parts, not just magnitudes.
+
+[Phase18 receiver](../native_fourier/src/audio_phase369.rs) indexes
+h=r+3k, k mod2=i, k mod3=j, k=(3i+4j) mod6. Mod6 and mod9 observations
+are row and column totals of three 2x3 grids. Rank twelve; kernel six;
+two signed coordinates per grid plus margins reconstruct exactly.
+Checked i128 arithmetic for signed i64 coefficients, incompatible
+totals refused. Treat complex real/imaginary axes independently.
+This is phase-sampled field aliasing, not a claim of access to
+independent source phases in a passive mixed microphone recording.
+
+Mauch/Dixon (ISMIR 2010) and Lawson/Hanson NNLS retain attribution.
+Their original logarithmic spectrum (third-semitone bins), tuning
+correction, local spectral standardization, geometric harmonic decay,
+bass and treble chroma and DBN are distinct from our current linear-FFT
+power-law bank. The NNLS objective admits an exact dual bound: for
+r=y-Ax, u=r-t*1 with t=max(0,max_j (A^T r)_j / sum_i A_ij)
+is dual feasible for nonnegative nonzero columns. Dual objective
+y^T u - ||u||^2/2 lower bounds optimum. Prediction error to any
+optimum is at most sqrt(2*gap), not a bound on individual note
+amplitudes absent conditioning. Runtime Fit now returns direct
+floating-point dual gap and dual violation diagnostics; no claim
+of certified rounding or physical uncertainty. Original fit unchanged.
+Independent 400 random dual and coordinate-step checks against SciPy
+NNLS, including duplicate columns; not Rust execution.
+
+Next: GPU packed-real lowering, actual device-resident projection,
+calibrated error bands, original NNLS chroma baseline reproduction,
+real corpus. No SOTA claim from these arithmetic checks.

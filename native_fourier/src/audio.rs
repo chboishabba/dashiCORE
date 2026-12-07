@@ -15,6 +15,9 @@ pub struct Fit {
     pub bass_candidate: Option<u8>,
     pub residual_l2: f64,
     pub projected_gradient_inf: f64,
+    /// Approximate primal-dual gap (floating-point diagnostic, not certified).
+    pub dual_gap: f64,
+    pub dual_violation: f64,
 }
 impl HarmonicReceiver {
     /// Caller supplies window/tuning/instrument matched magnitude columns.
@@ -59,13 +62,26 @@ impl HarmonicReceiver {
         let mut rem=spectrum.to_vec();
         for (c,&a) in self.columns.iter().zip(&x) {for (r,&v) in rem.iter_mut().zip(c){*r-=a*v;}}
         let residual_l2=rem.iter().map(|v|v*v).sum::<f64>().sqrt();
+        // A nonnegative dictionary permits a common negative shift of the
+        // residual into the dual cone A^T u <= 0. Direct dots avoid relying
+        // on cancellation in Gram objective evaluation.
+        let mut shift=0.0f64;
+        for c in &self.columns {
+            let total=c.iter().sum::<f64>();
+            let dot=c.iter().zip(&rem).map(|(a,b)|a*b).sum::<f64>();
+            shift=shift.max(dot/total);
+        }
+        let dual:Vec<f64>=rem.iter().map(|v|v-shift).collect();
+        let dual_value=dual.iter().zip(spectrum).map(|(u,y)|u*y-0.5*u*u).sum::<f64>();
+        let dual_gap=0.5*residual_l2*residual_l2-dual_value;
+        let dual_violation=self.columns.iter().map(|c|c.iter().zip(&dual).map(|(a,b)|a*b).sum::<f64>()).fold(0.0,f64::max);
         let mut kkt=0.0f64;
         for j in 0..x.len(){
             let g=self.gram[j].iter().zip(&x).map(|(a,b)|a*b).sum::<f64>()-z[j];
             kkt=kkt.max(if x[j]>0.0 {g.abs()} else {(-g).max(0.0)});
         }
-        if !residual_l2.is_finite() || !kkt.is_finite() || chroma.iter().any(|v|!v.is_finite()){return Err("diagnostic overflow");}
-        Ok(Fit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),chroma,bass_candidate:bass,residual_l2,projected_gradient_inf:kkt})
+        if !dual_gap.is_finite() || !dual_violation.is_finite() || !residual_l2.is_finite() || !kkt.is_finite() || chroma.iter().any(|v|!v.is_finite()){return Err("diagnostic overflow");}
+        Ok(Fit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),chroma,bass_candidate:bass,residual_l2,projected_gradient_inf:kkt,dual_gap,dual_violation})
     }
 }
 /// Enumerate every binary pitch-class support consistent with independent

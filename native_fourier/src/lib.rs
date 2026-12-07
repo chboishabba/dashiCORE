@@ -171,3 +171,6 @@ pub mod audio_stream;
 
 /// Approximate chord names, preserving equal-support aliases.
 pub mod audio_chord_rank;
+
+pub mod audio_real_fft;
+pub mod audio_phase369;

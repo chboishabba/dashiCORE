@@ -10,23 +10,24 @@ pub trait MagnitudeBackend {
 }
 pub struct CpuMagnitude {
     plan:Plan, roots:Vec<[f64;2]>, a:Vec<[f64;2]>, b:Vec<[f64;2]>,
+    logical_n:usize, real_roots:Option<Vec<[f64;2]>>,
 }
 impl CpuMagnitude {
     pub fn new(n:u32)->Result<Self,&'static str>{
         if !(2..=65536).contains(&n){return Err("audio FFT length");}
+        let real_roots=if n%2==0{Some(crate::audio_real_fft::roots(n as usize)?)}else{None};
+        let logical_n=n as usize;
+        let n=if real_roots.is_some(){n/2}else{n};
         let rs=choose_radices(n,Weights{arithmetic:1,movement:1,dispatch:0})?;
         let plan=Plan::new(n,&rs,false)?;
         let roots=plan.roots64();
-        Ok(Self{plan,roots,a:vec![[0.;2];n as usize],b:vec![[0.;2];n as usize]})
+        Ok(Self{plan,roots,a:vec![[0.;2];n as usize],b:vec![[0.;2];n as usize],logical_n,real_roots})
     }
-}
-impl MagnitudeBackend for CpuMagnitude {
-    fn len(&self)->usize{self.plan.n as usize}
-    fn identity(&self)->&'static str{"cpu-plan-f64"}
-    fn magnitude(&mut self,x:&[f64])->Result<Vec<f64>,&'static str>{
+    pub fn complex_spectrum(&mut self,x:&[f64])->Result<Vec<[f64;2]>,&'static str>{
         if x.len()!=self.len() || x.iter().any(|v|!v.is_finite()){return Err("invalid FFT input");}
-        for (i,&j) in self.plan.gather.iter().enumerate(){self.a[i]=[x[j as usize],0.];}
-        let n=self.len();
+        for (i,&j) in self.plan.gather.iter().enumerate(){let j=j as usize;
+            self.a[i]=if self.real_roots.is_some(){[x[2*j],x[2*j+1]]}else{[x[j],0.]};}
+        let n=self.plan.n as usize;
         for s in &self.plan.stages{
             let span=s.span as usize;let radix=s.radix as usize;let m=span/radix;
             for i in 0..n{
@@ -41,7 +42,17 @@ impl MagnitudeBackend for CpuMagnitude {
             }
             std::mem::swap(&mut self.a,&mut self.b);
         }
-        let out:Vec<f64>=self.a[..=n/2].iter().map(|v|v[0].hypot(v[1])).collect();
+        if let Some(roots)=&self.real_roots{return crate::audio_real_fft::unpack(&self.a,roots);}
+        let out=self.a[..=n/2].to_vec();
+        if out.iter().any(|v|v.iter().any(|x|!x.is_finite())){return Err("FFT overflow");}
+        Ok(out)
+    }
+}
+impl MagnitudeBackend for CpuMagnitude {
+    fn len(&self)->usize{self.logical_n}
+    fn identity(&self)->&'static str{if self.real_roots.is_some(){"cpu-plan-packed-real-f64"}else{"cpu-plan-f64"}}
+    fn magnitude(&mut self,x:&[f64])->Result<Vec<f64>,&'static str>{
+        let out:Vec<f64>=self.complex_spectrum(x)?.iter().map(|v|v[0].hypot(v[1])).collect();
         if out.iter().any(|v|!v.is_finite()){return Err("FFT overflow");}
         Ok(out)
     }
@@ -170,17 +181,17 @@ mod tests{
         assert!(p.push(208,&[f64::NAN],|_,_|Ok(())).is_err());
     }
     #[test]fn original_plan_against_direct_dft(){
-        for n in [8,12,27,48]{
+        for n in [2,6,8,12,18,27,48]{
             let mut b=CpuMagnitude::new(n).unwrap();
             let x:Vec<f64>=(0..n).map(|i|((i*7+3)%11)as f64-5.).collect();
-            let y=b.magnitude(&x).unwrap();
+            let y=b.complex_spectrum(&x).unwrap();
             for k in 0..=n as usize/2{
                 let (mut re,mut im)=(0.,0.);
                 for (i,&v) in x.iter().enumerate(){
                     let a=-std::f64::consts::TAU*(i*k)as f64/n as f64;
                     re+=v*a.cos();im+=v*a.sin();
                 }
-                assert!((y[k]-re.hypot(im)).abs()<1e-9);
+                assert!((y[k][0]-re).abs()<1e-9 && (y[k][1]-im).abs()<1e-9);
             }
         }
     }

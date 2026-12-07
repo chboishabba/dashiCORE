@@ -28,7 +28,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             let candidates=dashi_native_fourier::audio_chord_rank::rank(&f.chroma,0.3,0.,0.,None)?;
             write!(output,"{{\"end_sample\":{},\"residual_l2\":{},\"kkt\":{},\"bass_candidate\":",end,f.residual_l2,f.projected_gradient_inf).map_err(|_|"output error")?;
             match f.bass_candidate{Some(p)=>write!(output,"{}",p),None=>write!(output,"null")}.map_err(|_|"output error")?;
-            write!(output,",\"chroma\":[").map_err(|_|"output error")?;
+            write!(output,",\"dual_gap\":{},\"dual_violation\":{},\"chroma\":[",f.dual_gap,f.dual_violation).map_err(|_|"output error")?;
             for (i,v) in f.chroma.iter().enumerate(){if i>0{write!(output,",").map_err(|_|"output error")?;}write!(output,"{}",v).map_err(|_|"output error")?;}
             write!(output,"],\"notes\":[").map_err(|_|"output error")?;
             for (i,(p,v)) in f.note_amplitudes.iter().enumerate(){if i>0{write!(output,",").map_err(|_|"output error")?;}write!(output,"[{},{}]",p,v).map_err(|_|"output error")?;}
