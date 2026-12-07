@@ -292,3 +292,26 @@ ran 10006 cases with maximum unordered power error 2.1073424560924536e-08.
 Checker blob 8aab14938bc2904221e7e8ac5bd986fe997d2698. No Rust/GPU
 execution. This is controlled active measurement, not passive
 microphone source identification.
+
+### P5.2 Actual downstream projection cut
+
+For a fixed normalized dictionary A, retain z=A^T y and energy q=y^T y.
+Cache G=A^T A and c=A^T 1. The entire NNLS objective is
+( q - 2 z^T x + x^T G x )/2. The coordinate solver now has a single
+shared owner. With t=max(0,max_j (z-Gx)_j/c_j), the shifted residual
+dual has gap x^T G x-z^T x+t*c^T x+m*t^2/2 and violation
+max(0,max_j(z-Gx-t*c)_j). No spectrum transfer is required for these
+diagnostics in exact arithmetic. Native audio::project and fit_projected
+implement this consumer; projected stats need actual same-dictionary
+provenance and do not certify physical source support. Direct residual
+path remains available for cancellation-sensitive checks. Numerical
+near-zero residual is not a proof; clamp only bounded floating negative
+roundoff and refuse larger inconsistency.
+[Independent checker](../scripts/check_audio_projection.py) ran 1000
+random comparisons of objective, dual gap and dual feasibility against
+direct arrays, max abs discrepancy 9.95e-14, executed blob
+55bb4a4b04592b6edc06bc5228f04be95a3e92e7.
+At N=16384 and two 45-note dictionaries, transfer target is 90
+projections plus ONE shared energy scalar vs 8193 magnitude bins,
+90.03x fewer equal-width values (not a measured throughput increase).
+Actual GPU producer, precision bounds and device-resident fusion unpaid.

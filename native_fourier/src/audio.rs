@@ -2,11 +2,14 @@
 //! Classical harmonic dictionaries and NNLS retain attribution.
 //! Input is magnitude (not power) of a declared windowed real FFT.
 //! No FFT, audio device, instrument identity, GPU fallback or root inference here.
+#[derive(Clone,Debug)]
+pub struct Projection {pub z:Vec<f64>,pub energy:f64}
 pub struct HarmonicReceiver {
     bins: usize,
     notes: Vec<u8>,
     columns: Vec<Vec<f64>>,
     gram: Vec<Vec<f64>>,
+    mass: Vec<f64>,
 }
 #[derive(Debug)]
 pub struct Fit {
@@ -36,7 +39,8 @@ impl HarmonicReceiver {
             for v in c {*v/=norm;}
         }
         let gram=columns.iter().map(|a|columns.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect();
-        Ok(Self{bins,notes,columns,gram})
+        let mass=columns.iter().map(|c|c.iter().sum()).collect();
+        Ok(Self{bins,notes,columns,gram,mass})
     }
     /// Bounded cyclic coordinate descent, nonnegative magnitude model.
     /// Reports residual and KKT diagnostic, never asserts converged by iteration count.
@@ -46,19 +50,8 @@ impl HarmonicReceiver {
             || bass_fraction<=0.0 || bass_fraction>1.0 {return Err("invalid fit input");}
         let z:Vec<f64>=self.columns.iter().map(|c|c.iter().zip(spectrum).map(|(a,b)|a*b).sum()).collect();
         if z.iter().any(|v|!v.is_finite()){return Err("projection overflow");}
-        let mut x=vec![0.0;self.notes.len()];
-        for _ in 0..sweeps {for j in 0..x.len(){
-            let gx:f64=self.gram[j].iter().zip(&x).map(|(a,b)|a*b).sum();
-            x[j]=(x[j]+(z[j]-gx)/self.gram[j][j]).max(0.0);
-            if !x[j].is_finite(){return Err("fit overflow");}
-        }}
-        let mut chroma=[0.0;12];
-        let max=x.iter().copied().fold(0.0,f64::max);
-        let mut bass=None;
-        for (&p,&a) in self.notes.iter().zip(&x) {
-            chroma[(p%12) as usize]+=a;
-            if bass.is_none() && max>0.0 && a>=max*bass_fraction {bass=Some(p);}
-        }
+        let x=self.solve_z(&z,sweeps)?;
+        let (chroma,bass)=self.summarize(&x,bass_fraction);
         let mut rem=spectrum.to_vec();
         for (c,&a) in self.columns.iter().zip(&x) {for (r,&v) in rem.iter_mut().zip(c){*r-=a*v;}}
         let residual_l2=rem.iter().map(|v|v*v).sum::<f64>().sqrt();
@@ -83,6 +76,66 @@ impl HarmonicReceiver {
         if !dual_gap.is_finite() || !dual_violation.is_finite() || !residual_l2.is_finite() || !kkt.is_finite() || chroma.iter().any(|v|!v.is_finite()){return Err("diagnostic overflow");}
         Ok(Fit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),chroma,bass_candidate:bass,residual_l2,projected_gradient_inf:kkt,dual_gap,dual_violation})
     }
+
+    fn solve_z(&self,z:&[f64],sweeps:usize)->Result<Vec<f64>,&'static str>{
+        let mut x=vec![0.0;self.notes.len()];
+        for _ in 0..sweeps {for j in 0..x.len(){
+            let gx:f64=self.gram[j].iter().zip(&x).map(|(a,b)|a*b).sum();
+            x[j]=(x[j]+(z[j]-gx)/self.gram[j][j]).max(0.0);
+            if !x[j].is_finite(){return Err("fit overflow");}
+        }}
+        Ok(x)
+    }
+    fn summarize(&self,x:&[f64],bass_fraction:f64)->([f64;12],Option<u8>){
+        let mut chroma=[0.0;12];
+        let max=x.iter().copied().fold(0.0,f64::max);
+        let mut bass=None;
+        for (&p,&a) in self.notes.iter().zip(x) {
+            chroma[(p%12) as usize]+=a;
+            if bass.is_none() && max>0.0 && a>=max*bass_fraction {bass=Some(p);}
+        }
+        (chroma,bass)
+    }
+    /// The only frame-dependent statistics needed by the fixed-dictionary
+    /// quadratic objective. Compute once on the declared spectrum or
+    /// supply from a separately admitted resident projection.
+    pub fn project(&self,spectrum:&[f64])->Result<Projection,&'static str>{
+        if spectrum.len()!=self.bins || spectrum.iter().any(|v|!v.is_finite()||*v<0.){
+            return Err("invalid projection input");
+        }
+        let z=self.columns.iter().map(|c|c.iter().zip(spectrum).map(|(a,b)|a*b).sum::<f64>()).collect::<Vec<_>>();
+        let energy=spectrum.iter().map(|v|v*v).sum::<f64>();
+        if !energy.is_finite()||z.iter().any(|v|!v.is_finite()){return Err("projection overflow");}
+        Ok(Projection{z,energy})
+    }
+    /// Explicit projected consumer. Statistics must come from THIS
+    /// dictionary, normalization and frame. Shape/necessary numerical
+    /// checks do not establish that provenance. No physical certainty.
+    /// Near an exact fit use the original direct residual path if needed;
+    /// subtraction in the quadratic expression can lose precision.
+    pub fn fit_projected(&self,p:&Projection,sweeps:usize,bass_fraction:f64)->Result<Fit,&'static str>{
+        if p.z.len()!=self.notes.len()||!p.energy.is_finite()||p.energy<0.
+            || p.z.iter().any(|v|!v.is_finite()||*v<0.)
+            || !(1..=256).contains(&sweeps)||!bass_fraction.is_finite()
+            || bass_fraction<=0.||bass_fraction>1.{return Err("invalid projected fit");}
+        let x=self.solve_z(&p.z,sweeps)?;
+        let gx:Vec<f64>=self.gram.iter().map(|r|r.iter().zip(&x).map(|(a,b)|a*b).sum()).collect();
+        let zx=p.z.iter().zip(&x).map(|(a,b)|a*b).sum::<f64>();
+        let xgx=gx.iter().zip(&x).map(|(a,b)|a*b).sum::<f64>();
+        let residual_sq=p.energy-2.*zx+xgx;
+        let tol=128.*f64::EPSILON*(p.energy+2.*zx.abs()+xgx.abs());
+        if !residual_sq.is_finite()||!tol.is_finite()||residual_sq < -tol{return Err("inconsistent projected objective");}
+        let shift=(0..x.len()).map(|j|(p.z[j]-gx[j])/self.mass[j]).fold(0.,f64::max);
+        let massx=self.mass.iter().zip(&x).map(|(a,b)|a*b).sum::<f64>();
+        let dual_gap=xgx-zx+shift*massx+0.5*self.bins as f64*shift*shift;
+        let dual_violation=(0..x.len()).map(|j|p.z[j]-gx[j]-shift*self.mass[j]).fold(0.,f64::max);
+        let kkt=(0..x.len()).map(|j|{let g=gx[j]-p.z[j];if x[j]>0.{g.abs()}else{(-g).max(0.)}}).fold(0.,f64::max);
+        let (chroma,bass)=self.summarize(&x,bass_fraction);
+        if !dual_gap.is_finite()||!dual_violation.is_finite()||!kkt.is_finite()
+            || chroma.iter().any(|v|!v.is_finite()){return Err("projected diagnostic overflow");}
+        Ok(Fit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),chroma,bass_candidate:bass,
+            residual_l2:residual_sq.max(0.).sqrt(),projected_gradient_inf:kkt,dual_gap,dual_violation})
+    }
 }
 /// Enumerate every binary pitch-class support consistent with independent
 /// lower/upper occupancy bounds. These are caller-calibrated bounds, not
@@ -103,6 +156,16 @@ mod tests {
         assert!((f.chroma[7]-2.*2f64.sqrt()).abs()<1e-10);
         assert_eq!(a.fit(&[0.;3],4,0.1).unwrap().bass_candidate,None);
         assert!(a.fit(&[f64::NAN;3],4,0.1).is_err());
+    }
+    #[test] fn projection_matches_direct(){
+        let a=HarmonicReceiver::new(vec![48,55],vec![vec![1.,1.,0.],vec![0.,1.,1.]]).unwrap();
+        for y in [[1.,3.,2.],[1.,0.,3.],[0.;3]] {
+            let direct=a.fit(&y,32,0.1).unwrap();
+            let projected=a.fit_projected(&a.project(&y).unwrap(),32,0.1).unwrap();
+            assert_eq!(direct.note_amplitudes,projected.note_amplitudes);
+            assert!((direct.residual_l2-projected.residual_l2).abs()<1e-7);
+            assert!((direct.dual_gap-projected.dual_gap).abs()<1e-10);
+        }
     }
     #[test] fn support_interval(){
         assert_eq!(feasible_masks(1,7).unwrap(),vec![1,3,5,7]);
