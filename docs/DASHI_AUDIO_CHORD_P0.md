@@ -165,3 +165,32 @@ process is responsible for detecting hardware XRUNs and timestamps;
 stdin alone cannot certify device continuity. Source tests for plan vs
 direct DFT, causal chunking/reset, error poisoning and silence. Native
 Cargo acceptance remains unpaid; no actual microphone/GPU execution.
+
+### Verification and architecture
+
+See [C4 container/component view](DASHI_AUDIO_CHORD_P0.puml) (PlantUML
+source; no renderer available here). Solid paths are source-implemented,
+not native acceptance. Dotted paths are outstanding integration.
+[Independent stream checker](../scripts/check_audio_stream.py) ran
+340 original stage schedules / 21010 one-sided complex output comparisons
+against NumPy rFFT, max absolute error 3.18e-14; 300 random chunk patterns
+and 14270 causal window readbacks against direct slicing. Window checks
+used the same NumPy Hann coefficients on both sides and test indexing,
+not Rust trigonometric evaluation. Executed source blob
+31eb69691edb73eb7321d8ee6de7e0517ebf6829.
+[Residual visual checker](../scripts/check_audio_residual.py) produces
+the three-panel cancellation and reference plot; local verification used
+an absolute output path, committed script uses a caller-selected or
+relative output path. Arithmetic and visualization logic unchanged.
+
+Quality gates: known input format, finite bounded state, explicit backend
+identity, explicit reset, no hidden fallback, consumer failure refusal,
+separate source and executed acceptance. Human-facing output distinguishes
+approximate evidence, ambiguity and model failure; do not present
+confidence as certified. Local-only capture by explicit action; no
+persistent recording by the CLI, no raw microphone access in library.
+External capture process and stdout consumer may record or transmit;
+their configuration and retention are separately controlled. Treat
+these as quality, service, privacy, security, AI risk and accessibility
+design controls; no claim of certification to ISO 9001/27001/27701/42001,
+NIST AI RMF or other named standards, nor a complete compliance audit.

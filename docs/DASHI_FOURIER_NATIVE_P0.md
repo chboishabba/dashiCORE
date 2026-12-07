@@ -388,3 +388,6 @@ check_dashi_p0_host.py orchestrates existing production integer/complex/geometry
 - Paper9 `cba2fb8a`, `a7e68857`: generated root consumers now discharge concrete inverse and normalization via existing F.ext and F.ones, then apply original arbitrary-period kernel/convolution without these premises. Actual local catalog arithmetic: all 974 inverse witnesses and 974 normalization witnesses pass, inverse agrees with corresponding opposite direction; no Agda kernel acceptance. Optional persistent output retains generated modules and incremental per-root receipts/logs. No new formal axiom.
 - Preflight: agda, rustc/cargo, glslc, spirv-val/dis absent; package cache empty and local package mirror DNS unavailable. No CI, GPU, reset, physical or performance execution. P0 next: run/repair actual compiler and kernel gates, complete FP numerical acceptance, native build and full current-checkout host acceptance; then physical generation/visibility/retirement with GFX803 safeguards and original matched VkFFT/fastest-pi. Preserve all original thresholds.
 
+## Downstream acoustic consumer
+
+See [DASHI audio chord P0](DASHI_AUDIO_CHORD_P0.md) for the causal PCM receiver, bounded ambiguity and reference selection. This consumer does not gate general Fourier release.
