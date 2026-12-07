@@ -162,3 +162,6 @@ pub mod audio;
 
 /// Exact bounded acoustic observation consumer.
 pub mod audio_bounds;
+
+/// Costed consumer-relative acoustic reference acquisition.
+pub mod audio_reference;

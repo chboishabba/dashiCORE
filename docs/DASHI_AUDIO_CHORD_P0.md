@@ -110,3 +110,28 @@ not an ISO/NIST certification. Remaining P0: calibrated band producer,
 bounded capture/FFT adapter on existing admitted device, actual chord
 label/context inference, signed multi-source model and benchmark against
 real data with no oracle cardinality. Native code tests await Cargo.
+
+## P2. Costed consumer-relative reference selection
+
+The native [audio reference selector](../native_fourier/src/audio_reference.rs)
+accepts signed, closed integer prediction intervals for every possible
+consumer label. More than one physical hypothesis can carry the same label.
+Sweep endpoint events; insert starts before counting, remove ends after.
+Count DISTINCT labels (not hypotheses), including exact endpoint ties.
+The maximum is attained at an endpoint: between endpoints the live set
+is constant. Select the query maximizing guaranteed removed labels / cost,
+compare ratios with exact integer cross products. Zero guaranteed reduction
+means refuse this acquisition, not guess. This is a one-step minimax rule,
+not a global optimal adaptive experiment tree. Worst-case guarantee is
+for a point report including uncertainty already widened into prediction
+bands. A general interval observation can retain more; the retain API
+checks overlap with the whole interval. Model coverage and calibrated
+query predictions remain required. No claim that another FFT alone can
+resolve an identical-waveform collision.
+
+Independent [Python controls](../scripts/check_audio_reference.py) ran
+3000 decisions, 13564 endpoint-sweep comparisons against direct endpoint
+enumeration and 237790 point reports checking true-label retention and
+the guaranteed worst-case survivor bound. Local executed checker blob
+0187fe53289cd430593c2e83fdeb1e3fa3d2215f. Native Rust test bodies written;
+not compiled here. No GPU execution or CI.
