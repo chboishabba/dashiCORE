@@ -165,3 +165,6 @@ pub mod audio_bounds;
 
 /// Costed consumer-relative acoustic reference acquisition.
 pub mod audio_reference;
+
+/// Causal PCM windows and explicit original-plan CPU reference backend.
+pub mod audio_stream;

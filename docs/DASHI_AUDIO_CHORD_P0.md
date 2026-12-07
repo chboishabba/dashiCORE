@@ -135,3 +135,33 @@ enumeration and 237790 point reports checking true-label retention and
 the guaranteed worst-case survivor bound. Local executed checker blob
 0187fe53289cd430593c2e83fdeb1e3fa3d2215f. Native Rust test bodies written;
 not compiled here. No GPU execution or CI.
+
+## P3. Causal PCM-to-note evidence, explicit CPU baseline
+
+[Original-plan audio stream](../native_fourier/src/audio_stream.rs)
+implements the actual Plan gather, stage indices and cached roots64
+on reusable CPU amplitude buffers; no new FFT planning algorithm.
+Backend trait declares magnitude length and identity and refuses shape
+mismatch. GPU backend remains the existing resident executor, not yet
+bound to this Rust trait. Hann window ring emits exclusive sample-end
+timestamps, first frame after N samples and every hop thereafter. Exact
+chunk sequence required; discontinuity refuses until explicit reset.
+Nonfinite/out-of-range PCM and sample overflow refuse before mutation;
+consumer failure poisons stream until reset. No partial padding or
+future data. Bounded input chunk and ring; frame outputs not retained.
+Dictionary is generated at setup from the same Hann and backend using
+declared equal-tempered notes and harmonic decay; excludes above-Nyquist
+partials. This is a matched approximate magnitude model, not a calibrated
+physical instrument inverse. No note-count oracle or chord certainty.
+
+[Raw PCM CLI](../native_fourier/src/bin/audio_chords.rs) is a separate
+explicit CPU-plan-f64 binary; consumes mono signed little-endian PCM16
+from stdin, including partial read boundaries, emits streaming JSONL
+chroma, per-note amplitudes, approximate bass candidate, fit residual
+and KKT diagnostic. No microphone access by the binary, no recording
+retention or network. For a local decoded fixture use an explicit raw
+PCM producer such as ffmpeg; do not send a WAV header. Pipeline capture
+process is responsible for detecting hardware XRUNs and timestamps;
+stdin alone cannot certify device continuity. Source tests for plan vs
+direct DFT, causal chunking/reset, error poisoning and silence. Native
+Cargo acceptance remains unpaid; no actual microphone/GPU execution.
