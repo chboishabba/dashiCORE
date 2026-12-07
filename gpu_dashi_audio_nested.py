@@ -3,7 +3,7 @@ Single externally synchronized caller; no implicit GPU fallback or physical
 calibration. Python only plans/serializes/accumulates observations.
 """
 from collections import OrderedDict
-import hashlib
+import hashlib,time
 import numpy as np
 from gpu_dashi_fourier_plan import NativePlan,Op,readonly
 from gpu_dashi_audio_projection import compile_audio_magnitude,validate_audio_plan,pack_pcm,unpack_statistics
@@ -70,12 +70,14 @@ class ResidentNestedAudio:
         p=compile_audio_magnitude(2*(chart.bins-1),chart.dtype,schedule,workspace_limit)
         self.parent_bytes=3*p.capacity*p.dtype.itemsize+2*p.metadata_bytes
         self.owner=ResidentFourier(handles,p);self.queries=OrderedDict();self.live=False;self.failed=False
-        self.token=0;self.last_end=None
+        self.token=0;self.last_end=None;self.metrics={}
+        self.parent_setup_ms=self.owner.setup_ms
     def _query(self,level,pairs):
         from gpu_dashi_fourier_resident import ResidentFourier
         from gpu_vulkan_dispatcher import _read_buffer
         key=(level,pairs)
         if key not in self.queries:
+            setup_start=time.perf_counter()
             p=self.chart.query(level,pairs,initial=level==0)
             size=2*p.result_n*p.dtype.itemsize+2*p.metadata_bytes
             need(self.parent_bytes+size<=self.limit,"nested query workspace")
@@ -83,8 +85,12 @@ class ResidentNestedAudio:
                 key_old,(old,_)=next(iter(self.queries.items()));old.close();del self.queries[key_old]
             q=ResidentFourier(self.handles,p,_device_bindings={(0,0):(self.owner,self.owner.final,p.n*p.dtype.itemsize)})
             self.queries[key]=(q,size)
+            self.metrics['query_setup_wall_ms']+=(time.perf_counter()-setup_start)*1000
+        else:self.metrics['query_cache_hits']+=1
         q,_=self.queries[key];self.queries.move_to_end(key)
         q._enqueue([q.compute,q.download_cmd]);ms=q._retire()
+        self.metrics['query_submit_wall_ms']+=ms;self.metrics['query_submissions']+=1
+        self.metrics['paired_entries_acquired']+=q.p.ops[0].params[3]
         raw=_read_buffer(q.d,q.io[1],(q.p.result_n,),q.p.dtype)
         v,energy=unpack_statistics(raw,q.p)
         if level!=0 and energy!=0:raise RuntimeError("nonzero delta energy")
@@ -96,9 +102,14 @@ class ResidentNestedAudio:
         return out,energy,ms
     def begin(self,frame):
         if self.live or self.failed:raise RuntimeError("finish current frame or unavailable")
-        x=pack_pcm(frame,self.owner.p)
+        start=time.perf_counter();x=pack_pcm(frame,self.owner.p)
+        self.metrics={'query_setup_wall_ms':0.,'query_submit_wall_ms':0.,'query_submissions':0,
+                      'query_cache_hits':0,'paired_entries_acquired':0,'parent_upload_wall_ms':0.,
+                      'parent_compute_wall_ms':0.,'consumer_wall_ms':0.}
+        self._frame_start=start
         try:
-            self.owner.upload(x);self.owner.execute()
+            self.metrics['parent_upload_wall_ms']=self.owner.upload(x)
+            self.metrics['parent_compute_wall_ms']=self.owner.execute()
             self.head,self.energy,ms=self._query(0,tuple(range(self.chart.pairs)))
             self.head=self.head.astype(np.float64);self.level=[0]*self.chart.pairs
             self.token+=1;self.live=True
@@ -124,7 +135,9 @@ class ResidentNestedAudio:
             return self.snapshot(token),ms
         except BaseException:self.failed=True;raise
     def finish(self,token):
-        state=self.snapshot(token);self.live=False;return state
+        state=self.snapshot(token);self.live=False
+        self.metrics['frame_wall_ms']=(time.perf_counter()-self._frame_start)*1000
+        return state
     def close(self):
         # The underlying owner refuses unresolved retirement. Do not discard
         # borrowed allocations on failure.
@@ -146,7 +159,9 @@ def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8)
     try:
         for i in range(rounds):
             head,q,tail,levels=state;e,energy=error_band(head,q,levels)
+            consumer_start=time.perf_counter()
             last=evaluate(bounded_frame_bytes(end,head,tail,e,energy))
+            owner.metrics['consumer_wall_ms']+=(time.perf_counter()-consumer_start)*1000
             need(isinstance(last,dict) and last.get("end_sample")==end and type(last.get("model_mask_determined")) is bool,"native consumer receipt")
             if last["model_mask_determined"]:
                 return last,owner.finish(token),ms,"model-mask"

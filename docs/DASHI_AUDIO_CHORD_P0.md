@@ -590,3 +590,13 @@ and physically admitted GPU; compare dense, sparse and nested under
 same dictionary and precision, including metadata setup, actual
 query count/latency, transport and ambiguous stops. No measured GPU
 or corpus improvement, no calibrated physical certainty.
+
+### P8.5 Timing boundary
+
+Nested owner records parent upload and compute submit wall, query setup
+wall (including cache eviction), query submit wall, query count, cache
+hits, acquired paired entries, native consumer wall and total frame
+wall separately. Parent setup is separately retained. Returned legacy
+ms is only query submission wall; use metrics for total workload.
+These are instrumentation fields, not measured numbers in this round.
+See formal companion dashi_agda #1582 commit 060b0222.
