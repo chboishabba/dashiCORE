@@ -159,3 +159,6 @@ pub mod reference;
 
 /// Downstream acoustic magnitude receiver; no device ownership.
 pub mod audio;
+
+/// Exact bounded acoustic observation consumer.
+pub mod audio_bounds;

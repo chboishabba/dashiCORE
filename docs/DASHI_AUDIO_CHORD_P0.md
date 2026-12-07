@@ -62,3 +62,51 @@ audio/annotations/splits/vocabulary/causality. First deliver native tests,
 bounded capture, actual existing plan spectrum adapter, cached windows,
 calibration and real recording benchmark. Native FFT release gates remain
 independent. No GPU dispatch without existing operational admission.
+
+## P1. Physical collision and sound bounded acquisition
+Inspect the actual waveform, not only the FFT: with f=C3, let
+c(t)=sin(2pi f t), g(t)=sin(2pi 3f t). Sources (c+g,-g) sum to c,
+identical to a single pure c. Exact harmonic G is about 1.955 cents
+above equal-tempered G. Different source supports, same microphone
+signal; no deterministic FFT, longer window or higher precision
+distinguishes them without another physical assumption/observation.
+The previous NNLS magnitude model is an approximation: magnitude
+of a sum is not sum of magnitudes. Mauch/Dixon ISMIR 2010
+https://ismir2010.ismir.net/proceedings/ismir2010-25.pdf and Chordino
+https://isophonics.net/nnls-chroma retain prior-art attribution.
+
+New native audio_bounds module uses exact integer coefficient matrix A
+and integer bands l<=Ax<=u, real nonnegative x in declared grid units.
+For each nonzero a_j, with other contributions bounded by L,U,
+lower=floor(max(0,l-U)/a_j), upper=ceil((u-L)/a_j).
+Intersect with prior box; update row totals in O(rows*columns) per sweep.
+Refuse inconsistent row sums and missing observed columns. u128 checked
+totals, no float rounding or implicit integer restriction of real sources.
+Finite sweeps yield sound outer bounds, not necessarily tight or feasible.
+Support masks derive from positive lower and nonzero upper, then call
+original audio::feasible_masks. Shared row [1,1] reading 6 leaves [0,6]
+for each; extra independent [1,0] reading 4 gives exact (4,2).
+Fractional case 2x=1 must return [0,1], not refuse. Never convert NNLS
+KKT or residual to physical uncertainty without calibrated bands.
+If A is quantized from a physical model, widen bands by coefficient
+error times independent source amplitude limits and measurement error;
+phase cancellation must be excluded or included in that error budget.
+No physical certification for arbitrary mixtures.
+
+Independent local Python: 2000 rational fixtures / 6923 coordinate
+containments and 3506 feasible integer point containments; waveform
+max abs discrepancy 1.11e-16 and rFFT discrepancy 4.55e-13.
+This was not native Rust execution. No CI, no microphone, no GPU dispatch.
+Causal acquisition must check same timestamp/source state, retain all
+alternatives if a later window cannot be assumed stationary. An independent
+row is a mathematical requirement, not a promise that a second FFT
+resolution supplies it. Candidate selection must account for acquisition
+latency, uncertainty and actual ambiguity reduction. Capture/privacy:
+local-only by default, bounded buffer and no recording retention without
+explicit opt-in; explicit source/device selection, no mic permission until
+user starts capture, confidence/refusal visible without color alone.
+Risk, quality and human-centred design controls are design targets,
+not an ISO/NIST certification. Remaining P0: calibrated band producer,
+bounded capture/FFT adapter on existing admitted device, actual chord
+label/context inference, signed multi-source model and benchmark against
+real data with no oracle cardinality. Native code tests await Cargo.
