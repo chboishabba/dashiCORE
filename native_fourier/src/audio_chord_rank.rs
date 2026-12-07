@@ -47,3 +47,55 @@ mod tests{
         assert!(rank(&[0.;12],0.3,0.,0.,None).unwrap().is_empty());
     }
 }
+
+#[derive(Clone,Debug)]
+pub struct BoundedCandidate {pub root:u8,pub quality:&'static str,pub mask:u16,pub lower:f64,pub upper:f64}
+#[derive(Debug)]
+pub struct ChordBounds {pub silence_possible:bool,pub candidates:Vec<BoundedCandidate>}
+/// Sound outer rank of the original heuristic on an admitted chroma box,
+/// in exact arithmetic. This is NOT a physical chord posterior.
+/// All same-mask aliases remain tied. Silence threshold is independent.
+pub fn rank_bounded(lo:&[f64;12],hi:&[f64;12],fraction:f64,min_peak:f64)
+    ->Result<ChordBounds,&'static str>{
+    if !fraction.is_finite()||fraction<=0.||fraction>1.||!min_peak.is_finite()||min_peak<0.
+        || lo.iter().zip(hi).any(|(&l,&u)|!l.is_finite()||!u.is_finite()||l<0.||l>u){
+        return Err("invalid chroma box");
+    }
+    let pl=lo.iter().copied().fold(0.,f64::max);
+    let pu=hi.iter().copied().fold(0.,f64::max);
+    if pu<=min_peak{return Ok(ChordBounds{silence_possible:true,candidates:vec![]});}
+    let mut a=[0.;12];let mut b=[0.;12];
+    for i in 0..12{
+        a[i]=(lo[i]/pu/fraction).min(1.);
+        b[i]=if hi[i]==0.{0.}else if pl==0.{1.}else{(hi[i]/pl/fraction).min(1.)};
+    }
+    let mut out=Vec::new();
+    for root in 0..12u8{for &(quality,shape) in &SHAPES{
+        let mask=shape.iter().fold(0u16,|m,&p|m|(1u16<<((p+root)%12)));
+        let mut lower=0.;let mut upper=0.;
+        for i in 0..12{
+            if mask&(1u16<<i)!=0{lower+=1.-b[i];upper+=1.-a[i];}
+            else{lower+=a[i];upper+=b[i];}
+        }
+        out.push(BoundedCandidate{root,quality,mask,lower,upper});
+    }}
+    let best=out.iter().map(|c|c.upper).fold(f64::INFINITY,f64::min);
+    out.retain(|c|c.lower<=best+1e-9);
+    Ok(ChordBounds{silence_possible:pl<=min_peak,candidates:out})
+}
+#[cfg(test)]
+mod bounded_tests{
+    use super::*;
+    #[test]fn exact_aliases_and_silence(){
+        let c=[1.,0.,0.,1.,0.,0.,0.,1.,0.,1.,0.,0.];
+        let b=rank_bounded(&c,&c,0.3,0.).unwrap();
+        let p=rank(&c,0.3,0.,0.,None).unwrap();
+        assert!(!b.silence_possible);
+        assert_eq!(b.candidates.iter().map(|c|c.mask).collect::<std::collections::BTreeSet<_>>(),
+                   p.iter().map(|c|c.mask).collect());
+        assert!(b.candidates.iter().any(|c|c.root==0&&c.quality=="m6"));
+        assert!(b.candidates.iter().any(|c|c.root==9&&c.quality=="m7b5"));
+        assert!(rank_bounded(&[0.;12],&[0.;12],0.3,0.).unwrap().candidates.is_empty());
+        assert!(rank_bounded(&[0.;12],&[1.;12],0.3,0.).unwrap().silence_possible);
+    }
+}

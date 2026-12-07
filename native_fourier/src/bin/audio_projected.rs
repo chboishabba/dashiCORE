@@ -52,7 +52,31 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
                 fits.push(r.fit_bounded(&z[j*NOTES..(j+1)*NOTES],&hi[j*NOTES..(j+1)*NOTES],energy,32,0.1)?);
             }
             let upper=fits.iter().map(|f|f.optimum_upper).fold(f64::INFINITY,f64::min);
-            write!(out,"{{\"end_sample\":{},\"bounded_model_diagnostics\":[",end)?;
+
+            let mut masks=std::collections::BTreeSet::new();
+            let mut silence=false;
+            let mut named=Vec::new();
+            for f in &fits{
+                if f.optimum_lower<=upper{
+                    let b=dashi_native_fourier::audio_chord_rank::rank_bounded(&f.chroma_lower,&f.chroma_upper,0.3,0.)?;
+                    silence|=b.silence_possible;
+                    for c in b.candidates{masks.insert(c.mask);named.push((c.root,c.quality,c.mask));}
+                }
+            }
+            named.sort_unstable();named.dedup();
+            let determined=(silence&&masks.is_empty())||(!silence&&masks.len()==1);
+            let mut priority:Vec<usize>=(0..NOTES).collect();
+            priority.sort_by(|&i,&j|{
+                let width=|k:usize| (hi[k]-z[k])+(hi[k+NOTES]-z[k+NOTES]);
+                width(j).total_cmp(&width(i)).then(i.cmp(&j))
+            });
+            write!(out,"{{\"end_sample\":{},\"model_mask_determined\":{},\"silence_possible\":{},\"possible_masks\":[",end,determined,silence)?;
+            for (i,m) in masks.iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"{}",m)?;}
+            write!(out,"],\"chord_candidates\":[")?;
+            for (i,(r,q,m)) in named.iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"{{\"root_pc\":{},\"quality\":\"{}\",\"mask\":{}}}",r,q,m)?;}
+            write!(out,"],\"pair_priority\":[")?;
+            for (i,j) in priority.iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"{}",j)?;}
+            write!(out,"],\"bounded_model_diagnostics\":[")?;
             for (j,f) in fits.iter().enumerate(){
                 if j>0{write!(out,",")?;}
                 write!(out,"{{\"family\":{},\"retained\":{},\"optimum_lower\":{},\"optimum_upper\":{},\"gap_upper\":{},\"prediction_radius\":{},\"candidate_chroma\":[",j,f.optimum_lower<=upper,f.optimum_lower,f.optimum_upper,f.gap_upper,f.prediction_radius)?;

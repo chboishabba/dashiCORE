@@ -14,6 +14,9 @@ pub struct BoundedFit {
     pub optimum_upper:f64,
     pub gap_upper:f64,
     pub prediction_radius:f64,
+    /// Outer bounds on every optimal coefficient under the admitted model.
+    pub chroma_lower:[f64;12],
+    pub chroma_upper:[f64;12],
 }
 pub struct HarmonicReceiver {
     bins: usize,
@@ -192,9 +195,46 @@ impl HarmonicReceiver {
         if optimum_lower>optimum_upper+tol{return Err("inconsistent objective bands");}
         let (chroma,bass)=self.summarize(&x,bass_fraction);
         if chroma.iter().any(|v|!v.is_finite())||! (2.*gap_upper).is_finite(){return Err("bounded fit overflow");}
+        let radius=(2.*gap_upper).sqrt();
+        let (chroma_lower,chroma_upper)=self.optimal_chroma_box(&gx,radius,energy.1)?;
         Ok(BoundedFit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),
             chroma,bass_candidate:bass,optimum_lower:optimum_lower.min(optimum_upper),
-            optimum_upper,gap_upper,prediction_radius:(2.*gap_upper).sqrt()})
+            optimum_upper,gap_upper,prediction_radius:radius,chroma_lower,chroma_upper})
+    }
+
+    /// For an NNLS optimum x*, ||Ax*|| <= ||y|| by radial optimality.
+    /// Nonnegative dictionary then gives x*_j <= ||y||/||A_j||.
+    /// The prediction ball implies |(Gx*)_j-(Gx)_j| <= ||A_j|| radius.
+    /// Propagate these row slabs over the nonnegative Gram matrix.
+    /// f64 evaluation is diagnostic, not a directed-rounding certificate.
+    fn optimal_chroma_box(&self,gx:&[f64],radius:f64,energy_hi:f64)
+        ->Result<([f64;12],[f64;12]),&'static str>{
+        let n=self.notes.len();
+        let norms:Vec<f64>=(0..n).map(|j|self.gram[j][j].sqrt()).collect();
+        if norms.iter().any(|v|!v.is_finite()||*v<=0.){return Err("invalid Gram diagonal");}
+        let mut lo=vec![0.;n];
+        let mut hi:Vec<f64>=norms.iter().map(|v|energy_hi.sqrt()/v).collect();
+        let row_lo:Vec<f64>=(0..n).map(|j|(gx[j]-norms[j]*radius).max(0.)).collect();
+        let row_hi:Vec<f64>=(0..n).map(|j|gx[j]+norms[j]*radius).collect();
+        for _ in 0..8 {
+            for i in 0..n {
+                // Compute others directly to avoid subtraction of nearly equal row totals.
+                // Tighten the diagonal variable only; cycling all rows is O(n^2).
+                let mut l=0.;let mut u=0.;
+                for j in 0..n {if i!=j{l+=self.gram[i][j]*lo[j];u+=self.gram[i][j]*hi[j];}}
+                let d=self.gram[i][i];
+                let slack=512.*f64::EPSILON*(row_hi[i].abs()+u.abs()+l.abs()+1.);
+                let a=((row_lo[i]-u-slack)/d).max(0.);
+                let b=((row_hi[i]-l+slack)/d).max(0.);
+                if !a.is_finite()||!b.is_finite(){return Err("coefficient enclosure overflow");}
+                lo[i]=lo[i].max(a);hi[i]=hi[i].min(b);
+                if lo[i]>hi[i]{return Err("inconsistent coefficient enclosure");}
+            }
+        }
+        let mut l=[0.;12];let mut u=[0.;12];
+        for (j,&p) in self.notes.iter().enumerate(){l[(p%12) as usize]+=lo[j];u[(p%12) as usize]+=hi[j];}
+        if l.iter().chain(&u).any(|v|!v.is_finite()){return Err("chroma enclosure overflow");}
+        Ok((l,u))
     }
 
 }

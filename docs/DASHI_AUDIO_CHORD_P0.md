@@ -504,3 +504,31 @@ generation leases and fence retirement; no submission on stale token
 or exhausted pair. Query metadata setup/upload can cost more than
 arithmetic savings; report separately. Host accumulation roundoff
 must be included in supplied bands. No guarantee of a speedup.
+
+### P8.1 Consumer stopping and ambiguity
+
+The projected fit now encloses every optimum coefficient in exact
+arithmetic: radial NNLS optimality gives ||Ax*||<=||y||; nonnegative
+columns imply x*_j<=sqrt(q_hi)/||A_j||. Prediction radius R implies
+|(Gx*)_i-(Gx)_i|<=||A_i||R. Eight cyclic nonnegative Gram row
+intersections give conservative note boxes, then chroma boxes.
+Original normalized soft occupancy and all 204 named templates have
+interval scores: retain every label whose lower cost <= best upper.
+Silence is retained independently if the lower peak permits it.
+Family elimination uses objective intervals; union the retained
+families' chord masks and names. Stop only when a single mask and no
+possible silence remain, or only silence remains. Same-mask aliases
+remain tied. These are model-relative exact-arithmetic inequalities;
+f64 implementation is not formally rounded and does not certify
+physical source truth or unseen chord vocabulary.
+
+Native fit-bounded JSON supplies mask status, names and stable pair
+priority by current projection interval width (heuristic, not global
+optimality). adaptive_frame orchestrates the existing Rust callback
+and resident cache, filters exhausted pairs, advances bounded batches,
+and explicitly returns model-mask, exhausted-ambiguous or
+budget-ambiguous. Caller supplies error bands including accumulation
+and same-dictionary provenance. No live microphone calibration,
+GPU execution, or real corpus claim. Runtime integration still
+requires a callback to the existing Rust executable (not a Python
+NNLS or chord implementation).

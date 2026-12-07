@@ -130,3 +130,30 @@ class ResidentNestedAudio:
         # borrowed allocations on failure.
         for q,_ in reversed(tuple(self.queries.values())):q.close()
         self.queries.clear();self.owner.close();self.live=False
+
+def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8):
+    """Drive explicit native fit-bounded callback on one cached frame.
+    evaluate(raw) must return the Rust diagnostic JSON for this timestamp.
+    error_band(head,q,levels) includes accumulated device and host error.
+    No claim of physical certainty, no silent CPU fallback.
+    """
+    from gpu_dashi_audio_bridge import bounded_frame_bytes
+    need(owner.chart.rows==90 and owner.chart.dtype==np.dtype("complex128"),"Rust two-family FP64 ABI")
+    need(type(rounds) is int and 1<=rounds<=64 and type(batch_pairs) is int and 1<=batch_pairs<=45,"adaptive budget")
+    token,state,ms=owner.begin(frame);last=None
+    try:
+        for i in range(rounds):
+            head,q,tail,levels=state;e,energy=error_band(head,q,levels)
+            last=evaluate(bounded_frame_bytes(end,head,tail,e,energy))
+            need(isinstance(last,dict) and last.get("end_sample")==end and type(last.get("model_mask_determined")) is bool,"native consumer receipt")
+            if last["model_mask_determined"]:
+                return last,owner.finish(token),ms,"model-mask"
+            priority=last.get("pair_priority")
+            need(isinstance(priority,list) and len(priority)==45 and all(type(j) is int for j in priority) and sorted(priority)==list(range(45)),"native pair priority")
+            pending=tuple(sorted(j for j in [j for j in priority if levels[j]+1<len(owner.chart.levels)][:batch_pairs]))
+            if not pending:return last,owner.finish(token),ms,"exhausted-ambiguous"
+            if i+1==rounds:return last,owner.finish(token),ms,"budget-ambiguous"
+            state,t=owner.advance(token,pending);ms+=t
+    except BaseException:
+        # No stale-frame continuation; caller must close or inspect failure.
+        owner.failed=True;raise
