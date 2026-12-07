@@ -570,3 +570,23 @@ inputs: six of twelve cases at K128, six at K256, none required full
 8193-bin acquisition; no false mask elimination. Known single family
 and ideal additive magnitude, not the two-family physical pipeline.
 Rust inverse and rounding/retirement acceptance unpaid.
+
+### P8.4 Verification
+
+Executed independent [nested checker](../scripts/check_audio_nested.py):
+240 charts, 111696 disjoint coefficient acquisitions, 55598 projection
+and 55598 optimal coefficient enclosures, 8296 mask retention checks.
+[Original harmonic diagnostic](../scripts/check_audio_nested_music.py)
+and [conditioned diagnostic](../scripts/check_audio_nested_music_v2.py)
+preserve the negative baseline and the 12/12 earlier model-mask stops.
+[Conditioning checker](../scripts/check_audio_conditioned.py) passed 600
+nonsingular bounds vs eigvalsh and SciPy NNLS, 200 singular refusals,
+4828 coefficient coordinates. All independent Python, not compiled
+native execution. Integrated host harness adds actual nested metadata
+and prefix tests; not run here. New-frame timestamps strictly advance
+in adaptive driver, same-frame revisions explicitly intersect in Rust.
+Remaining performance gate: run actual compiled host, Cargo, shader
+and physically admitted GPU; compare dense, sparse and nested under
+same dictionary and precision, including metadata setup, actual
+query count/latency, transport and ambiguous stops. No measured GPU
+or corpus improvement, no calibrated physical certainty.

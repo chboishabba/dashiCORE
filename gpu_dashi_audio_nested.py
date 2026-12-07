@@ -70,7 +70,7 @@ class ResidentNestedAudio:
         p=compile_audio_magnitude(2*(chart.bins-1),chart.dtype,schedule,workspace_limit)
         self.parent_bytes=3*p.capacity*p.dtype.itemsize+2*p.metadata_bytes
         self.owner=ResidentFourier(handles,p);self.queries=OrderedDict();self.live=False;self.failed=False
-        self.token=0
+        self.token=0;self.last_end=None
     def _query(self,level,pairs):
         from gpu_dashi_fourier_resident import ResidentFourier
         from gpu_vulkan_dispatcher import _read_buffer
@@ -141,7 +141,8 @@ def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8)
     need(owner.chart.rows==90 and owner.chart.dtype==np.dtype("complex128"),"Rust two-family FP64 ABI")
     need(type(rounds) is int and 1<=rounds<=64 and type(batch_pairs) is int and 1<=batch_pairs<=45,"adaptive budget")
     need(type(end) is int and 2*(owner.chart.bins-1)<=end<2**64,"audio frame timestamp")
-    token,state,ms=owner.begin(frame);last=None
+    need(owner.last_end is None or end>owner.last_end,"new frame must advance timestamp")
+    token,state,ms=owner.begin(frame);owner.last_end=end;last=None
     try:
         for i in range(rounds):
             head,q,tail,levels=state;e,energy=error_band(head,q,levels)

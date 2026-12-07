@@ -94,6 +94,40 @@ def sparse_host_checks():
                 passed+=1
     print(json.dumps({"sparse_host_plans":passed,"sparse_refusals":refused,"gpu":False}),flush=True)
 
+def nested_host_checks():
+    from gpu_dashi_audio_nested import NestedChart,validate_audio_binding
+    from gpu_dashi_audio_projection import compile_audio_magnitude
+    from types import SimpleNamespace
+    rng=np.random.default_rng(369);cases=0
+    for dtype in (np.dtype("complex64"),np.dtype("complex128")):
+        real=np.float32 if dtype.itemsize==8 else np.float64
+        for n in (4,18,128,1024,16384):
+            a=rng.random((10,n//2+1));a/=np.linalg.norm(a,axis=1,keepdims=True);a=a.astype(real)
+            c=NestedChart(a,(2,4,16,64))
+            parent=compile_audio_magnitude(n,dtype,fixture_schedule)
+            w=dtype.itemsize//4
+            check_flow(parent.ops,tuple((i%2,(i+1)%2,-1) for i in range(len(parent.ops))),{0:parent.n*w},len(parent.ops)%2,parent.result_n*w,w,False)
+            owner=SimpleNamespace(p=parent,final=len(parent.ops)%2)
+            cumulative=np.zeros_like(a)
+            for level in range(len(c.levels)):
+                groups=[tuple(range(c.pairs))] if level==0 else [(j,) for j in range(c.pairs)]
+                for pairs in groups:
+                    p=c.query(level,pairs,initial=level==0);b=p.ops[0]
+                    validate_audio_binding(p,{(0,0):(owner,owner.final,p.n*dtype.itemsize)})
+                    check_flow(p.ops,((0,1,-1),),{},1,p.result_n*w,w,False,{(0,0):(("parent",owner.final),p.n*w)})
+                    offsets=b.phase[:c.pairs+2];idx=b.phase[c.pairs+2:]
+                    for j in range(c.rows):
+                        lo,hi=map(int,offsets[j//2:j//2+2])
+                        v=b.table[lo:hi].imag if j%2 else b.table[lo:hi].real
+                        row=c.order[j]
+                        assert not np.any((cumulative[row,idx[lo:hi]]!=0)&(v!=0))
+                        cumulative[row,idx[lo:hi]]+=v
+                    cases+=1
+                assert np.all(cumulative<=a)
+                assert np.all(np.linalg.norm((a-cumulative).astype(np.float64),axis=1)<=c.tail[level]+1e-12)
+            assert np.array_equal(cumulative,a)
+    print(json.dumps({"nested_host_queries":cases,"gpu":False}),flush=True)
+
 def packed_readback(z):
     # Explicit comparator postprocessing: same packed transform and output
     # features, not a claim that VkFFT lacks its own real/resident path.
@@ -172,6 +206,6 @@ def main():
     ap.add_argument("--sizes",type=int,nargs="+",default=[4096,8192,16384])
     ap.add_argument("--repeats",type=int,default=8);args=ap.parse_args()
     if not 3<=args.repeats<=32 or any(n<4 or n>65536 or n%2 for n in args.sizes):raise ValueError("fixture budget")
-    host_checks();sparse_host_checks()
+    host_checks();sparse_host_checks();nested_host_checks()
     if args.execute_gpu:gpu_checks(args)
 if __name__=="__main__":main()
