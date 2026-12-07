@@ -88,25 +88,35 @@ impl PcmWindows {
 }
 /// Same window/backend used for dictionary and observation. Fixed harmonic
 /// family, not a learned or universally calibrated physical instrument model.
+#[derive(Clone,Copy,Debug)]
+pub struct HarmonicFamily {pub decay:f64,pub fundamental:f64}
 pub struct AcousticStream<B:MagnitudeBackend>{
-    backend:B, receiver:HarmonicReceiver, pcm:PcmWindows,
+    backend:B, receivers:Vec<HarmonicReceiver>, pcm:PcmWindows,
     sweeps:usize, bass_fraction:f64,
 }
 impl<B:MagnitudeBackend> AcousticStream<B>{
-    pub fn new(mut backend:B,rate:u32,hop:usize,start:u64,notes:Vec<u8>,
+    pub fn new(backend:B,rate:u32,hop:usize,start:u64,notes:Vec<u8>,
                harmonics:usize,decay:f64,sweeps:usize,bass_fraction:f64)
                ->Result<Self,&'static str>{
+        Self::new_bank(backend,rate,hop,start,notes,harmonics,&[HarmonicFamily{decay,fundamental:1.}],sweeps,bass_fraction)
+    }
+    pub fn new_bank(mut backend:B,rate:u32,hop:usize,start:u64,notes:Vec<u8>,harmonics:usize,
+                    families:&[HarmonicFamily],sweeps:usize,bass_fraction:f64)->Result<Self,&'static str>{
         let n=backend.len();
         if !(8000..=192000).contains(&rate) || notes.is_empty() || notes.len()>128
             || notes.iter().any(|&p|p>127) || notes.windows(2).any(|w|w[0]>=w[1])
-            || !(1..=16).contains(&harmonics) || !decay.is_finite() || decay<0. || decay>4.
+            || !(1..=16).contains(&harmonics) || families.is_empty() || families.len()>4
+            || families.iter().any(|f| !f.decay.is_finite() || f.decay<0. || f.decay>4. || !f.fundamental.is_finite() || f.fundamental<=0. || f.fundamental>1.)
+            || (n/2+1).checked_mul(notes.len()).and_then(|x|x.checked_mul(families.len())).map_or(true,|x|x>8_388_736)
             || !(1..=256).contains(&sweeps) || !bass_fraction.is_finite()
             || bass_fraction<=0. || bass_fraction>1. {
             return Err("invalid acoustic configuration");
         }
         let pcm=PcmWindows::new(n,hop,start)?;
-        let mut columns=Vec::with_capacity(notes.len());
+        let mut receivers=Vec::with_capacity(families.len());
         let mut fixture=vec![0.;n];
+        for family in families{
+        let mut columns=Vec::with_capacity(notes.len());
         for &p in &notes{
             let f=440.*2f64.powf((p as f64-69.)/12.);
             if f>=rate as f64/2.{return Err("fundamental outside Nyquist");}
@@ -114,26 +124,33 @@ impl<B:MagnitudeBackend> AcousticStream<B>{
             for h in 1..=harmonics{
                 if f*h as f64>=rate as f64/2.{break;}
                 let w=std::f64::consts::TAU*f*h as f64/rate as f64;
-                let amp=(h as f64).powf(-decay);
+                let amp=(h as f64).powf(-family.decay)*if h==1{family.fundamental}else{1.};
                 for i in 0..n{fixture[i]+=amp*(w*i as f64).cos()*pcm.window[i];}
             }
             let col=backend.magnitude(&fixture)?;
             if col.len()!=n/2+1{return Err("backend spectrum shape");}
             columns.push(col);
         }
-        let receiver=HarmonicReceiver::new(notes,columns)?;
-        Ok(Self{backend,receiver,pcm,sweeps,bass_fraction})
+        receivers.push(HarmonicReceiver::new(notes.clone(),columns)?);
+        }
+        Ok(Self{backend,receivers,pcm,sweeps,bass_fraction})
     }
     pub fn backend_identity(&self)->&'static str{self.backend.identity()}
     pub fn next_sample(&self)->u64{self.pcm.next_sample()}
     pub fn reset(&mut self,start:u64){self.pcm.reset(start);}
     pub fn push<F>(&mut self,start:u64,samples:&[f64],mut emit:F)->Result<(),&'static str>
     where F:FnMut(u64,Fit)->Result<(),&'static str>{
-        let (b,r)=(&mut self.backend,&self.receiver);
+        if self.receivers.len()!=1{return Err("use push_bank for multiple harmonic families");}
+        self.push_bank(start,samples,|end,mut fits|emit(end,fits.pop().ok_or("empty bank")?))
+    }
+    pub fn push_bank<F>(&mut self,start:u64,samples:&[f64],mut emit:F)->Result<(),&'static str>
+    where F:FnMut(u64,Vec<Fit>)->Result<(),&'static str>{
+        let (b,rs)=(&mut self.backend,&self.receivers);
         let sweeps=self.sweeps;let fraction=self.bass_fraction;
         self.pcm.push(start,samples,|end,x|{
             let y=b.magnitude(x)?;
-            emit(end,r.fit(&y,sweeps,fraction)?)
+            let fits=rs.iter().map(|r|r.fit(&y,sweeps,fraction)).collect::<Result<Vec<_>,_>>()?;
+            emit(end,fits)
         })
     }
 }

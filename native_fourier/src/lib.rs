@@ -168,3 +168,6 @@ pub mod audio_reference;
 
 /// Causal PCM windows and explicit original-plan CPU reference backend.
 pub mod audio_stream;
+
+/// Approximate chord names, preserving equal-support aliases.
+pub mod audio_chord_rank;

@@ -194,3 +194,39 @@ their configuration and retention are separately controlled. Treat
 these as quality, service, privacy, security, AI risk and accessibility
 design controls; no claim of certification to ISO 9001/27001/27701/42001,
 NIST AI RMF or other named standards, nor a complete compliance audit.
+
+## P4. No-oracle chord candidates and harmonic-family mismatch
+
+[Chord ranker](../native_fourier/src/audio_chord_rank.rs) enumerates 204
+root/quality templates (17 shapes, all twelve transpositions). Soft
+support cost is sum of absolute differences between binary template
+and clipped normalized chroma. Identical masks have identical scores;
+all tied names are retained, not reduced to one root. Optional exact
+support interval filters templates; this does not make the soft cost a
+probability. Zero/threshold silence has no candidates. Noise rejection
+threshold and label confidence are not yet calibrated.
+
+The original stream now supports a bounded bank of up to four
+precomputed harmonic families, total dictionary cells capped at
+8,388,736. Each frame shares the actual FFT across fits. Single-family
+API remains explicit; bank API returns every fit. CLI selects lowest
+magnitude residual heuristically and outputs all family residuals and
+the selected fit's tied chord labels. This is not guaranteed physical
+family identification, and ties/near ties across families remain
+unresolved by the CLI's selected-family view.
+
+[Independent rank/bank checker](../scripts/check_audio_chord_rank_bank.py):
+204 exact template controls plus silence. Synthetic PCM-like
+floating mixtures, 48kHz, N=16384, 45 notes, six harmonics, random
+phases/amplitudes, Gaussian noise sigma .02; 96 chords per family,
+no true note-count input. Single ordinary dictionary recovered only
+correct-mask top candidates on 96/96 matched and 2/96 mismatched
+strong-overtone mixtures (correct mask included on 20/96 latter).
+Two matched families selected by residual: 96/96 and 86/96 respectively;
+correct mask included on 96/96 and 86/96. These are designed synthetic
+fixtures, not held-out instrument, jazz, microphone or SOTA results.
+Distinct names for same mask remain ambiguous. Checker blob
+27e9443db9f51c8f9a765fa388712c7c8dd042fd.
+Next: real corpus and open-set/no-chord calibration, mixed timbres,
+tuning, bass/context scoring, family uncertainty, calibrated band
+producer, actual native Rust acceptance and admitted Vulkan consumer.
