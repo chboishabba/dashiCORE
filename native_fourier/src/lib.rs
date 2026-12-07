@@ -174,3 +174,5 @@ pub mod audio_chord_rank;
 
 pub mod audio_real_fft;
 pub mod audio_phase369;
+
+pub mod audio_context;

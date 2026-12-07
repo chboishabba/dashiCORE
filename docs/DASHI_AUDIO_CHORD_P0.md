@@ -435,3 +435,29 @@ destructive interference explicitly, including the zero-resultant 369
 case. It does not infer caps or microphone error from NNLS. Connect to
 original nonnegative row envelope only when dictionary amplitude model
 and cap/error units are actually established.
+
+### P7.2 Bounded transport and temporal context
+
+The original dense frame ABI remains unchanged. Sparse bridge sends
+timestamp + 90 lower projections + 90 upper projections + two energy
+bounds only to Rust audio_projected fit-bounded. The caller provides
+head error and energy bands; absence of physical/FP calibration is
+not silently replaced by a fit residual. Retain every family whose
+optimum lower bound is <= best upper bound. Output candidate chroma
+and fit diagnostics, not a falsely certain chord label. Increases
+host transport versus the dense-statistic bridge but GPU readback
+remains the same 46 complex slots.
+
+[Temporal context](../native_fourier/src/audio_context.rs) implements
+bounded forward/backward integer min-plus inference over tagged chord
+states. Transition costs use shortest fifths distance in q=7p mod12
+and mask symmetric difference; explicit silence cost. Lower
+min-marginals are compared to the best upper path cost; any true
+optimal path under the admitted emission intervals is retained.
+Survivors can be an outer approximation, not a jointly feasible
+path set. rank_sequence reuses the original chord ranker with
+explicit heuristic score bands and configurable candidate delta;
+no trained probability, no causal streaming integration yet.
+If using delta<12, guarantee is only over retained vocabulary.
+This is a bounded offline context receiver, not yet beat-aligned
+key/cadence or corpus acceptance.

@@ -25,7 +25,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         for r in b.receivers(){for row in r.normalized_columns(){for v in row{w.write_all(&v.to_le_bytes())?;}}}
         w.flush()?;return Ok(());
     }
-    if a.len()!=3||a[1]!="fit"{return Err("usage: audio_projected prepare RATE N | fit DICTIONARY".into());}
+    if a.len()!=3||!matches!(a[1].as_str(),"fit"|"fit-bounded"){return Err("usage: audio_projected prepare RATE N | fit DICTIONARY | fit-bounded DICTIONARY".into());}
+    let bounded=a[1]=="fit-bounded";
     let mut f=io::BufReader::new(File::open(&a[2])?);
     let mut magic=[0;8];f.read_exact(&mut magic)?;if &magic!=MAGIC{return Err("invalid dictionary magic".into());}
     let rate=get_u32(&mut f)?;let n=get_u32(&mut f)?;config(rate,n)?;
@@ -43,6 +44,23 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let end=u64::from_le_bytes(ts);
         if end<n as u64||last.map_or(false,|x|end<=x){return Err("unordered projection frame".into());}last=Some(end);
         let mut z=Vec::with_capacity(ROWS);for _ in 0..ROWS{z.push(get_f64(&mut input)?);}
+        if bounded{
+            let mut hi=Vec::with_capacity(ROWS);for _ in 0..ROWS{hi.push(get_f64(&mut input)?);}
+            let energy=(get_f64(&mut input)?,get_f64(&mut input)?);
+            let mut fits=Vec::new();
+            for (j,r) in receivers.iter().enumerate(){
+                fits.push(r.fit_bounded(&z[j*NOTES..(j+1)*NOTES],&hi[j*NOTES..(j+1)*NOTES],energy,32,0.1)?);
+            }
+            let upper=fits.iter().map(|f|f.optimum_upper).fold(f64::INFINITY,f64::min);
+            write!(out,"{{\"end_sample\":{},\"bounded_model_diagnostics\":[",end)?;
+            for (j,f) in fits.iter().enumerate(){
+                if j>0{write!(out,",")?;}
+                write!(out,"{{\"family\":{},\"retained\":{},\"optimum_lower\":{},\"optimum_upper\":{},\"gap_upper\":{},\"prediction_radius\":{},\"candidate_chroma\":[",j,f.optimum_lower<=upper,f.optimum_lower,f.optimum_upper,f.gap_upper,f.prediction_radius)?;
+                for (i,v) in f.chroma.iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"{}",v)?;}
+                write!(out,"]}}")?;
+            }
+            writeln!(out,"]}}")?;out.flush()?;continue;
+        }
         let energy=get_f64(&mut input)?;
         let mut fits=Vec::new();
         for (j,r) in receivers.iter().enumerate(){

@@ -44,3 +44,42 @@ class RustAudioProjection:
         raw=frame_bytes(end,z,q);self.last=end
         return raw,ms
     def close(self):self.owner.close()
+
+def bounded_frame_bytes(end,head,tail,head_error,energy):
+    """Explicit full-projection bands for fit-bounded, not the dense ABI.
+
+    head_error must bound arithmetic/measurement discrepancy for each
+    retained dot. energy bounds the true same-model spectrum energy.
+    Output floating arithmetic is outward nudged, not a formal FP proof.
+    """
+    h=np.asarray(head);t=np.asarray(tail);e=np.asarray(head_error)
+    ql,qu=energy
+    if type(end) is not int or not 0<=end<2**64 or any(x.shape!=(90,) for x in (h,t,e)):
+        raise ValueError("bounded projection ABI")
+    if any(not np.all(np.isfinite(x)) or np.any(x<0) for x in (h,t,e)) or not np.isfinite(ql) or not np.isfinite(qu) or not 0<=ql<=qu:
+        raise ValueError("invalid calibrated projection error")
+    lo=np.maximum(0.,np.nextafter(h-e,-np.inf))
+    radius=np.nextafter(t*np.nextafter(np.sqrt(qu),np.inf),np.inf)
+    hi=np.nextafter(np.nextafter(h+e,np.inf)+radius,np.inf)
+    if not np.all(np.isfinite(hi)):raise ValueError("projection bound overflow")
+    return struct.pack("<Q",end)+lo.astype("<f8").tobytes()+hi.astype("<f8").tobytes()+struct.pack("<dd",ql,qu)
+
+class RustSparseAudioProjection:
+    def __init__(self,handles,dictionary,schedule,keep,workspace_limit=256<<20):
+        from gpu_dashi_audio_sparse import compile_sparse_audio,ResidentSparseAudioProjection
+        self.rate,self.n,rows,self.dictionary_sha256=load_dictionary(dictionary)
+        p=compile_sparse_audio(self.n,np.complex128,schedule,rows,keep,workspace_limit)
+        self.owner=ResidentSparseAudioProjection(handles,p)
+        self.window=np.hanning(self.n);self.last=None
+    def project_frame(self,end,pcm,error_band):
+        x=np.asarray(pcm)
+        if type(end) is not int or not self.n<=end<2**64 or self.last is not None and end<=self.last:
+            raise ValueError("unordered PCM frame")
+        if x.shape!=(self.n,) or x.dtype!=np.float64 or not np.all(np.isfinite(x)) or np.any(abs(x)>1):
+            raise ValueError("normalized PCM frame required")
+        h,q,t,ms=self.owner.project_head(x*self.window)
+        # Explicit caller calibration, never synthesize error from fit residual.
+        e,energy=error_band(h,q)
+        raw=bounded_frame_bytes(end,h,t,e,energy);self.last=end
+        return raw,ms
+    def close(self):self.owner.close()
