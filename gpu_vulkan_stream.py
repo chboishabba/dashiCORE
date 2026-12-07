@@ -62,13 +62,19 @@ def validate_plan(sizes, stages, uploads, downloads):
     return frozenset(required),frozenset(initialized)
 
 class ResidentStream:
-    def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None, shader_dir=None):
+    def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None, shader_dir=None,
+                 queue_policy="auto", queue_family_index=None, fence_timeout_ns=None):
         _require_vk()
         if type(max_allocation_bytes) is not int or max_allocation_bytes<=0:
             raise ValueError("explicit stream allocation budget")
         directory=None if shader_dir is None else Path(shader_dir).resolve(strict=True)
         if directory is not None and not directory.is_dir():raise ValueError("shader directory")
-        self.handles=create_vulkan_handles(VulkanDispatchConfig(device_index=device_index,memory_mode="device_local"))
+        if fence_timeout_ns is not None and (type(fence_timeout_ns) is not int or not 0<fence_timeout_ns<2**64-1):
+            raise ValueError("explicit finite fence deadline")
+        self.fence_timeout_ns=fence_timeout_ns
+        self.submission_state="idle"
+        self.handles=create_vulkan_handles(VulkanDispatchConfig(device_index=device_index,memory_mode="device_local",
+            queue_policy=queue_policy,queue_family_index=queue_family_index))
         self.device=self.handles.device;self.queue=self.handles.queue
         self.cap=max_allocation_bytes;self.allocated=0;self.slots={};self.staging={}
         self.initialized=set();self.destroy=[];self.programs=[];self.closed=False;self.poisoned=False
@@ -86,10 +92,16 @@ class ResidentStream:
             # fields while the owning VkPhysicalDeviceProperties is live.
             self.limits=SimpleNamespace(**{n:int(getattr(props.limits,n)) for n in (
                 "maxStorageBufferRange","maxPerStageDescriptorStorageBuffers",
-                "maxDescriptorSetStorageBuffers","maxPushConstantsSize")},
+                "maxDescriptorSetStorageBuffers","maxPushConstantsSize","maxComputeSharedMemorySize",
+                "maxComputeWorkGroupInvocations")},
+                maxComputeWorkGroupSize=tuple(int(props.limits.maxComputeWorkGroupSize[i]) for i in range(3)),
                 maxComputeWorkGroupCount=tuple(int(props.limits.maxComputeWorkGroupCount[i]) for i in range(3)))
             self.device_info=dict(vendor_id=int(props.vendorID),device_id=int(props.deviceID),
                 device_name=str(props.deviceName),device_type=int(props.deviceType))
+            families=vk.vkGetPhysicalDeviceQueueFamilyProperties(self.handles.physical_device)
+            self.device_info.update(queue_policy=queue_policy,queue_family_index=self.handles.queue_family_index,
+                queue_index=0,queue_flags=int(families[self.handles.queue_family_index].queueFlags),
+                queue_families=[dict(index=i,flags=int(f.queueFlags),count=int(f.queueCount)) for i,f in enumerate(families)])
         except BaseException:
             if self.compiled is not None:self.compiled.cleanup()
             self.handles.close();self.closed=True;raise
@@ -223,7 +235,10 @@ class ResidentStream:
                 vk.vkCmdPushConstants(cmd,pl,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,len(s.push),raw)
             vk.vkCmdDispatch(cmd,*s.groups)
             self._barrier(cmd,all_dev,all_dev,rw,rw)
-            hashes.append(dict(shader=s.shader,source_sha256=source_hash,spv_sha256=spv_hash))
+            hashes.append(dict(shader=s.shader,source_sha256=source_hash,spv_sha256=spv_hash,
+                groups=list(s.groups),push_hex=s.push.hex(),ports=[dict(binding=i,name=p.name,access=p.access,
+                    bytes=self.slots[p.name][-1],shape=list(self.slots[p.name][2]),dtype=str(self.slots[p.name][3]))
+                    for i,p in enumerate(s.ports)]))
         for n in downloads:
             vk.vkCmdCopyBuffer(cmd,self.slots[n][0],self.staging[n][0],1,
                 [vk.VkBufferCopy(srcOffset=0,dstOffset=0,size=self.slots[n][-1])])
@@ -236,6 +251,10 @@ class ResidentStream:
     def close(self):
         if self.closed:return
         if threading.get_ident()!=self.thread:raise RuntimeError("resident queue is single-owner/thread")
+        # An ambiguous submit/wait is not retirement. Never issue another driver
+        # call or destroy the closure; the independently supervised child exits.
+        if self.submission_state=="unretired":
+            raise RuntimeError("unretired Vulkan submission: quarantine until process teardown")
         # Do not free potentially in-flight resources on a failed wait.
         lost=getattr(vk,"VkErrorDeviceLost",())
         try:vk.vkDeviceWaitIdle(self.device)
@@ -275,8 +294,13 @@ class Program:
         vk.vkResetFences(o.device,1,[self.fence])
         try:
             begin=time.perf_counter()
-            vk.vkQueueSubmit(o.queue,1,[vk.VkSubmitInfo(commandBufferCount=1,pCommandBuffers=[self.cmd])],self.fence)
-            vk.vkWaitForFences(o.device,1,[self.fence],vk.VK_TRUE,0xFFFFFFFFFFFFFFFF)
+            o.submission_state="unretired"
+            result=vk.vkQueueSubmit(o.queue,1,[vk.VkSubmitInfo(commandBufferCount=1,pCommandBuffers=[self.cmd])],self.fence)
+            if result not in (None,vk.VK_SUCCESS):raise RuntimeError("Vulkan submit did not succeed: "+str(result))
+            result=vk.vkWaitForFences(o.device,1,[self.fence],vk.VK_TRUE,
+                o.fence_timeout_ns if o.fence_timeout_ns is not None else 0xFFFFFFFFFFFFFFFF)
+            if result not in (None,vk.VK_SUCCESS):raise RuntimeError("Vulkan fence did not retire: "+str(result))
+            o.submission_state="retired"
             wait=time.perf_counter()-begin
         except BaseException:
             o.poisoned=True;raise
