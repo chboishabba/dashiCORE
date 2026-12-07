@@ -650,3 +650,23 @@ enclosures against SciPy NNLS, 200 singular refusals, tighter than
 shifted dual gap in 97 cases. These are independent Python diagnostics.
 Executed blobs 8c32c9105eb248210cc6c4949e1f42de06366675 and
 e04bff6480253b325736a9fead5576ebed3da788.
+
+### P9.2 Matched acceptance gate
+
+Existing [audio graph harness](../check_dashi_audio_projection.py)
+now offers --native-host with --fit for the actual Rust revision
+protocol (no GPU); --execute-gpu --compare-adaptive explicitly invokes
+[policy comparison](../check_audio_policy_acceptance.py). Requires
+prior operational hardware admission, native schedule/fit binaries,
+FP64 Vulkan/shader build acceptance and SciPy reference. Runs dense,
+fixed64, uniform, width and costed policies sequentially against
+identical dictionary and windowed PCM fixtures; same bounded Rust
+consumer. Checks actual head/energy versus literal retained supports
+and retains independent SciPy NNLS winners. Reports cold frame and
+warm median, per-frame decisions, entry count, query count, actual
+wall latency, setup/prepare and adaptive subphase metrics.
+Benchmark bands are fixed synthetic tolerance contracts and checked
+against independent reference; not physical error certificates.
+Near ties may conservatively fail the reference test; no fallback,
+no recovery on uncertainty. Separate strict VkFFT gate remains
+unchanged. Harness source-written, not compiled or GPU-executed.

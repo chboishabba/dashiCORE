@@ -202,10 +202,21 @@ def gpu_checks(args):
 
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--execute-gpu",action="store_true")
+    ap.add_argument("--compare-adaptive",action="store_true")
+    ap.add_argument("--native-host",action="store_true")
     ap.add_argument("--rust");ap.add_argument("--fit");ap.add_argument("--device",type=int,default=0)
     ap.add_argument("--sizes",type=int,nargs="+",default=[4096,8192,16384])
     ap.add_argument("--repeats",type=int,default=8);args=ap.parse_args()
     if not 3<=args.repeats<=32 or any(n<4 or n>65536 or n%2 for n in args.sizes):raise ValueError("fixture budget")
     host_checks();sparse_host_checks();nested_host_checks()
-    if args.execute_gpu:gpu_checks(args)
+    if args.native_host:
+        if not args.fit:raise ValueError("native Rust binary required")
+        from check_audio_policy_acceptance import native_host
+        native_host(args.fit)
+    if args.compare_adaptive and not args.execute_gpu:raise ValueError("physical adaptive comparison requires explicit --execute-gpu and operational admission")
+    if args.execute_gpu:
+        if args.compare_adaptive:
+            from check_audio_policy_acceptance import compare
+            compare(args)
+        else:gpu_checks(args)
 if __name__=="__main__":main()
