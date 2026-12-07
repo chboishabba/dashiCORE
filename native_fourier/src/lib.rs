@@ -150,3 +150,6 @@ pub mod packed;
 
 // Exact higher-root scalar execution of the existing stage plan.
 pub mod cyclotomic;
+
+// Original ramified E8 gather, dual labels and exact mixed-axis stages.
+pub mod e8_smith;
