@@ -88,6 +88,17 @@ def admitted_spirv(source, shader, source_bytes, *, manifest_path, manifest_sha2
         raise ValueError("admitted SPIR-V bytes")
     return code
 
+def setup_object(cache, key, create):
+    """Intern an immutable object within one exclusive resident stream."""
+    if key not in cache:
+        cache[key]=create()
+    return cache[key]
+
+def descriptor_key(layout, ports, slots):
+    # Exact layout object and actual immutable buffer slot, in binding order.
+    # Access mode affects the dispatch plan, not the descriptor contents.
+    return (id(layout),tuple((p.name,id(slots[p.name]),slots[p.name][-1]) for p in ports))
+
 class ResidentStream:
     def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None, shader_dir=None,
                  queue_policy="auto", queue_family_index=None, fence_timeout_ns=None, setup_only=False):
@@ -109,6 +120,11 @@ class ResidentStream:
         self.initialized=set();self.destroy=[];self.programs=[];self.closed=False;self.poisoned=False
         self.submissions=0;self.uploaded=0;self.downloaded=0;self.dispatches=0
         self.pipeline_cache={};self.thread=threading.get_ident()
+        self.reuse_setup=bool(os.environ.get("X369_ADMITTED_SPIRV_MANIFEST") and
+                              os.environ.get("X369_ADMITTED_SPIRV_SHA256"))
+        self.layout_objects={};self.descriptor_objects={};self.command_pools={}
+        self.setup_counts=dict(descriptor_requests=0,descriptor_creates=0,layout_requests=0,layout_creates=0,
+                               command_pool_requests=0,command_pool_creates=0)
         self.shader_dir=directory
         self.compiled=None
         try:
@@ -210,12 +226,20 @@ class ResidentStream:
             code=spv.read_bytes()
         bindings=[vk.VkDescriptorSetLayoutBinding(binding=i,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptorCount=1,stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(len(stage.ports))]
-        layout=self._own(vk.vkCreateDescriptorSetLayout,vk.vkDestroyDescriptorSetLayout,
-            vk.VkDescriptorSetLayoutCreateInfo(bindingCount=len(bindings),pBindings=bindings))
-        ranges=[vk.VkPushConstantRange(stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT,offset=0,size=len(stage.push))] if stage.push else []
-        pl=self._own(vk.vkCreatePipelineLayout,vk.vkDestroyPipelineLayout,
-            vk.VkPipelineLayoutCreateInfo(setLayoutCount=1,pSetLayouts=[layout],
-                pushConstantRangeCount=len(ranges),pPushConstantRanges=ranges or None))
+        def create_layout():
+            self.setup_counts["layout_creates"]+=1
+            layout=self._own(vk.vkCreateDescriptorSetLayout,vk.vkDestroyDescriptorSetLayout,
+                vk.VkDescriptorSetLayoutCreateInfo(bindingCount=len(bindings),pBindings=bindings))
+            ranges=[vk.VkPushConstantRange(stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT,offset=0,size=len(stage.push))] if stage.push else []
+            pl=self._own(vk.vkCreatePipelineLayout,vk.vkDestroyPipelineLayout,
+                vk.VkPipelineLayoutCreateInfo(setLayoutCount=1,pSetLayouts=[layout],
+                    pushConstantRangeCount=len(ranges),pPushConstantRanges=ranges or None))
+            return layout,pl
+        # Every binding has the same original storage-buffer type, count
+        # and compute-stage flags. Only arity and push extent vary.
+        self.setup_counts["layout_requests"]+=1
+        layout,pl=(setup_object(self.layout_objects,(len(bindings),len(stage.push)),create_layout)
+                   if self.reuse_setup else create_layout())
         sm=self._own(vk.vkCreateShaderModule,vk.vkDestroyShaderModule,
             vk.VkShaderModuleCreateInfo(codeSize=len(code),pCode=code))
         si=vk.VkPipelineShaderStageCreateInfo(stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=sm,pName="main")
@@ -226,6 +250,14 @@ class ResidentStream:
         self.pipeline_cache[key]=result;return result
 
     def _descriptor(self,layout,ports):
+        self.setup_counts["descriptor_requests"]+=1
+        if self.reuse_setup:
+            return setup_object(self.descriptor_objects,descriptor_key(layout,ports,self.slots),
+                                lambda:self._new_descriptor(layout,ports))
+        return self._new_descriptor(layout,ports)
+
+    def _new_descriptor(self,layout,ports):
+        self.setup_counts["descriptor_creates"]+=1
         pool=self._own(vk.vkCreateDescriptorPool,vk.vkDestroyDescriptorPool,
             vk.VkDescriptorPoolCreateInfo(maxSets=1,poolSizeCount=1,pPoolSizes=[
                 vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,descriptorCount=len(ports))]))
@@ -250,8 +282,15 @@ class ResidentStream:
         self._active();stages=tuple(stages);uploads=tuple(uploads);downloads=tuple(downloads)
         required,produced=validate_plan(self.slots,stages,uploads,downloads)
         for n in uploads+downloads:self._stage(n)
-        pool=self._own(vk.vkCreateCommandPool,vk.vkDestroyCommandPool,
-            vk.VkCommandPoolCreateInfo(queueFamilyIndex=self.handles.queue_family_index))
+        def create_pool():
+            self.setup_counts["command_pool_creates"]+=1
+            return self._own(vk.vkCreateCommandPool,vk.vkDestroyCommandPool,
+                vk.VkCommandPoolCreateInfo(queueFamilyIndex=self.handles.queue_family_index))
+        self.setup_counts["command_pool_requests"]+=1
+        # No reset or free of any individual command buffer until whole
+        # stream retirement. Each program still has its own command and fence.
+        pool=(setup_object(self.command_pools,self.handles.queue_family_index,create_pool)
+              if self.reuse_setup else create_pool())
         cmd=vk.vkAllocateCommandBuffers(self.device,vk.VkCommandBufferAllocateInfo(
             commandPool=pool,level=vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY,commandBufferCount=1))[0]
         fence=self._own(vk.vkCreateFence,vk.vkDestroyFence,vk.VkFenceCreateInfo())
