@@ -385,3 +385,27 @@ claims. No success emitted after a mismatch. No hidden fallback or
 automatic recovery. This harness is source-written, not executed here.
 Audio graph now checks literal mixed-radix gather chart against its
 actual stage sequence and refuses external buffer borrowing.
+
+## P7. Structured paired harmonic support
+
+[Paired sparse plan](../gpu_dashi_audio_sparse.py) retains the largest K
+weights per row, pairs the same note across the two equal family axes,
+and uses the sorted union of their retained frequency indices. The
+[resident sparse shader](../gpu_shaders/dashi_fft_audio_sparse_project.comp)
+shares a magnitude load across the pair, computes the full energy
+separately, and emits the same scalar-pair ABI. Both metadata spans,
+sorted indices, normalized-row upper norm, zero padding, LDS, shader
+identity, graph direction and original initialized prefixes are admitted.
+No alternate device owner. Explicit sparse class returns head, energy,
+and outward dyadic omitted norms in original family-major order; the
+ordinary dense wrapper refuses a sparse graph. The tail is computed
+using integer squares of ceil(weight*2^40) and ceil integer square root.
+For exact y>=0, 0<=A^Ty-B^Ty<=tail*sqrt(q), per row. No device rounding
+or physical microphone error included. Native consumer must use
+intervals rather than feed a truncated projection into the original
+exact-statistics fit. No implicit dense rerun; caller chooses acquisition.
+At N16384 independent NumPy reconstruction of the two existing harmonic
+families gave max tail norm 0.00180751 for K64 and 3255 paired entries
+vs 368685 dense entries (113.27x count reduction excluding energy,
+index overhead and FFT). This is a setup-side diagnostic, not compiled
+Rust dictionary byte equivalence, GPU timing or SOTA accuracy.

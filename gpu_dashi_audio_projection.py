@@ -45,13 +45,13 @@ def compile_audio_projection(n,dtype,schedule,columns,workspace_limit=256<<20):
 def validate_audio_plan(p):
     from gpu_dashi_descriptor_admission import fp_spans
     from gpu_dashi_metadata_admission import check_fp_metadata
-    audio=any(op.kind in ("audio_magnitude","audio_project") for op in p.ops)
+    audio=any(op.kind in ("audio_magnitude","audio_project","audio_sparse_project") for op in p.ops)
     if not audio and p.algorithm!="audio-projection":return
     _need(audio and p.algorithm=="audio-projection" and not p.inverse and p.modulus is None
           and p.dtype in (np.dtype("complex64"),np.dtype("complex128"))
           and 1<=p.n<=32768 and len(p.ops)>=2,"audio graph contract")
     a,b=p.ops[-2:]
-    _need(a.kind=="audio_magnitude" and b.kind=="audio_project" and
+    _need(a.kind=="audio_magnitude" and b.kind in ("audio_project","audio_sparse_project") and
           a.params==(p.n,p.n+1,0,0) and a.n==p.n+1 and
           b.params[0]==a.n and b.n==p.result_n,"audio graph extents")
     # Existing native compiler and metadata owner still validate CT stages.
@@ -107,12 +107,14 @@ def unpack_statistics(result,p):
 
 def dictionary_receipt(p):
     validate_audio_plan(p)
-    return hashlib.sha256(p.ops[-1].table.tobytes()).hexdigest()
+    op=p.ops[-1]
+    return hashlib.sha256(op.table.tobytes()+(op.phase.tobytes() if op.phase is not None else b"")).hexdigest()
 
 class ResidentAudioProjection:
     def __init__(self,handles,plan):
         from gpu_dashi_fourier_resident import ResidentFourier
         validate_audio_plan(plan)
+        _need(plan.ops[-1].kind=="audio_project","sparse projections require the explicit interval consumer")
         self.plan=plan;self.dictionary_sha256=dictionary_receipt(plan)
         self.owner=ResidentFourier(handles,plan)
     def project(self,frame):

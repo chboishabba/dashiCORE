@@ -180,6 +180,17 @@ def fp_spans(kind,params,out,table,phase,item_words):
     if kind=="audio_magnitude":
         need(1<=a<=32768 and b==a+1 and c==d==0 and phase is None and len(table)==b,"audio magnitude geometry")
         return result(a,b,b*item_words)
+    if kind=="audio_sparse_project":
+        need(2<=a<=32769 and 1<=b<=512 and c==(b+2)//2 and
+             0<d<=8_388_736 and phase is not None and len(table)==d and len(phase)==c+1+d,
+             "audio sparse projection extent")
+        offsets=list(map(int,phase[:c+1]));idx=phase[c+1:]
+        need(offsets[0]==0 and offsets[-1]==d and all(x<=y for x,y in zip(offsets,offsets[1:])),
+             "audio sparse offsets")
+        for x,y in zip(offsets,offsets[1:]):
+            v=list(map(int,idx[x:y]))
+            need(all(0<=k<a for k in v) and all(l<r for l,r in zip(v,v[1:])),"audio sparse indices")
+        return result(a,c,d*item_words,c+1+d)
     if kind=="audio_project":
         need(2<=a<=32769 and 1<=b<=512 and c==(b+2)//2 and d==0 and
              a*b<=8_388_736 and phase is None and len(table)==a*c,"audio projection geometry")
