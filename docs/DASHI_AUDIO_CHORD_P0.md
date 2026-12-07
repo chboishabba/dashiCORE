@@ -600,3 +600,33 @@ wall separately. Parent setup is separately retained. Returned legacy
 ms is only query submission wall; use metrics for total workload.
 These are instrumentation fields, not measured numbers in this round.
 See formal companion dashi_agda #1582 commit 060b0222.
+
+## P9. Shared decision geometry and costed acquisition
+
+The independent chord-score intervals lose the common terms. For binary
+mask m and occupancy o, C_m(o)=sum o_i+sum_{i in m}(1-2o_i).
+For fixed m, its favourable corner (upper occupancy on m, lower elsewhere)
+simultaneously minimizes C_m-C_n for EVERY competitor n. Thus m can
+minimize somewhere in the rectangular occupancy box iff it minimizes
+at this corner. Actual chroma may occupy a smaller set; retain these
+as outer alternatives, with silence and all equal-mask aliases.
+Use tighter coordinate ratio bounds accounting for the coordinate's
+own contribution to the peak. Native rank_bounded now checks the
+actual shared score differences; no change to the original point rank.
+For conditioned NNLS, the same normal-cone residual s also implies
+objective gap <= s^2/(2 lambda) by maximizing s*d-lambda*d^2/2.
+Intersect with the original dual bound; retain fallback if singular.
+Floating evaluation is not certified rounding.
+
+Rust reports intersected projection widths and distinct-mask disagreement
+weights 1+4p(1-p), with p the fraction of surviving masks containing
+the pitch class. This heuristic preserves a positive baseline because
+notes are coupled through G. The chart precomputes actual paired union
+entry counts. Costed scheduling selects a same-next-level prefix by
+weighted potential interval-width reduction / (entries + submission
+charge). Not a guarantee of elimination or a hardware latency model.
+Uniform and legacy width controls remain explicit. Default uniform,
+45 pairs, 64 revisions: the nominal diagnostic showed submission costs
+can outweigh sparse entry savings. Costed policy is opt-in until physical
+latency measurements justify a different default. All strategies retain
+the identical uncertainty and stop semantics.

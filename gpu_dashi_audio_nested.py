@@ -29,6 +29,8 @@ class NestedChart:
         self.columns=readonly(a);self.rank=readonly(np.argsort(-a,axis=1,kind="stable").astype(np.uint32))
         self.tail=readonly(np.array([[_tail_bound(a[j,self.rank[j,k:]]) for j in range(self.rows)] for k in self.levels]))
         self.digest=hashlib.sha256(self.columns.tobytes()).hexdigest()
+        self.delta_cost=readonly(np.array([[len(np.union1d(self.rank[j,l:k],self.rank[j+self.pairs,l:k]))
+            for j in range(self.pairs)] for l,k in zip(self.levels,self.levels[1:])],dtype=np.int64).reshape(-1,self.pairs))
     def query(self,level,pairs,initial=False):
         need(type(level) is int and 0<=level<len(self.levels),"nested level")
         pairs=tuple(pairs)
@@ -144,7 +146,34 @@ class ResidentNestedAudio:
         for q,_ in reversed(tuple(self.queries.values())):q.close()
         self.queries.clear();self.owner.close();self.live=False
 
-def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8):
+def costed_pairs(chart,levels,width,weight,energy_hi,limit,charge):
+    """Greedy same-level prefix search. Cost is paired entries plus
+    configurable equivalent-entry submission charge, not measured time.
+    Score is weighted possible interval-width reduction, not a promise
+    of elimination. No musical semantics implemented in Python.
+    """
+    width=np.asarray(width,dtype=float);weight=np.asarray(weight,dtype=float)
+    need(width.shape==(chart.rows,) and weight.shape==(chart.pairs,) and
+         np.all(np.isfinite(width)) and np.all(width>=0) and
+         np.all(np.isfinite(weight)) and np.all(weight>0) and
+         np.isfinite(energy_hi) and energy_hi>=0 and np.isfinite(charge) and charge>=0,
+         "invalid costed acquisition inputs")
+    groups={};R=np.sqrt(energy_hi)
+    for j,k in enumerate(levels):
+        if k+1==len(chart.levels):continue
+        gain=sum(max(0.,width[i]-chart.tail[k+1,i]*R) for i in (j,j+chart.pairs))*weight[j]
+        groups.setdefault(k,[]).append((gain,int(chart.delta_cost[k,j]),j))
+    best=None
+    for k,items in groups.items():
+        items.sort(key=lambda x:(-x[0]/x[1],x[2]));g=c=0.;js=[]
+        for gain,co,j in items[:limit]:
+            g+=gain;c+=co;js.append(j)
+            key=(g/(charge+c),g,-c,-k)
+            if best is None or key>best[0]:best=(key,tuple(sorted(js)))
+    return () if best is None else best[1]
+
+def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=64,batch_pairs=45,
+                   policy="uniform",submission_charge=256.):
     """Drive explicit native fit-bounded callback on one cached frame.
     evaluate(raw) must return the Rust diagnostic JSON for this timestamp.
     error_band(head,q,levels) includes accumulated device and host error.
@@ -153,6 +182,7 @@ def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8)
     from gpu_dashi_audio_bridge import bounded_frame_bytes
     need(owner.chart.rows==90 and owner.chart.dtype==np.dtype("complex128"),"Rust two-family FP64 ABI")
     need(type(rounds) is int and 1<=rounds<=64 and type(batch_pairs) is int and 1<=batch_pairs<=45,"adaptive budget")
+    need(policy in ("uniform","width","costed") and np.isfinite(submission_charge) and submission_charge>=0,"adaptive policy")
     need(type(end) is int and 2*(owner.chart.bins-1)<=end<2**64,"audio frame timestamp")
     need(owner.last_end is None or end>owner.last_end,"new frame must advance timestamp")
     token,state,ms=owner.begin(frame);owner.last_end=end;last=None
@@ -167,7 +197,13 @@ def adaptive_frame(owner,frame,end,evaluate,error_band,*,rounds=8,batch_pairs=8)
                 return last,owner.finish(token),ms,"model-mask"
             priority=last.get("pair_priority")
             need(isinstance(priority,list) and len(priority)==45 and all(type(j) is int for j in priority) and sorted(priority)==list(range(45)),"native pair priority")
-            pending=tuple(sorted(j for j in [j for j in priority if levels[j]+1<len(owner.chart.levels)][:batch_pairs]))
+            active=[j for j in priority if levels[j]+1<len(owner.chart.levels)]
+            if policy=="costed":
+                pending=costed_pairs(owner.chart,levels,last.get("projection_widths"),last.get("pair_weights"),energy[1],batch_pairs,submission_charge)
+            elif policy=="uniform" and active:
+                k=min(levels[j] for j in active)
+                pending=tuple(sorted([j for j in active if levels[j]==k][:batch_pairs]))
+            else:pending=tuple(sorted(active[:batch_pairs]))
             if not pending:return last,owner.finish(token),ms,"exhausted-ambiguous"
             if i+1==rounds:return last,owner.finish(token),ms,"budget-ambiguous"
             state,t=owner.advance(token,pending);ms+=t

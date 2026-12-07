@@ -89,6 +89,17 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             for (i,(r,q,m)) in named.iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"{{\"root_pc\":{},\"quality\":\"{}\",\"mask\":{}}}",r,q,m)?;}
             write!(out,"],\"pair_priority\":[")?;
             for (i,j) in priority.iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"{}",j)?;}
+            // Distinct mask disagreement, not duplicate label counts.
+            // Positive baseline preserves acquisition on coupled notes.
+            write!(out,"],\"pair_weights\":[")?;
+            for j in 0..NOTES{
+                let bit=1u16<<((40+j)%12);
+                let count=masks.iter().filter(|&&m|m&bit!=0).count() as f64;
+                let p=if masks.is_empty(){0.}else{count/masks.len() as f64};
+                if j>0{write!(out,",")?;}write!(out,"{}",1.+4.*p*(1.-p))?;
+            }
+            write!(out,"],\"projection_widths\":[")?;
+            for j in 0..ROWS{if j>0{write!(out,",")?;}write!(out,"{}",hi[j]-z[j])?;}
             write!(out,"],\"bounded_model_diagnostics\":[")?;
             for (j,f) in fits.iter().enumerate(){
                 if j>0{write!(out,",")?;}

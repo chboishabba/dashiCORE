@@ -66,8 +66,11 @@ pub fn rank_bounded(lo:&[f64;12],hi:&[f64;12],fraction:f64,min_peak:f64)
     if pu<=min_peak{return Ok(ChordBounds{silence_possible:true,candidates:vec![]});}
     let mut a=[0.;12];let mut b=[0.;12];
     for i in 0..12{
-        a[i]=(lo[i]/pu/fraction).min(1.);
-        b[i]=if hi[i]==0.{0.}else if pl==0.{1.}else{(hi[i]/pl/fraction).min(1.)};
+        let other_hi=(0..12).filter(|&j|j!=i).map(|j|hi[j]).fold(0.,f64::max);
+        let other_lo=(0..12).filter(|&j|j!=i).map(|j|lo[j]).fold(0.,f64::max);
+        let dl=lo[i].max(other_hi);let du=hi[i].max(other_lo);
+        a[i]=if dl==0.{0.}else{(lo[i]/dl/fraction).min(1.)};
+        b[i]=if du==0.{0.}else{(hi[i]/du/fraction).min(1.)};
     }
     let mut out=Vec::new();
     for root in 0..12u8{for &(quality,shape) in &SHAPES{
@@ -79,8 +82,24 @@ pub fn rank_bounded(lo:&[f64;12],hi:&[f64;12],fraction:f64,min_peak:f64)
         }
         out.push(BoundedCandidate{root,quality,mask,lower,upper});
     }}
-    let best=out.iter().map(|c|c.upper).fold(f64::INFINITY,f64::min);
-    out.retain(|c|c.lower<=best+1e-9);
+    // Shared terms cancel in score differences. A mask is optimal
+    // somewhere in the occupancy BOX iff it is optimal at its own
+    // favourable corner (upper on members, lower on nonmembers).
+    // This box is still an outer approximation to realizable chroma.
+    let mut masks:Vec<u16>=out.iter().map(|c|c.mask).collect();
+    masks.sort_unstable();masks.dedup();
+    let survivors:Vec<u16>=masks.iter().copied().filter(|&m|{
+        masks.iter().all(|&n|{
+            let mut diff=0.;
+            let mut changed=m^n;
+            while changed!=0{
+                let i=changed.trailing_zeros() as usize;changed&=changed-1;
+                diff+=if m&(1u16<<i)!=0{1.-2.*b[i]}else{2.*a[i]-1.};
+            }
+            diff<=1e-9
+        })
+    }).collect();
+    out.retain(|c|survivors.binary_search(&c.mask).is_ok());
     Ok(ChordBounds{silence_possible:pl<=min_peak,candidates:out})
 }
 #[cfg(test)]

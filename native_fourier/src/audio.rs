@@ -191,7 +191,20 @@ impl HarmonicReceiver {
         // contradict the supplied statistics (or numerical implementation).
         let tol=512.*f64::EPSILON*scale;
         if gap < -tol || pu < -tol{return Err("inconsistent bounded projection");}
-        let gap_upper=gap.max(0.);
+        let mut gap_upper=gap.max(0.);
+        // Strong convexity gives a second objective-gap bound:
+        // gap <= ||projected gradient residual||^2 / (2 lambda).
+        // Uniform over z in the admitted box. Retain the old bound
+        // if conditioning cannot be established.
+        if let Some(lam)=self.strong_lower{
+            let mut r2=0.;let mut e2=0.;
+            for j in 0..x.len(){
+                let g=gx[j]-mid[j];let r=if x[j]>0.{g}else{g.min(0.)};
+                r2+=r*r;let e=0.5*(hi[j]-lo[j]);e2+=e*e;
+            }
+            let s=r2.sqrt()+e2.sqrt();let b=s*s/(2.*lam);
+            if b.is_finite(){gap_upper=gap_upper.min(b+tol);}
+        }
         let optimum_lower=(pl.max(0.)-gap_upper).max(0.);
         let optimum_upper=pu.max(0.);
         if optimum_lower>optimum_upper+tol{return Err("inconsistent objective bands");}
