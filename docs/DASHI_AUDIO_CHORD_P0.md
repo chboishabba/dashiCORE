@@ -365,3 +365,23 @@ max scaled errors 2.015e-7 / 1.413e-15 against NumPy rFFT/dots.
 The packed FFT itself was NumPy, not compiled resident GPU execution.
 Executed checker blob 59a031eaa8dc55586f06d4f7fe963a30718c6f64.
 No native Cargo/GLSL/Vulkan acceptance yet.
+
+### P6.2 Acceptance and strict baseline
+
+[Host and physical acceptance harness](../check_dashi_audio_projection.py)
+checks actual plan creation, immutable table metadata, descriptor/producer
+prefixes, packed ABI, forward-order root/gather chart and adversarial
+mutations. Host mode does not create a Vulkan device. Explicit physical
+mode requires existing native schedule and audio_projected binaries,
+strict VkFFT v4 FP64, shader compilation/validation and prior operational
+admission on target (flag alone is NOT admission). Compare the same
+packed half-length complex transform and same dictionary, with VkFFT
+readback plus host magnitude/projections. This is a matched implementation
+baseline, not an optimized device-resident VkFFT feature graph or vendor
+real FFT performance ceiling. Independent NumPy reference on every frame,
+then actual Rust family/chord/chroma parity. Report host-wall feature
+latency and separate dictionary/setup time; no GPU timestamps or power
+claims. No success emitted after a mismatch. No hidden fallback or
+automatic recovery. This harness is source-written, not executed here.
+Audio graph now checks literal mixed-radix gather chart against its
+actual stage sequence and refuses external buffer borrowing.

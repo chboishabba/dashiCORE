@@ -24,6 +24,8 @@ class ResidentFourier:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
         from gpu_dashi_audio_projection import validate_audio_plan
         validate_audio_plan(plan)
+        if plan.algorithm=="audio-projection" and _device_bindings:
+            raise ValueError("audio graph requires its own original input allocation")
         check_tensor_request(plan)
         handles.validate_owner()
         self.h=handles;self.p=plan;self.d=handles.device
