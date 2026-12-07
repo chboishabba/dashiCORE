@@ -1,0 +1,96 @@
+//! JMD/DASHI downstream acoustic spectrum receiver.
+//! Classical harmonic dictionaries and NNLS retain attribution.
+//! Input is magnitude (not power) of a declared windowed real FFT.
+//! No FFT, audio device, instrument identity, GPU fallback or root inference here.
+pub struct HarmonicReceiver {
+    bins: usize,
+    notes: Vec<u8>,
+    columns: Vec<Vec<f64>>,
+    gram: Vec<Vec<f64>>,
+}
+#[derive(Debug)]
+pub struct Fit {
+    pub note_amplitudes: Vec<(u8, f64)>,
+    pub chroma: [f64; 12],
+    pub bass_candidate: Option<u8>,
+    pub residual_l2: f64,
+    pub projected_gradient_inf: f64,
+}
+impl HarmonicReceiver {
+    /// Caller supplies window/tuning/instrument matched magnitude columns.
+    /// Columns are normalized here; returned amplitudes are in that basis.
+    pub fn new(notes: Vec<u8>, mut columns: Vec<Vec<f64>>) -> Result<Self, &'static str> {
+        let n=notes.len();
+        if n==0 || n>128 || n!=columns.len() || notes.iter().any(|&p| p>127)
+            || notes.windows(2).any(|w| w[0]>=w[1]) {return Err("invalid note axis");}
+        let bins=columns[0].len();
+        if bins==0 || bins>65537 || n.checked_mul(bins).map_or(true, |v|v>8_388_736) {
+            return Err("dictionary budget");}
+        for c in &mut columns {
+            if c.len()!=bins || c.iter().any(|v| !v.is_finite() || *v<0.0) {return Err("invalid column");}
+            let norm=c.iter().map(|v|v*v).sum::<f64>().sqrt();
+            if !norm.is_finite() || norm<=0.0 {return Err("invalid column norm");}
+            for v in c {*v/=norm;}
+        }
+        let gram=columns.iter().map(|a|columns.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect();
+        Ok(Self{bins,notes,columns,gram})
+    }
+    /// Bounded cyclic coordinate descent, nonnegative magnitude model.
+    /// Reports residual and KKT diagnostic, never asserts converged by iteration count.
+    pub fn fit(&self, spectrum:&[f64], sweeps:usize, bass_fraction:f64) -> Result<Fit,&'static str> {
+        if spectrum.len()!=self.bins || spectrum.iter().any(|v|!v.is_finite() || *v<0.0)
+            || !(1..=256).contains(&sweeps) || !bass_fraction.is_finite()
+            || bass_fraction<=0.0 || bass_fraction>1.0 {return Err("invalid fit input");}
+        let z:Vec<f64>=self.columns.iter().map(|c|c.iter().zip(spectrum).map(|(a,b)|a*b).sum()).collect();
+        if z.iter().any(|v|!v.is_finite()){return Err("projection overflow");}
+        let mut x=vec![0.0;self.notes.len()];
+        for _ in 0..sweeps {for j in 0..x.len(){
+            let gx:f64=self.gram[j].iter().zip(&x).map(|(a,b)|a*b).sum();
+            x[j]=(x[j]+(z[j]-gx)/self.gram[j][j]).max(0.0);
+            if !x[j].is_finite(){return Err("fit overflow");}
+        }}
+        let mut chroma=[0.0;12];
+        let max=x.iter().copied().fold(0.0,f64::max);
+        let mut bass=None;
+        for (&p,&a) in self.notes.iter().zip(&x) {
+            chroma[(p%12) as usize]+=a;
+            if bass.is_none() && max>0.0 && a>=max*bass_fraction {bass=Some(p);}
+        }
+        let mut rem=spectrum.to_vec();
+        for (c,&a) in self.columns.iter().zip(&x) {for (r,&v) in rem.iter_mut().zip(c){*r-=a*v;}}
+        let residual_l2=rem.iter().map(|v|v*v).sum::<f64>().sqrt();
+        let mut kkt=0.0f64;
+        for j in 0..x.len(){
+            let g=self.gram[j].iter().zip(&x).map(|(a,b)|a*b).sum::<f64>()-z[j];
+            kkt=kkt.max(if x[j]>0.0 {g.abs()} else {(-g).max(0.0)});
+        }
+        if !residual_l2.is_finite() || !kkt.is_finite() || chroma.iter().any(|v|!v.is_finite()){return Err("diagnostic overflow");}
+        Ok(Fit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),chroma,bass_candidate:bass,residual_l2,projected_gradient_inf:kkt})
+    }
+}
+/// Enumerate every binary pitch-class support consistent with independent
+/// lower/upper occupancy bounds. These are caller-calibrated bounds, not
+/// confidence intervals certified by NNLS. A result is not a chord-root label.
+pub fn feasible_masks(required:u16, possible:u16)->Result<Vec<u16>, &'static str>{
+    if possible>=4096 || required & !possible != 0 {return Err("invalid support bounds");}
+    Ok((0u16..4096).filter(|m| m & required == required && m & !possible == 0).collect())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn overtones_and_silence(){
+        let a=HarmonicReceiver::new(vec![48,55],vec![vec![1.,1.,0.],vec![0.,1.,1.]]).unwrap();
+        let f=a.fit(&[1.,3.,2.],64,0.1).unwrap();
+        assert!(f.residual_l2<1e-10 && f.projected_gradient_inf<1e-10);
+        assert_eq!(f.bass_candidate,Some(48));
+        assert!((f.chroma[0]-2f64.sqrt()).abs()<1e-10);
+        assert!((f.chroma[7]-2.*2f64.sqrt()).abs()<1e-10);
+        assert_eq!(a.fit(&[0.;3],4,0.1).unwrap().bass_candidate,None);
+        assert!(a.fit(&[f64::NAN;3],4,0.1).is_err());
+    }
+    #[test] fn support_interval(){
+        assert_eq!(feasible_masks(1,7).unwrap(),vec![1,3,5,7]);
+        assert_eq!(feasible_masks(0,4095).unwrap().len(),4096);
+        assert!(feasible_masks(8,7).is_err());
+    }
+}

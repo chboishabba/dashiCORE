@@ -156,3 +156,6 @@ pub mod e8_smith;
 
 /// Exact calibrated signed reference contrast receiver.
 pub mod reference;
+
+/// Downstream acoustic magnitude receiver; no device ownership.
+pub mod audio;
