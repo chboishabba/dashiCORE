@@ -199,14 +199,14 @@ class ResidentStream:
         expected=os.environ.get("X369_ADMITTED_SPIRV_SHA256")
         if bool(manifest)!=bool(expected):raise ValueError("explicit admitted SPIR-V manifest pair")
         if manifest:
-            code=setup_call('shader.admitted_cache',admitted_spirv,source,stage.shader,source_bytes,
-                manifest_path=manifest,manifest_sha256=expected)
+            with setup_span('shader.admitted_cache',shader=stage.shader,source_sha256=source_hash):
+                code=admitted_spirv(source,stage.shader,source_bytes,
+                    manifest_path=manifest,manifest_sha256=expected)
         else:
             private=Path(self.compiled.name)/(source_hash+".comp")
             spv=private.with_suffix(".spv")
-            if not spv.exists():
-                private.write_bytes(source_bytes)
-                setup_call('shader.compile',compile_shader,private,spv,shader=stage.shader,source_sha256=source_hash)
+            private.write_bytes(source_bytes)
+            setup_call('shader.compile',compile_shader,private,spv,shader=stage.shader,source_sha256=source_hash)
             code=spv.read_bytes()
         bindings=[vk.VkDescriptorSetLayoutBinding(binding=i,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptorCount=1,stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(len(stage.ports))]
