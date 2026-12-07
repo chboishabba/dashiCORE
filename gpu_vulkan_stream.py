@@ -12,7 +12,7 @@ initialized by the shader. A partial write must use rw and a prior value.
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib, math, struct, time, tempfile, threading, warnings
+import hashlib, json, math, os, struct, time, tempfile, threading, warnings
 from types import SimpleNamespace
 import numpy as np
 from gpu_common_methods import compile_shader, resolve_shader, resolve_spv
@@ -60,6 +60,33 @@ def validate_plan(sizes, stages, uploads, downloads):
     for n in downloads:
         if n not in initialized:required.add(n)
     return frozenset(required),frozenset(initialized)
+
+def admitted_spirv(source, shader, source_bytes, *, manifest_path, manifest_sha256):
+    """Consume CPU-validated bytes, never silently compile on an explicit cache miss."""
+    manifest_path=Path(manifest_path)
+    raw=manifest_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=manifest_sha256:raise ValueError("admitted shader manifest identity")
+    manifest=json.loads(raw)
+    if manifest.get("schema")!="x369.shader-admission.v1" or manifest.get("passed") is not True or manifest.get("gpu_executed") is not False:
+        raise ValueError("CPU shader admission required")
+    matches=[v for v in manifest["shaders"] if v["path"]=="spv/comp/"+shader+".comp"]
+    if len(matches)!=1:raise ValueError("unique admitted shader entry")
+    row=matches[0]
+    if Path(source).name!=shader+".comp" or hashlib.sha256(source_bytes).hexdigest()!=row["sha256"]:
+        raise ValueError("admitted shader source identity")
+    # These kernels have no external include inputs. Refuse rather than
+    # accepting an incomplete source identity for a different shader.
+    if b"#include" in source_bytes or b"GL_GOOGLE_include_directive" in source_bytes:
+        raise ValueError("admitted shader must be self-contained")
+    digest=row["spv_sha256"]
+    if not isinstance(digest,str) or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("exact SPIR-V digest")
+    blob=manifest_path.parent/"shader-binaries"/(digest+".spv")
+    if blob.is_symlink():raise ValueError("admitted shader blob symlink")
+    code=blob.read_bytes()
+    if len(code)<20 or len(code)%4 or code[:4]!=b"\x03\x02\x23\x07" or hashlib.sha256(code).hexdigest()!=digest:
+        raise ValueError("admitted SPIR-V bytes")
+    return code
 
 class ResidentStream:
     def __init__(self, *, device_index=0, max_allocation_bytes, vendor_id=None, shader_dir=None,
@@ -168,11 +195,19 @@ class ResidentStream:
         # selected by mtime, no generated binary in a source checkout).
         source_bytes=source.read_bytes()
         source_hash=hashlib.sha256(source_bytes).hexdigest()
-        private=Path(self.compiled.name)/(source_hash+".comp")
-        spv=private.with_suffix(".spv")
-        private.write_bytes(source_bytes)
-        setup_call('shader.compile',compile_shader,private,spv,shader=stage.shader,source_sha256=source_hash)
-        code=spv.read_bytes()
+        manifest=os.environ.get("X369_ADMITTED_SPIRV_MANIFEST")
+        expected=os.environ.get("X369_ADMITTED_SPIRV_SHA256")
+        if bool(manifest)!=bool(expected):raise ValueError("explicit admitted SPIR-V manifest pair")
+        if manifest:
+            code=setup_call('shader.admitted_cache',admitted_spirv,source,stage.shader,source_bytes,
+                manifest_path=manifest,manifest_sha256=expected)
+        else:
+            private=Path(self.compiled.name)/(source_hash+".comp")
+            spv=private.with_suffix(".spv")
+            if not spv.exists():
+                private.write_bytes(source_bytes)
+                setup_call('shader.compile',compile_shader,private,spv,shader=stage.shader,source_sha256=source_hash)
+            code=spv.read_bytes()
         bindings=[vk.VkDescriptorSetLayoutBinding(binding=i,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptorCount=1,stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(len(stage.ports))]
         layout=self._own(vk.vkCreateDescriptorSetLayout,vk.vkDestroyDescriptorSetLayout,
