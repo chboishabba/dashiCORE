@@ -24,6 +24,7 @@ pub struct HarmonicReceiver {
     columns: Vec<Vec<f64>>,
     gram: Vec<Vec<f64>>,
     mass: Vec<f64>,
+    strong_lower: Option<f64>,
 }
 #[derive(Debug)]
 pub struct Fit {
@@ -62,9 +63,10 @@ impl HarmonicReceiver {
                 if (norm-1.).abs()>1e-12{return Err("dictionary not normalized");}
             }else{for v in c {*v/=norm;}}
         }
-        let gram=columns.iter().map(|a|columns.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect();
+        let gram:Vec<Vec<f64>>=columns.iter().map(|a|columns.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect();
         let mass=columns.iter().map(|c|c.iter().sum()).collect();
-        Ok(Self{bins,notes,columns,gram,mass})
+        let strong_lower=strong_convexity_lower(&gram);
+        Ok(Self{bins,notes,columns,gram,mass,strong_lower})
     }
     /// Bounded cyclic coordinate descent, nonnegative magnitude model.
     /// Reports residual and KKT diagnostic, never asserts converged by iteration count.
@@ -196,7 +198,7 @@ impl HarmonicReceiver {
         let (chroma,bass)=self.summarize(&x,bass_fraction);
         if chroma.iter().any(|v|!v.is_finite())||! (2.*gap_upper).is_finite(){return Err("bounded fit overflow");}
         let radius=(2.*gap_upper).sqrt();
-        let (chroma_lower,chroma_upper)=self.optimal_chroma_box(&gx,radius,energy.1)?;
+        let (chroma_lower,chroma_upper)=self.optimal_chroma_box(&gx,&x,lo,hi,radius,energy.1)?;
         Ok(BoundedFit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),
             chroma,bass_candidate:bass,optimum_lower:optimum_lower.min(optimum_upper),
             optimum_upper,gap_upper,prediction_radius:radius,chroma_lower,chroma_upper})
@@ -207,7 +209,7 @@ impl HarmonicReceiver {
     /// The prediction ball implies |(Gx*)_j-(Gx)_j| <= ||A_j|| radius.
     /// Propagate these row slabs over the nonnegative Gram matrix.
     /// f64 evaluation is diagnostic, not a directed-rounding certificate.
-    fn optimal_chroma_box(&self,gx:&[f64],radius:f64,energy_hi:f64)
+    fn optimal_chroma_box(&self,gx:&[f64],x:&[f64],zlo:&[f64],zhi:&[f64],radius:f64,energy_hi:f64)
         ->Result<([f64;12],[f64;12]),&'static str>{
         let n=self.notes.len();
         let norms:Vec<f64>=(0..n).map(|j|self.gram[j][j].sqrt()).collect();
@@ -231,6 +233,27 @@ impl HarmonicReceiver {
                 if lo[i]>hi[i]{return Err("inconsistent coefficient enclosure");}
             }
         }
+        // Strongly convex normal equations: use a residual-certified
+        // approximate inverse lower eigenvalue when available.
+        // The f64 residual is not a formally directed-rounded proof.
+        if let Some(lam)=self.strong_lower{
+            let mut r2=0.;let mut e2=0.;
+            for j in 0..n{
+                let mid=zlo[j]+0.5*(zhi[j]-zlo[j]);
+                let g=gx[j]-mid;
+                let r=if x[j]>0.{g}else{g.min(0.)};
+                r2+=r*r;let e=0.5*(zhi[j]-zlo[j]);e2+=e*e;
+            }
+            let rr=(r2.sqrt()+e2.sqrt())/lam;
+            if rr.is_finite(){
+                for j in 0..n{
+                    let slack=512.*f64::EPSILON*(x[j].abs()+rr+1.);
+                    lo[j]=lo[j].max((x[j]-rr-slack).max(0.));
+                    hi[j]=hi[j].min(x[j]+rr+slack);
+                    if lo[j]>hi[j]{return Err("inconsistent conditioned enclosure");}
+                }
+            }
+        }
         let mut l=[0.;12];let mut u=[0.;12];
         for (j,&p) in self.notes.iter().enumerate(){l[(p%12) as usize]+=lo[j];u[(p%12) as usize]+=hi[j];}
         if l.iter().chain(&u).any(|v|!v.is_finite()){return Err("chroma enclosure overflow");}
@@ -238,6 +261,48 @@ impl HarmonicReceiver {
     }
 
 }
+
+/// For symmetric PSD G, if ||I-GH||_inf<1, then G is invertible and
+/// lambda_min(G) >= (1-||I-GH||_inf)/||H||_inf by Neumann series.
+/// Approximate H via pivoted Gauss-Jordan; check actual residual rather
+/// than assume the factorization succeeded. No bound for singular G.
+/// This is a floating diagnostic estimate with margin, not a certified
+/// directed-rounded matrix norm or a physical observation guarantee.
+fn strong_convexity_lower(g:&[Vec<f64>])->Option<f64>{
+    let n=g.len();
+    let mut a=g.to_vec();let mut h=vec![vec![0.;n];n];
+    for i in 0..n{h[i][i]=1.;}
+    for j in 0..n{
+        let k=(j..n).max_by(|&x,&y|a[x][j].abs().total_cmp(&a[y][j].abs()))?;
+        if !a[k][j].is_finite()||a[k][j].abs()<1e-14{return None;}
+        a.swap(j,k);h.swap(j,k);
+        let d=a[j][j];
+        for l in 0..n{a[j][l]/=d;h[j][l]/=d;}
+        let ar=a[j].clone();let hr=h[j].clone();
+        for i in 0..n{if i!=j{
+            let f=a[i][j];
+            for l in 0..n{a[i][l]-=f*ar[l];h[i][l]-=f*hr[l];}
+        }}
+    }
+    if h.iter().flatten().any(|v|!v.is_finite()){return None;}
+    let hn=h.iter().map(|r|r.iter().map(|v|v.abs()).sum::<f64>()).fold(0.,f64::max);
+    let gn=g.iter().map(|r|r.iter().map(|v|v.abs()).sum::<f64>()).fold(0.,f64::max);
+    let mut rho=0.0f64;
+    for i in 0..n{
+        let mut s=0.;
+        for j in 0..n{
+            let v=(0..n).map(|k|g[i][k]*h[k][j]).sum::<f64>();
+            if !v.is_finite(){return None;}
+            s+=((if i==j{1.}else{0.})-v).abs();
+        }
+        rho=rho.max(s);
+    }
+    let margin=512.*f64::EPSILON*n as f64*(1.+gn*hn);
+    let rho=rho+margin;
+    let lam=(1.-rho)/(hn*(1.+margin));
+    if rho<1.&&lam.is_finite()&&lam>0.{Some(lam)}else{None}
+}
+
 /// Enumerate every binary pitch-class support consistent with independent
 /// lower/upper occupancy bounds. These are caller-calibrated bounds, not
 /// confidence intervals certified by NNLS. A result is not a chord-root label.
@@ -278,6 +343,15 @@ mod tests {
         let f=a.fit_bounded(&lo,&hi,(p.energy,p.energy),64,0.1).unwrap();
         assert_eq!(f.optimum_lower,0.);
         assert!(f.gap_upper>=0.);
+    }
+    #[test] fn conditioning_or_refusal(){
+        assert!(strong_convexity_lower(&[vec![1.,0.],vec![0.,1.]]).unwrap()>0.99);
+        assert!(strong_convexity_lower(&[vec![1.,1.],vec![1.,1.]]).is_none());
+        let a=HarmonicReceiver::new(vec![48,55],vec![vec![1.,1.,0.],vec![0.,1.,1.]]).unwrap();
+        let p=a.project(&[1.,3.,2.]).unwrap();
+        let f=a.fit_bounded(&p.z,&p.z,(p.energy,p.energy),64,0.1).unwrap();
+        assert!(f.chroma_lower[0]<=2f64.sqrt() && f.chroma_upper[0]>=2f64.sqrt());
+        assert!(f.chroma_lower[7]<=2.*2f64.sqrt() && f.chroma_upper[7]>=2.*2f64.sqrt());
     }
     #[test] fn support_interval(){
         assert_eq!(feasible_masks(1,7).unwrap(),vec![1,3,5,7]);

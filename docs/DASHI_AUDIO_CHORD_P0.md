@@ -546,3 +546,27 @@ failure/close; no reloading the dictionary on each refinement.
 It has no GPU ownership. Caller must preserve the local dictionary
 file during process startup and supply actual calibrated error bounds.
 No device dispatch or native compilation executed here.
+
+### P8.3 Conditioning-driven early stop
+
+The first Gram/prediction bound was too loose: on 12 ideal additive
+harmonic fixtures, known dictionary, six reached one mask only at
+full 8193 bins and six remained unresolved. No false mask elimination.
+Refine using actual fixed dictionary conditioning. For symmetric PSD G
+and approximate inverse H, if rho=||I-GH||_inf<1, then the Neumann
+series gives ||G^-1||_inf<=||H||_inf/(1-rho), hence lambda_min(G)
+>= (1-rho)/||H||_inf. Cached pivoted inverse and actual residual
+check (f64 diagnostic margin, not directed rounding); singular case
+retains prior conservative Gram enclosure.
+
+For candidate x>=0, g=Gx-zmid, let r_j=g_j if x_j>0 and
+min(g_j,0) otherwise. The remaining gradient is in the nonnegative
+normal complement. Comparing the two variational inequalities gives
+||x-x*|| <= (||r||+||z-zmid||)/lambda, valid for every admitted z.
+Intersect with earlier coefficient box. This improves accuracy of
+the model-relative mask stop without relaxing uncertainty. Independent
+NumPy/SciPy nominal diagnostic using inverse residual and exact-model
+inputs: six of twelve cases at K128, six at K256, none required full
+8193-bin acquisition; no false mask elimination. Known single family
+and ideal additive magnitude, not the two-family physical pipeline.
+Rust inverse and rounding/retirement acceptance unpaid.
