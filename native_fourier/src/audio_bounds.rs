@@ -94,3 +94,27 @@ mod tests{
         assert_eq!(crate::audio::feasible_masks(r,p).unwrap(),vec![1,129]);
     }
 }
+
+/// Physical additive-magnitude band from a calibrated coherent magnitude
+/// interval and independent per-source magnitude caps, all in the same units.
+/// For any complex sources z_j, |sum z_j| <= sum |z_j| and the deficit
+/// is <= 2 sum_{j != pivot}|z_j| for EVERY pivot. Choosing the largest cap
+/// minimizes that upper bound. Caps cannot be inferred from the mixture.
+pub fn coherent_magnitude_band(measured:(u64,u64),caps:&[u64])->Result<(u64,u64),&'static str>{
+    if measured.0>measured.1||caps.is_empty()||caps.len()>128{return Err("invalid calibrated band");}
+    let total:u128=caps.iter().map(|&v|v as u128).sum();
+    let largest=*caps.iter().max().ok_or("empty caps")? as u128;
+    let upper=total.min(measured.1 as u128+2*(total-largest));
+    if upper < measured.0 as u128{return Err("inconsistent calibrated source caps");}
+    Ok((measured.0,u64::try_from(upper).map_err(|_|"magnitude band overflow")?))
+}
+#[cfg(test)]
+mod coherent_tests{
+    use super::*;
+    #[test]fn cancellation_and_isolation(){
+        assert_eq!(coherent_magnitude_band((0,0),&[3,3]).unwrap(),(0,6));
+        assert_eq!(coherent_magnitude_band((4,5),&[10]).unwrap(),(4,5));
+        assert_eq!(coherent_magnitude_band((4,5),&[10,1]).unwrap(),(4,7));
+        assert!(coherent_magnitude_band((5,6),&[1,1]).is_err());
+    }
+}

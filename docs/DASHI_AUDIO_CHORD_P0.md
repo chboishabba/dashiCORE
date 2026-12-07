@@ -409,3 +409,29 @@ families gave max tail norm 0.00180751 for K64 and 3255 paired entries
 vs 368685 dense entries (113.27x count reduction excluding energy,
 index overhead and FFT). This is a setup-side diagnostic, not compiled
 Rust dictionary byte equivalence, GPU timing or SOTA accuracy.
+
+### P7.1 Bounded NNLS and physical coherent-to-additive calibration
+
+The original exact-statistics projected fit must not consume a sparse
+head. The new audio::HarmonicReceiver::fit_bounded accepts lower/upper
+full projection and energy bands. Choose a nonnegative candidate x by
+the original solver at the midpoint, G=A^T A, c=A^T 1. A common
+shift t=max(0,max_j (z_hi-Gx)_j/c_j) is feasible for every admitted
+z. Thus gap <= x^T G x-z_lo^T x+t*c^T x+m*t^2/2. Primal interval
+uses energy low/high and the opposite z endpoints. This gives an
+interval for the optimum, plus sqrt(2*gap_upper) for fitted-spectrum
+error; dependent columns still prevent individual note certainty.
+Arithmetic here is f64 diagnostics, not directed rounding; physical
+and arithmetic band provenance remains external. Family elimination
+requires separated objective intervals, otherwise keep alternatives.
+
+New audio_bounds::coherent_magnitude_band derives an exact additive
+magnitude enclosure from a calibrated band [l,u] on |sum z_j| and
+independent per-source caps M_j. For every pivot k, triangle and reverse
+triangle yield 0 <= sum|z_j|-|sum z_j| <= 2 sum_{j!=k}|z_j|.
+Therefore additive magnitude lies in [l,min(sum M_j,u+2(sum M_j-max M_j))].
+Checked u128 accumulation; refusal if caps contradict l. This admits
+destructive interference explicitly, including the zero-resultant 369
+case. It does not infer caps or microphone error from NNLS. Connect to
+original nonnegative row envelope only when dictionary amplitude model
+and cap/error units are actually established.

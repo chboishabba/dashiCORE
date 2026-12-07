@@ -4,6 +4,17 @@
 //! No FFT, audio device, instrument identity, GPU fallback or root inference here.
 #[derive(Clone,Debug)]
 pub struct Projection {pub z:Vec<f64>,pub energy:f64}
+
+#[derive(Debug)]
+pub struct BoundedFit {
+    pub note_amplitudes:Vec<(u8,f64)>,
+    pub chroma:[f64;12],
+    pub bass_candidate:Option<u8>,
+    pub optimum_lower:f64,
+    pub optimum_upper:f64,
+    pub gap_upper:f64,
+    pub prediction_radius:f64,
+}
 pub struct HarmonicReceiver {
     bins: usize,
     notes: Vec<u8>,
@@ -146,6 +157,46 @@ impl HarmonicReceiver {
         Ok(Fit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),chroma,bass_candidate:bass,
             residual_l2:residual_sq.max(0.).sqrt(),projected_gradient_inf:kkt,dual_gap,dual_violation})
     }
+    /// The true same-dictionary projections are assumed to lie in these
+    /// bands. All results are exact-arithmetic bounds evaluated in f64;
+    /// not directed-rounding certificates or physical source guarantees.
+    /// Never substitute a sparse head for a full projection in fit_projected.
+    pub fn fit_bounded(&self,lo:&[f64],hi:&[f64],energy:(f64,f64),sweeps:usize,bass_fraction:f64)
+        ->Result<BoundedFit,&'static str>{
+        if lo.len()!=self.notes.len()||hi.len()!=lo.len()||
+           lo.iter().zip(hi).any(|(&l,&u)| !l.is_finite()||!u.is_finite()||l<0.||l>u)||
+           !energy.0.is_finite()||!energy.1.is_finite()||energy.0<0.||energy.0>energy.1||
+           !(1..=256).contains(&sweeps)||!bass_fraction.is_finite()||bass_fraction<=0.||bass_fraction>1.{
+            return Err("invalid projection bands");
+        }
+        let mid:Vec<f64>=lo.iter().zip(hi).map(|(&l,&u)|l+0.5*(u-l)).collect();
+        let x=self.solve_z(&mid,sweeps)?;
+        let gx:Vec<f64>=self.gram.iter().map(|r|r.iter().zip(&x).map(|(a,b)|a*b).sum()).collect();
+        let g:f64=gx.iter().zip(&x).map(|(a,b)|a*b).sum();
+        let zl:f64=lo.iter().zip(&x).map(|(a,b)|a*b).sum();
+        let zu:f64=hi.iter().zip(&x).map(|(a,b)|a*b).sum();
+        let t=(0..x.len()).map(|j|(hi[j]-gx[j])/self.mass[j]).fold(0.,f64::max);
+        let cx:f64=self.mass.iter().zip(&x).map(|(a,b)|a*b).sum();
+        let gap=g-zl+t*cx+0.5*self.bins as f64*t*t;
+        let pl=0.5*(energy.0-2.*zu+g);
+        let pu=0.5*(energy.1-2.*zl+g);
+        let scale=energy.1+2.*zu+g.abs()+t*cx+0.5*self.bins as f64*t*t;
+        if [gap,pl,pu,scale].iter().any(|v|!v.is_finite()) {return Err("bounded fit overflow");}
+        // Roundoff tolerance is diagnostic only. Negative bounds beyond it
+        // contradict the supplied statistics (or numerical implementation).
+        let tol=512.*f64::EPSILON*scale;
+        if gap < -tol || pu < -tol{return Err("inconsistent bounded projection");}
+        let gap_upper=gap.max(0.);
+        let optimum_lower=(pl.max(0.)-gap_upper).max(0.);
+        let optimum_upper=pu.max(0.);
+        if optimum_lower>optimum_upper+tol{return Err("inconsistent objective bands");}
+        let (chroma,bass)=self.summarize(&x,bass_fraction);
+        if chroma.iter().any(|v|!v.is_finite())||! (2.*gap_upper).is_finite(){return Err("bounded fit overflow");}
+        Ok(BoundedFit{note_amplitudes:self.notes.iter().copied().zip(x).collect(),
+            chroma,bass_candidate:bass,optimum_lower:optimum_lower.min(optimum_upper),
+            optimum_upper,gap_upper,prediction_radius:(2.*gap_upper).sqrt()})
+    }
+
 }
 /// Enumerate every binary pitch-class support consistent with independent
 /// lower/upper occupancy bounds. These are caller-calibrated bounds, not
@@ -176,6 +227,17 @@ mod tests {
             assert!((direct.residual_l2-projected.residual_l2).abs()<1e-7);
             assert!((direct.dual_gap-projected.dual_gap).abs()<1e-10);
         }
+    }
+    #[test] fn bounded_projection_contains_optimum(){
+        let a=HarmonicReceiver::new(vec![48,55],vec![vec![1.,1.,0.],vec![0.,1.,1.]]).unwrap();
+        let p=a.project(&[1.,3.,2.]).unwrap();
+        let f=a.fit_bounded(&p.z,&p.z,(p.energy,p.energy),64,0.1).unwrap();
+        assert!(f.optimum_lower<1e-10 && f.optimum_upper<1e-10);
+        let lo:Vec<_>=p.z.iter().map(|v|v*0.99).collect();
+        let hi:Vec<_>=p.z.iter().map(|v|v*1.01).collect();
+        let f=a.fit_bounded(&lo,&hi,(p.energy,p.energy),64,0.1).unwrap();
+        assert_eq!(f.optimum_lower,0.);
+        assert!(f.gap_upper>=0.);
     }
     #[test] fn support_interval(){
         assert_eq!(feasible_masks(1,7).unwrap(),vec![1,3,5,7]);
