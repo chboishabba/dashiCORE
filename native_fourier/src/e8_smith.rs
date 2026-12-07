@@ -158,3 +158,56 @@ mod tests{
         assert!(p.selected_sparse(&[(2,1),(2,1)],&k).is_err());
     }
 }
+
+// Original metric dual conductor, independent of dense address allocation.
+// D*=B=I-w^2 and D B=3I. One exact downward label division is possible
+// iff D k is divisible by 3 componentwise. Stop at first failure.
+pub fn conductor(depth:usize,k:[i64;8])->R<usize>{
+    if depth>64{return Err("conductor depth budget")}
+    let mut x=k.map(i128::from);
+    let mut r=depth;
+    while r>0{
+        let mut next=[0i128;8];
+        for i in 0..8{
+            for j in 0..8{
+                next[i]=next[i].checked_add((D[i][j] as i128).checked_mul(x[j]).ok_or("conductor overflow")?).ok_or("conductor overflow")?;
+            }
+        }
+        if next.iter().any(|v|v%3!=0){break}
+        x=next.map(|v|v/3);r-=1;
+    }
+    Ok(r)
+}
+/// The local adjacent-kernel relative phase mark, independent of global
+/// absolute phase offset. The given entries are the actual Rz local
+/// addresses, not a global field with hidden high-order twiddles.
+pub fn local_reference(entries:&[(usize,i128)],p:usize)->R<crate::reference::Intensities>{
+    if p>=81{return Err("local frequency label")}
+    let plan=E8Plan::new(1,81)?;
+    let z=plan.selected_sparse(entries,&rep(p))?;
+    crate::reference::Intensities::measure([z[0],z[1]])
+}
+#[cfg(test)]
+mod reference_tests{
+    use super::*;
+    #[test] fn conductor_and_actual_reference(){
+        for n in 0..=3{
+            let p=E8Plan::new(n,531441).unwrap();
+            for k in I{
+                let mut z=k;
+                for j in 0..=n{
+                    let c=conductor(n,z).unwrap();
+                    assert!(c<=n-j);
+                    if j==n{assert_eq!(c,0);assert_eq!(p.frequency_index(&z).unwrap(),0)}
+                    z=mv(&B,&z);
+                }
+            }
+        }
+        let plan=E8Plan::new(1,81).unwrap();
+        let entries=[(0,3),(17,-2),(80,1)];
+        for p in 0..81{
+            let expected=plan.selected_sparse(&entries,&rep(p)).unwrap();
+            assert_eq!(local_reference(&entries,p).unwrap().reopen().unwrap().as_slice(),expected.as_slice());
+        }
+    }
+}

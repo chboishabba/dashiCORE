@@ -153,3 +153,6 @@ pub mod cyclotomic;
 
 // Original ramified E8 gather, dual labels and exact mixed-axis stages.
 pub mod e8_smith;
+
+/// Exact calibrated signed reference contrast receiver.
+pub mod reference;
