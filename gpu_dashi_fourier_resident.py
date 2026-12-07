@@ -24,7 +24,7 @@ class ResidentFourier:
             raise RuntimeError("shaderFloat64 not enabled on shared device")
         from gpu_dashi_audio_projection import validate_audio_plan
         validate_audio_plan(plan)
-        if plan.algorithm=="audio-projection" and _device_bindings:
+        if plan.algorithm in ("audio-projection","audio-magnitude-cache") and _device_bindings:
             raise ValueError("audio graph requires its own original input allocation")
         check_tensor_request(plan)
         handles.validate_owner()
@@ -39,6 +39,9 @@ class ResidentFourier:
         # Private trusted graph bindings: (stage,binding) -> (owner,buffer index,byte range).
         # Only explicit internal commands may submit these plans; normal upload/run_io refuses.
         self._device_bindings=dict(_device_bindings or {})
+        if plan.algorithm=="audio-delta-query":
+            from gpu_dashi_audio_nested import validate_audio_binding
+            validate_audio_binding(plan,self._device_bindings)
         if plan.algorithm=="resident-fibre-edit":
             from gpu_dashi_cached_query import validate_cache_owner
             validate_cache_owner(plan,self._device_bindings)
@@ -199,7 +202,7 @@ class ResidentFourier:
             lds=2*FUSED_TILE*(8 if any(op.kind=="eisenstein_tiled" for op in p.ops) else p.dtype.itemsize)
             if lds>props.maxComputeSharedMemorySize:
                 raise ValueError("fused LDS resource limit exceeded")
-        if any(op.kind in ("audio_project","audio_sparse_project") for op in p.ops) and props.maxComputeSharedMemorySize<64*p.dtype.itemsize:
+        if any(op.kind in ("audio_project","audio_sparse_project","audio_delta_project") for op in p.ops) and props.maxComputeSharedMemorySize<64*p.dtype.itemsize:
             raise ValueError("audio projection LDS limit")
         if any(op.kind in ("packed_eisenstein","rank20_eisenstein","geometric_eisenstein","spectral_delta","spectral_successor") for op in p.ops) and props.maxComputeSharedMemorySize<512:
             raise ValueError("packed reduction LDS limit exceeded")
@@ -216,7 +219,7 @@ class ResidentFourier:
         self.fence=self._own(vk.vkCreateFence(d,vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),None),vk.vkDestroyFence)
         size=p.capacity*p.dtype.itemsize
         # Specialized private graphs have no need for unused local input/staging.
-        self._direct_query=(p.algorithm in ("cached-fibre-query","cached-extension-query") and
+        self._direct_query=(p.algorithm in ("cached-fibre-query","cached-extension-query","audio-delta-query") and
             len(p.ops)==1 and set(self._device_bindings)=={(0,0)} and p.ops[0].n==p.result_n)
         self._refine_graph=(p.algorithm=="device-refine" and len(p.ops)==2 and
             set(self._device_bindings)=={(0,0),(1,1),(1,3)})

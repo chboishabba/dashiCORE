@@ -42,24 +42,50 @@ def compile_audio_projection(n,dtype,schedule,columns,workspace_limit=256<<20):
     validate_audio_plan(p)
     return p
 
+def compile_audio_magnitude(n,dtype,schedule,workspace_limit=256<<20):
+    dtype=np.dtype(dtype)
+    _need(dtype in (np.dtype("complex64"),np.dtype("complex128")) and
+          type(n) is int and 2<=n<=65536 and n%2==0 and smooth(n//2),"audio cache geometry")
+    base=compile_plan(n//2,False,dtype,schedule,workspace_limit)
+    bins=n//2+1;roots=phase_table(n,-1,dtype)[:bins].copy();roots[0]=1;roots[-1]=-1
+    p=NativePlan(n//2,dtype,False,base.ops+(Op("audio_magnitude",bins,(n//2,bins,0,0),readonly(roots)),),
+                 "audio-magnitude-cache",output_n=bins)
+    _need(3*p.capacity*dtype.itemsize+2*p.metadata_bytes<=workspace_limit,"audio cache workspace")
+    validate_audio_plan(p)
+    return p
+
 def validate_audio_plan(p):
     from gpu_dashi_descriptor_admission import fp_spans
     from gpu_dashi_metadata_admission import check_fp_metadata
-    audio=any(op.kind in ("audio_magnitude","audio_project","audio_sparse_project") for op in p.ops)
-    if not audio and p.algorithm!="audio-projection":return
-    _need(audio and p.algorithm=="audio-projection" and not p.inverse and p.modulus is None
+    audio=any(op.kind in ("audio_magnitude","audio_project","audio_sparse_project","audio_delta_project") for op in p.ops)
+    if p.algorithm=="audio-delta-query":
+        _need(not p.inverse and p.modulus is None and len(p.ops)==1 and
+              p.dtype in (np.dtype("complex64"),np.dtype("complex128")),"audio query contract")
+        b=p.ops[0]
+        _need(b.kind in ("audio_sparse_project","audio_delta_project") and
+              b.params[0]==p.n and b.n==p.result_n,"audio query extents")
+        fp_spans(b.kind,b.params,b.n,b.table,b.phase,p.dtype.itemsize//4)
+        _need(check_fp_metadata(b,p.dtype,set()),"unadmitted audio query")
+        return
+    if not audio and p.algorithm not in ("audio-projection","audio-magnitude-cache"):return
+    cache=p.algorithm=="audio-magnitude-cache"
+    _need(audio and p.algorithm in ("audio-projection","audio-magnitude-cache") and not p.inverse and p.modulus is None
           and p.dtype in (np.dtype("complex64"),np.dtype("complex128"))
-          and 1<=p.n<=32768 and len(p.ops)>=2,"audio graph contract")
-    a,b=p.ops[-2:]
-    _need(a.kind=="audio_magnitude" and b.kind in ("audio_project","audio_sparse_project") and
-          a.params==(p.n,p.n+1,0,0) and a.n==p.n+1 and
-          b.params[0]==a.n and b.n==p.result_n,"audio graph extents")
+          and 1<=p.n<=32768 and len(p.ops)>=(1 if cache else 2),"audio graph contract")
+    prefix=p.ops[:-1] if cache else p.ops[:-2]
+    suffix=p.ops[-1:] if cache else p.ops[-2:]
+    a=suffix[0]
+    _need(a.kind=="audio_magnitude" and a.params==(p.n,p.n+1,0,0) and a.n==p.n+1,"audio magnitude extents")
+    if cache:_need(p.result_n==a.n,"audio cache output")
+    else:
+        b=suffix[1]
+        _need(b.kind in ("audio_project","audio_sparse_project") and b.params[0]==a.n and b.n==p.result_n,"audio graph extents")
     # Existing native compiler and metadata owner still validate CT stages.
     _need(all(op.kind in ("first","stage","butterfly","fused","tiled") and op.n==p.n
-              for op in p.ops[:-2]),"audio graph Fourier prefix")
-    _need(bool(p.ops[:-2]) or p.n==1,"missing packed FFT prefix")
+              for op in prefix),"audio graph Fourier prefix")
+    _need(bool(prefix) or p.n==1,"missing packed FFT prefix")
     span=1;stages=[]
-    for i,op in enumerate(p.ops[:-2]):
+    for i,op in enumerate(prefix):
         n,s,r,flags=map(int,op.params)
         _need(n==p.n,"audio stage carrier")
         if op.kind in ("fused","tiled"):
@@ -83,14 +109,14 @@ def validate_audio_plan(p):
         gather=unpack_rank16(first.phase,p.n) if packed else first.phase
         validate_schedule(p.n,False,{"gather":gather,"stages":stages})
     seen=set()
-    for op in (a,b):
+    for op in suffix:
         fp_spans(op.kind,op.params,op.n,op.table,op.phase,p.dtype.itemsize//4)
         _need(check_fp_metadata(op,p.dtype,seen),"unadmitted audio metadata")
 
 def pack_pcm(frame,p):
     x=np.asarray(frame)
     real=np.dtype("float32" if p.dtype==np.dtype("complex64") else "float64")
-    _need(p.algorithm=="audio-projection" and x.shape==(2*p.n,) and x.dtype==real and
+    _need(p.algorithm in ("audio-projection","audio-magnitude-cache") and x.shape==(2*p.n,) and x.dtype==real and
           np.all(np.isfinite(x)),"explicit windowed PCM shape/precision")
     z=np.empty(p.n,dtype=p.dtype)
     z.real=x[::2];z.imag=x[1::2]
@@ -98,7 +124,7 @@ def pack_pcm(frame,p):
 
 def unpack_statistics(result,p):
     a=np.asarray(result);rows=p.ops[-1].params[1]
-    _need(p.algorithm=="audio-projection" and a.shape==(p.result_n,) and a.dtype==p.dtype,
+    _need(p.algorithm in ("audio-projection","audio-delta-query") and a.shape==(p.result_n,) and a.dtype==p.dtype,
           "audio projection result ABI")
     v=np.empty(2*len(a),dtype=a.real.dtype);v[::2]=a.real;v[1::2]=a.imag
     _need(np.all(np.isfinite(v)) and np.all(v>=0) and np.all(v[rows+1:]==0),

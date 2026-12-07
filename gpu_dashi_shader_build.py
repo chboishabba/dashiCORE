@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent
-FP=frozenset(("audio_magnitude","audio_project","audio_sparse_project","affine","batch_tiled","butterfly","first","fused","gather","selected","stage","tiled"))
+FP=frozenset(("audio_magnitude","audio_project","audio_sparse_project","audio_delta_project","affine","batch_tiled","butterfly","first","fused","gather","selected","stage","tiled"))
 COMPAT=frozenset(("gather","fibre_edit"))
 INTEGER=frozenset((
     "c9_crt","c9_rank","c9_rank_bounded","carry_block_status","carry_emit_blocks_status",

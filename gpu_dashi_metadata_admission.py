@@ -357,7 +357,7 @@ def check_fp_metadata(op,dtype,seen):
         want=phase_table(2*a,-1,dtype)[:b].copy();want[0]=1;want[-1]=-1
         need(b==a+1 and np.array_equal(t,want),"audio real phase chart")
         return True
-    if k=="audio_sparse_project":
+    if k in ("audio_sparse_project","audio_delta_project"):
         array(t,dtype);finite(t);array(m,np.dtype("uint32"))
         need(len(t)==d and len(m)==c+1+d and c==(b+2)//2,"audio sparse metadata")
         offsets=list(map(int,m[:c+1]))
@@ -368,7 +368,7 @@ def check_fp_metadata(op,dtype,seen):
                 if row>=b:need(np.all(v==0),"nonzero sparse energy/padding weight")
                 else:
                     norm=np.sum(v.astype(np.float64)**2)
-                    need(0<norm<=1.+(2e-6 if dtype.itemsize==8 else 1e-12),"sparse row norm")
+                    need((0<=norm if k=="audio_delta_project" else 0<norm) and norm<=1.+(2e-6 if dtype.itemsize==8 else 1e-12),"sparse row norm")
         return True
     if k=="audio_project":
         array(t,dtype);finite(t)

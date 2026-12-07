@@ -487,3 +487,20 @@ spectral errors and source caps, temporal integration/beat-key
 calibration, real corpus comparison. Sparse setup currently compiles
 the dense metadata first; peak setup allocation and wall cost must
 be measured and improved independently of resident traffic.
+
+## P8. One resident spectrum, disjoint nested acquisition
+
+[Resident nested chart](../gpu_dashi_audio_nested.py) uses the original
+borrowed-buffer direct-query owner for a magnitude cache, not a second
+FFT or device manager. Stable descending coefficient order per row
+defines nested supports. Initial all-pair query acquires energy once.
+Subsequent selected pair queries acquire only the disjoint rank slice
+between consecutive levels; inactive pairs write canonical zero.
+New [delta shader](../gpu_shaders/dashi_fft_audio_delta_project.comp)
+has no energy reduction. Same FP32/FP64 magnitude cache remains
+resident across increments. Per-frame token, explicit finish,
+bounded query cache, full source/destination spans, immutable metadata,
+generation leases and fence retirement; no submission on stale token
+or exhausted pair. Query metadata setup/upload can cost more than
+arithmetic savings; report separately. Host accumulation roundoff
+must be included in supplied bands. No guarantee of a speedup.
