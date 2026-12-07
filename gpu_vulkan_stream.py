@@ -16,6 +16,7 @@ import hashlib, json, math, os, struct, time, tempfile, threading, warnings
 from types import SimpleNamespace
 import numpy as np
 from gpu_common_methods import compile_shader, resolve_shader, resolve_spv
+import gpu_pipeline_cache as pipeline_bytes
 from gpu_vulkan_dispatcher import (
     HOST_VISIBLE_COHERENT, VulkanDispatchConfig, create_vulkan_handles,
     _create_buffer, _read_buffer, _write_buffer, _require_vk, vk, setup_call, setup_span,
@@ -126,6 +127,8 @@ class ResidentStream:
         self.setup_counts=dict(descriptor_requests=0,descriptor_creates=0,layout_requests=0,layout_creates=0,
                                command_pool_requests=0,command_pool_creates=0)
         self.shader_dir=directory
+        self.driver_cache=vk.VK_NULL_HANDLE;self.cache_identity=None;self.cache_export=None
+        self.cache_seed_sha=None;self.pipeline_cache_receipt=None
         self.compiled=None
         try:
             self.compiled=tempfile.TemporaryDirectory(prefix="dashi-spv-stream-")
@@ -147,7 +150,18 @@ class ResidentStream:
             self.device_info.update(queue_policy=queue_policy,queue_family_index=self.handles.queue_family_index,
                 queue_index=0,queue_flags=int(families[self.handles.queue_family_index].queueFlags),
                 queue_families=[dict(index=i,flags=int(f.queueFlags),count=int(f.queueCount)) for i,f in enumerate(families)])
+            if os.environ.get("X369_DRIVER_PIPELINE_CACHE")=="1":
+                if not self.reuse_setup or setup_only:raise ValueError("pipeline cache requires admitted compute owner")
+                self.cache_identity=pipeline_bytes.context(props)
+                seed=os.environ.get("X369_PIPELINE_CACHE_SEED")
+                self.cache_seed_sha=os.environ.get("X369_PIPELINE_CACHE_SEED_SHA")
+                if bool(seed)!=bool(self.cache_seed_sha):raise ValueError("paired pipeline cache predecessor")
+                code=pipeline_bytes.load_seed(seed,self.cache_seed_sha,self.cache_identity) if seed else b""
+                raw=vk.ffi.new("char[]",code) if code else None
+                info=vk.VkPipelineCacheCreateInfo(initialDataSize=len(code),pInitialData=raw)
+                self.driver_cache=self._own(vk.vkCreatePipelineCache,vk.vkDestroyPipelineCache,info)
         except BaseException:
+            for destroy in reversed(self.destroy):destroy()
             if self.compiled is not None:self.compiled.cleanup()
             self.handles.close();self.closed=True;raise
 
@@ -243,7 +257,7 @@ class ResidentStream:
         sm=self._own(vk.vkCreateShaderModule,vk.vkDestroyShaderModule,
             vk.VkShaderModuleCreateInfo(codeSize=len(code),pCode=code))
         si=vk.VkPipelineShaderStageCreateInfo(stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=sm,pName="main")
-        pipe=setup_call('vkCreateComputePipelines',vk.vkCreateComputePipelines,self.device,vk.VK_NULL_HANDLE,1,
+        pipe=setup_call('vkCreateComputePipelines',vk.vkCreateComputePipelines,self.device,self.driver_cache,1,
             [vk.VkComputePipelineCreateInfo(stage=si,layout=pl)],None,shader=stage.shader,source_sha256=source_hash)[0]
         self.destroy.append(lambda:vk.vkDestroyPipeline(self.device,pipe,None))
         result=(layout,pl,pipe,source_hash,hashlib.sha256(code).hexdigest())
@@ -331,6 +345,15 @@ class ResidentStream:
         p=Program(self,cmd,fence,uploads,downloads,required,produced,tuple(hashes),len(stages))
         self.programs.append(p);return p
 
+    def seal_pipeline_cache(self):
+        self._active()
+        if self.cache_identity is None or self.submission_state!="retired" or self.cache_export is not None:
+            raise ValueError("settled pipeline cache export")
+        with setup_span("pipeline_cache.read"):
+            data=pipeline_bytes.read_driver_cache(vk,self.device,self.driver_cache)
+            pipeline_bytes.header(data,self.cache_identity)
+        self.cache_export=data
+
     def close(self):
         if self.closed:return
         if threading.get_ident()!=self.thread:raise RuntimeError("resident queue is single-owner/thread")
@@ -351,6 +374,10 @@ class ResidentStream:
         except Exception as e:errors.append(e)
         finally:self.compiled.cleanup();self.closed=True
         if errors:raise RuntimeError("resident cleanup failed") from errors[0]
+        if self.cache_export is not None and not self.poisoned:
+            self.pipeline_cache_receipt=pipeline_bytes.publish(os.environ["X369_DISPATCH_PLAN_DIR"],
+                self.cache_export,self.cache_identity,self.cache_seed_sha)
+            self.cache_export=None
 
 @dataclass(frozen=True)
 class Program:
