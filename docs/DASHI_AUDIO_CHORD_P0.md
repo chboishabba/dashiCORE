@@ -461,3 +461,29 @@ no trained probability, no causal streaming integration yet.
 If using delta<12, guarantee is only over retained vocabulary.
 This is a bounded offline context receiver, not yet beat-aligned
 key/cadence or corpus acceptance.
+
+### P7.3 Verification and corpus gate
+
+[Independent P7 checker](../scripts/check_audio_p7.py) executed locally:
+800 bounded NNLS cases (SciPy NNLS oracle, duplicate columns included),
+4444 sparse coordinate enclosures, 3000 coherent source-cap cases,
+600 temporal graphs, 21789 exhaustive paths, 2104 actual optimal-state
+retentions. Checker blob 5f5a5a833669cd5e185757699fcff7a26fca5aa7.
+The tests use independent arithmetic, not compiled Rust/GLSL.
+Host graph harness now includes sparse reconstructed-row and tail
+checks plus malformed offset, index and weight refusals; this
+integrated host harness is source-written, not run here.
+Formal companion dashi_agda #1582 4bb57824 writes finite Cauchy-Schwarz,
+coherent cap, objective band and optimal path retention.
+The 2026 JSIR paper (https://arxiv.org/abs/2610.15356) provides 267
+recordings of 44 standards and public aligned annotations. Audio is
+commercially released; annotation access is not audio redistribution
+permission. Use lawful local audio, exact recording IDs, composition-
+disjoint and artist-disjoint evaluation, and the MIREX 2026 vocabulary/
+scoring definitions. No real recordings or SOTA scores measured here.
+The controlling remaining gates: actual Cargo and shader builds,
+host graph admission, physically admitted GPU benchmark, calibrated
+spectral errors and source caps, temporal integration/beat-key
+calibration, real corpus comparison. Sparse setup currently compiles
+the dense metadata first; peak setup allocation and wall cost must
+be measured and improved independently of resident traffic.

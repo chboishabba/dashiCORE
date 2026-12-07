@@ -60,6 +60,40 @@ def host_checks():
                 checks+=1
     print(json.dumps({"host_plans":checks,"refusals":refusals,"gpu":False}),flush=True)
 
+def sparse_host_checks():
+    from gpu_dashi_audio_sparse import compile_sparse_audio
+    rng=np.random.default_rng(369);passed=refused=0
+    def refuse(fn):
+        nonlocal refused
+        try:fn()
+        except (ValueError,RuntimeError):refused+=1;return
+        raise AssertionError("invalid sparse graph admitted")
+    for dtype in (np.dtype("complex64"),np.dtype("complex128")):
+        real=np.float32 if dtype.itemsize==8 else np.float64
+        for n in (4,18,128,1024,16384):
+            for keep in (1,min(8,n//2+1),min(64,n//2+1),n//2+1):
+                a=rng.random((90,n//2+1));a/=np.linalg.norm(a,axis=1,keepdims=True);a=a.astype(real)
+                s=compile_sparse_audio(n,dtype,fixture_schedule,a,keep);p=s.plan;b=p.ops[-1]
+                bins,rows,pairs,entries=b.params
+                offsets=b.phase[:pairs+1];ix=b.phase[pairs+1:]
+                restored=np.zeros_like(a)
+                for j in range(rows):
+                    lo,hi=map(int,offsets[j//2:j//2+2])
+                    restored[s.order[j],ix[lo:hi]]=b.table[lo:hi].imag if j%2 else b.table[lo:hi].real
+                assert np.all(restored<=a)
+                assert np.all(np.linalg.norm((a-restored).astype(np.float64),axis=1)[list(s.order)]<=np.array(s.tail)+1e-15)
+                if keep==bins:assert np.array_equal(a,restored) and not any(s.tail)
+                w=dtype.itemsize//4
+                check_flow(p.ops,tuple((i%2,(i+1)%2,-1) for i in range(len(p.ops))),{0:p.n*w},len(p.ops)%2,p.result_n*w,w,False)
+                bad=b.phase.copy();bad[0]=1
+                refuse(lambda:validate_audio_plan(dataclasses.replace(p,ops=p.ops[:-1]+(dataclasses.replace(b,phase=readonly(bad)),))))
+                bad=b.phase.copy();bad[pairs+1]=bins
+                refuse(lambda:validate_audio_plan(dataclasses.replace(p,ops=p.ops[:-1]+(dataclasses.replace(b,phase=readonly(bad)),))))
+                bad=b.table.copy();bad[0]=-1
+                refuse(lambda:validate_audio_plan(dataclasses.replace(p,ops=p.ops[:-1]+(dataclasses.replace(b,table=readonly(bad)),))))
+                passed+=1
+    print(json.dumps({"sparse_host_plans":passed,"sparse_refusals":refused,"gpu":False}),flush=True)
+
 def packed_readback(z):
     # Explicit comparator postprocessing: same packed transform and output
     # features, not a claim that VkFFT lacks its own real/resident path.
@@ -138,6 +172,6 @@ def main():
     ap.add_argument("--sizes",type=int,nargs="+",default=[4096,8192,16384])
     ap.add_argument("--repeats",type=int,default=8);args=ap.parse_args()
     if not 3<=args.repeats<=32 or any(n<4 or n>65536 or n%2 for n in args.sizes):raise ValueError("fixture budget")
-    host_checks()
+    host_checks();sparse_host_checks()
     if args.execute_gpu:gpu_checks(args)
 if __name__=="__main__":main()
