@@ -127,7 +127,7 @@ impl E8Plan{
             previous=Some(i);
             let mut a=self.gather[i];let mut e=0;
             for j in (0..8).rev(){let m=self.shape[j];e+=(a%m)*freq[j]*(self.ring.order/m);a/=m}
-            self.ring.add_into(&mut out,&self.ring.shift(&self.ring.integer(v),e)?)?;
+            self.ring.add_monomial(&mut out,e,v)?;
         }
         Ok(out)
     }
@@ -307,7 +307,7 @@ pub fn selected_sparse_depth(depth:usize,entries:&[(u128,i128)],k:&V,max_entries
         let scaled=numerator*order as i128;
         if scaled%den!=0{return Err("nonintegral character exponent")}
         let e=(scaled/den) as usize;
-        ring.add_into(&mut out,&ring.shift(&ring.integer(v),e)?)?;
+        ring.add_monomial(&mut out,e,v)?;
     }
     Ok(out)
 }
