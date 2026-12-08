@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import ctypes
 import time
+import os
+import json
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
@@ -24,6 +28,27 @@ HOST_VISIBLE_COHERENT = (
 )
 
 
+@contextmanager
+def setup_span(stage, **fields):
+    """Opt-in flushed host evidence; never query or synchronize the GPU."""
+    if os.environ.get("DASHI_VULKAN_SETUP_TRACE")!="1":
+        yield
+        return
+    start=time.monotonic_ns()
+    def emit(event,**more):
+        print(json.dumps(dict(schema="dashi.vulkan.setup.v1",stage=stage,event=event,
+            pid=os.getpid(),monotonic_ns=time.monotonic_ns(),start_ns=start,**fields,**more),
+            allow_nan=False,separators=(",",":")),file=sys.stderr,flush=True)
+    emit("begin")
+    try:yield
+    except BaseException as exc:
+        emit("error",error_type=type(exc).__name__);raise
+    else:emit("end")
+
+def setup_call(stage,fn,*args,**fields):
+    with setup_span(stage,**fields):
+        return fn(*args)
+
 def _now_ms() -> float:
     return time.perf_counter_ns() / 1e6
 
@@ -35,6 +60,7 @@ class VulkanDispatchConfig:
     device_index: int = 0
     queue_family_index: Optional[int] = None
     memory_mode: str = "host_visible"  # "host_visible" (zero-copy) or "device_local" (staged, VRAM-resident)
+    queue_policy: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -96,15 +122,15 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
         sType=vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         pApplicationInfo=app_info,
     )
-    instance = vk.vkCreateInstance(create_info, None)
+    instance = setup_call('vkCreateInstance',vk.vkCreateInstance,create_info,None)
 
-    physical_devices = vk.vkEnumeratePhysicalDevices(instance)
+    physical_devices = setup_call('vkEnumeratePhysicalDevices',vk.vkEnumeratePhysicalDevices,instance)
     if not physical_devices:
         raise RuntimeError("No Vulkan physical devices found")
     physical_device = physical_devices[cfg.device_index]
-    queue_family_index = _pick_compute_queue_family(physical_device, cfg.queue_family_index)
+    queue_family_index = setup_call('queue_family.select',_pick_compute_queue_family,physical_device,cfg.queue_family_index,cfg.queue_policy,policy=cfg.queue_policy)
     device, queue = _create_device_and_queue(physical_device, queue_family_index)
-    mem_props = vk.vkGetPhysicalDeviceMemoryProperties(physical_device)
+    mem_props = setup_call('vkGetPhysicalDeviceMemoryProperties',vk.vkGetPhysicalDeviceMemoryProperties,physical_device)
     return VulkanHandles(
         instance=instance,
         physical_device=physical_device,
@@ -115,20 +141,30 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
     )
 
 
-def _pick_compute_queue_family(physical_device, preferred: Optional[int] = None) -> int:
-    queue_families = vk.vkGetPhysicalDeviceQueueFamilyProperties(physical_device)
+def select_compute_family(families, compute_bit, graphics_bit, preferred=None, policy="auto"):
+    """Pure selector; explicit requests never fall back."""
+    if policy not in ("auto", "dedicated_compute_required", "graphics_compute_required"):
+        raise ValueError("unknown queue policy")
+    def eligible(p):
+        count, flags = p
+        return count > 0 and bool(flags & compute_bit) and (
+            policy == "auto" or bool(flags & graphics_bit) == (policy == "graphics_compute_required"))
     if preferred is not None:
-        props = queue_families[preferred]
-        if props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT:
-            return preferred
-    if preferred is None:
-        for idx, props in enumerate(queue_families):
-            if props.queueCount and props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT and not props.queueFlags & vk.VK_QUEUE_GRAPHICS_BIT:
-                return idx
-    for idx, props in enumerate(queue_families):
-        if props.queueCount and props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT:
-            return idx
-    raise RuntimeError("No compute-capable queue family found")
+        if type(preferred) is not int or not 0 <= preferred < len(families) or not eligible(families[preferred]):
+            raise ValueError("requested queue family unavailable or incompatible")
+        return preferred
+    candidates = [i for i,p in enumerate(families) if eligible(p)]
+    if policy == "auto":
+        candidates.sort(key=lambda i: bool(families[i][1] & graphics_bit))
+    if not candidates:
+        raise RuntimeError("required compute queue topology unavailable")
+    return candidates[0]
+
+
+def _pick_compute_queue_family(physical_device, preferred=None, policy="auto") -> int:
+    props = setup_call('vkGetPhysicalDeviceQueueFamilyProperties',vk.vkGetPhysicalDeviceQueueFamilyProperties,physical_device)
+    return select_compute_family([(int(p.queueCount), int(p.queueFlags)) for p in props],
+                                 vk.VK_QUEUE_COMPUTE_BIT, vk.VK_QUEUE_GRAPHICS_BIT, preferred, policy)
 
 
 def _create_buffer(device, mem_props, size: int, usage: int, required_flags: int):
@@ -138,16 +174,16 @@ def _create_buffer(device, mem_props, size: int, usage: int, required_flags: int
         usage=usage,
         sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE,
     )
-    buffer = vk.vkCreateBuffer(device, buffer_info, None)
-    mem_req = vk.vkGetBufferMemoryRequirements(device, buffer)
+    buffer = setup_call('vkCreateBuffer',vk.vkCreateBuffer,device,buffer_info,None,bytes=size)
+    mem_req = setup_call('vkGetBufferMemoryRequirements',vk.vkGetBufferMemoryRequirements,device,buffer,bytes=size)
     mem_type_index = find_memory_type(mem_props, mem_req.memoryTypeBits, required_flags)
     alloc_info = vk.VkMemoryAllocateInfo(
         sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         allocationSize=mem_req.size,
         memoryTypeIndex=mem_type_index,
     )
-    memory = vk.vkAllocateMemory(device, alloc_info, None)
-    vk.vkBindBufferMemory(device, buffer, memory, 0)
+    memory = setup_call('vkAllocateMemory',vk.vkAllocateMemory,device,alloc_info,None,bytes=int(mem_req.size),memory_type=int(mem_type_index))
+    setup_call('vkBindBufferMemory',vk.vkBindBufferMemory,device,buffer,memory,0,bytes=size)
     return buffer, memory
 
 
@@ -216,8 +252,8 @@ def _create_device_and_queue(physical_device, queue_family_index: int):
         pQueueCreateInfos=[queue_info],
         pEnabledFeatures=vk.VkPhysicalDeviceFeatures(),
     )
-    device = vk.vkCreateDevice(physical_device, device_info, None)
-    queue = vk.vkGetDeviceQueue(device, queue_family_index, 0)
+    device = setup_call('vkCreateDevice',vk.vkCreateDevice,physical_device,device_info,None,queue_family=queue_family_index)
+    queue = setup_call('vkGetDeviceQueue',vk.vkGetDeviceQueue,device,queue_family_index,0,queue_family=queue_family_index)
     return device, queue
 
 

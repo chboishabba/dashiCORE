@@ -1,0 +1,3 @@
+# Pinned native queue diagnostic
+
+Base 6a47eb1bcc435c32c80fe679d87c6b0b33d3def5; separate from Fourier development. Explicit queue policy, exact queue-family inventory, complete recorded stage descriptor/push/source identities, optional finite fence wait. No shader or numerical changes. Any submit/wait exception quarantines the closure; no cleanup wait or destruction in this stream on ambiguous retirement. A timeout is not cancellation or recovery; parent supervision remains mandatory. CPU tests: python -m unittest discover -s tests -p test_x369_queue_diagnostic.py. No GPU execution or host acceptance claimed. LILA checkpoint identity remains original; separately qualify execution provenance.
