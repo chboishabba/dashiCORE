@@ -211,3 +211,48 @@ mod reference_tests{
         }
     }
 }
+
+
+impl E8Plan {
+    /// Native positive-exponent Smith spectrum, encoded in the original
+    /// opposed coefficient observations. No phase-sign convention change.
+    pub fn forward_pleccative(&self,x:&[Vec<i128>])->R<Vec<Vec<crate::cyclotomic::Opposed>>>{
+        self.forward(x)?.iter().map(|a|self.ring.encode_pleccative(a)).collect()
+    }
+    pub fn inverse_pleccative_scaled(&self,y:&[Vec<crate::cyclotomic::Opposed>])->R<(Vec<Vec<i128>>,usize)>{
+        if y.len()!=self.size{return Err("field shape")}
+        let raw=y.iter().map(|a|self.ring.decode_pleccative(a)).collect::<R<Vec<_>>>()?;
+        self.inverse_scaled(&raw)
+    }
+    pub fn inverse_pleccative(&self,y:&[Vec<crate::cyclotomic::Opposed>])->R<Vec<Vec<i128>>>{
+        let(mut x,n)=self.inverse_pleccative_scaled(y)?;
+        self.ring.divide_exact(&mut x,n)?;Ok(x)
+    }
+    pub fn selected_pleccative(&self,entries:&[(usize,i128)],k:&V)->R<Vec<crate::cyclotomic::Opposed>>{
+        self.ring.encode_pleccative(&self.selected_sparse(entries,k)?)
+    }
+}
+#[cfg(test)]
+mod pleccative_tests{
+    use super::*;
+    #[test] fn actual_dense_and_selected_encoded_receiver(){
+        for n in 0..=2{
+            let p=E8Plan::new(n,6561).unwrap();
+            let x:Vec<_>=(0..p.size).map(|i|p.ring.integer((i%13) as i128-6)).collect();
+            let y=p.forward_pleccative(&x).unwrap();
+            assert_eq!(p.inverse_pleccative(&y).unwrap(),x);
+            let entries:Vec<_>=x.iter().enumerate().map(|(i,v)|(i,v[0])).collect();
+            for k in I{
+                assert_eq!(p.selected_pleccative(&entries,&k).unwrap(),y[p.frequency_index(&k).unwrap()]);
+            }
+        }
+        let p=E8Plan::new(3,531441).unwrap();
+        let entries=[(0,2),(177,3),(530000,-5)];
+        for k in I{
+            let q=p.selected_pleccative(&entries,&k).unwrap();
+            assert_eq!(q.len(),3);
+            assert_eq!(p.ring.decode_pleccative(&q).unwrap(),p.selected_sparse(&entries,&k).unwrap());
+        }
+        assert!(p.selected_pleccative(&[(2,1),(2,1)],&I[0]).is_err());
+    }
+}
