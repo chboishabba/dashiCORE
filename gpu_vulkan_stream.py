@@ -179,10 +179,8 @@ class ResidentStream:
         # Reuse original memory selector and allocator, charge actual Vulkan
         # allocation size incl alignment rather than only logical payload.
         if self.allocated+n>self.cap:raise ValueError("resident allocation cap")
-        b,m=_create_buffer(self.device,self.handles.mem_props,n,usage,flags)
-        actual=int(vk.vkGetBufferMemoryRequirements(self.device,b).size)
-        if self.allocated+actual>self.cap:
-            self.handles.destroy_buffer(b,m);raise ValueError("resident aligned allocation cap")
+        b,m,actual=_create_buffer(self.device,self.handles.mem_props,n,usage,flags,
+            max_allocation_bytes=self.cap-self.allocated,return_size=True)
         self.allocated+=actual
         self.destroy.append(lambda b=b,m=m:self.handles.destroy_buffer(b,m))
         return b,m

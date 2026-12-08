@@ -1,0 +1,5 @@
+# Game device resource admission: actual aligned pre-allocation gate
+
+Stacked on the exact #6 head 2fce981d1a8f872a94d898d766fd5b7e1d2663a0; no mutation of the LILA diagnostic branch. Old ResidentStream allocated memory and then tested actual alignment size. The original _create_buffer owner now queries VkMemoryRequirements, refuses over-cap alignment before vkAllocateMemory, and cleans up the never-submitted buffer on setup errors. ResidentStream uses the returned actual size, not a second query. Existing callers retain the two-element return signature by default.
+
+CPU-only regression tests: `python -m unittest discover -s tests -p test_game_aligned_admission.py`. Tests source-written. No device calls, no CI. The user must qualify the exact new head and device lease before a game GPU run. This caps declared buffer allocations (including actual memory requirements); descriptors, pipelines, driver overhead, external resources and physical VRAM totals are not bounded by this change. Existing #6 fence timeout/quarantine unchanged.

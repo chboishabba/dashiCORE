@@ -167,24 +167,45 @@ def _pick_compute_queue_family(physical_device, preferred=None, policy="auto") -
                                  vk.VK_QUEUE_COMPUTE_BIT, vk.VK_QUEUE_GRAPHICS_BIT, preferred, policy)
 
 
-def _create_buffer(device, mem_props, size: int, usage: int, required_flags: int):
+def _create_buffer(device, mem_props, size: int, usage: int, required_flags: int,
+                   *, max_allocation_bytes=None, return_size=False):
+    # The logical size is not the Vulkan allocation size. Admission must
+    # happen after querying requirements but BEFORE allocating/binding memory.
+    if max_allocation_bytes is not None:
+        if type(max_allocation_bytes) is not int or max_allocation_bytes < 0:
+            raise ValueError("explicit nonnegative remaining allocation budget")
+        if size > max_allocation_bytes:
+            raise ValueError("logical buffer exceeds remaining allocation budget")
     buffer_info = vk.VkBufferCreateInfo(
         sType=vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        size=size,
-        usage=usage,
-        sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE,
+        size=size, usage=usage, sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE,
     )
     buffer = setup_call('vkCreateBuffer',vk.vkCreateBuffer,device,buffer_info,None,bytes=size)
-    mem_req = setup_call('vkGetBufferMemoryRequirements',vk.vkGetBufferMemoryRequirements,device,buffer,bytes=size)
-    mem_type_index = find_memory_type(mem_props, mem_req.memoryTypeBits, required_flags)
-    alloc_info = vk.VkMemoryAllocateInfo(
-        sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        allocationSize=mem_req.size,
-        memoryTypeIndex=mem_type_index,
-    )
-    memory = setup_call('vkAllocateMemory',vk.vkAllocateMemory,device,alloc_info,None,bytes=int(mem_req.size),memory_type=int(mem_type_index))
-    setup_call('vkBindBufferMemory',vk.vkBindBufferMemory,device,buffer,memory,0,bytes=size)
-    return buffer, memory
+    memory = None
+    try:
+        mem_req = setup_call('vkGetBufferMemoryRequirements',vk.vkGetBufferMemoryRequirements,device,buffer,bytes=size)
+        actual = int(mem_req.size)
+        if actual < size:
+            raise ValueError("invalid Vulkan buffer memory requirement")
+        if max_allocation_bytes is not None and actual > max_allocation_bytes:
+            raise ValueError("aligned buffer exceeds remaining allocation budget")
+        mem_type_index = find_memory_type(mem_props, mem_req.memoryTypeBits, required_flags)
+        alloc_info = vk.VkMemoryAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            allocationSize=actual, memoryTypeIndex=mem_type_index,
+        )
+        memory = setup_call('vkAllocateMemory',vk.vkAllocateMemory,device,alloc_info,None,bytes=actual,memory_type=int(mem_type_index))
+        setup_call('vkBindBufferMemory',vk.vkBindBufferMemory,device,buffer,memory,0,bytes=size)
+    except BaseException:
+        # This buffer was never submitted. Destroy the buffer before freeing
+        # any bound allocation. Do not introduce a queue/device wait here.
+        try:
+            vk.vkDestroyBuffer(device, buffer, None)
+        finally:
+            if memory is not None:
+                vk.vkFreeMemory(device, memory, None)
+        raise
+    return (buffer, memory, actual) if return_size else (buffer, memory)
 
 
 def _write_buffer(device, memory, data: np.ndarray) -> None:
