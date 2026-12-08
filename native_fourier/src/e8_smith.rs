@@ -256,3 +256,89 @@ mod pleccative_tests{
         assert!(p.selected_pleccative(&[(2,1),(2,1)],&I[0]).is_err());
     }
 }
+
+
+/// Exact selected character on an explicitly sparse ramified field, with
+/// NO dense E8Plan or 81^depth gather. The address digits and integer
+/// Gram numerator are the original owners, not independent ternary
+/// Fourier phases. The existing Ring bounds order to 243 (depth <=10).
+/// Positive exponent, same as E8Plan::selected_sparse.
+pub fn selected_sparse_depth(depth:usize,entries:&[(u128,i128)],k:&V,max_entries:usize)->R<Vec<i128>>{
+    if depth>10{return Err("sparse E8 depth budget")}
+    if entries.len()>max_entries{return Err("sparse E8 support budget")}
+    if k.iter().any(|v|v.unsigned_abs()>1_000_000){return Err("dual label bound")}
+    let size=81u128.pow(depth as u32);
+    let den=3i128.pow(depth as u32);
+    let order=3usize.pow(((depth+1)/2) as u32);
+    let ring=Ring::new(order)?;
+    // At depth <=10 the original i64 matrix powers are bounded by
+    // max-row-sum(B)^10 <= 16^10; G has row sum <=5 in abs value.
+    // Compute the dual row in i128, reduce modulo den immediately.
+    let gb=mm(&G,&pow(&B,depth));
+    let mut row=[0i128;8];
+    for j in 0..8{
+        for i in 0..8{
+            row[j]=row[j].checked_add((k[i] as i128).checked_mul(gb[i][j] as i128).ok_or("dual overflow")?).ok_or("dual overflow")?;
+        }
+        row[j]=row[j].rem_euclid(den);
+    }
+    // Actual digit section R; row at layer t is k^T G B^n D^t.
+    // A residue lookup costs depth*81, independent of quotient size.
+    let mut phases=Vec::with_capacity(depth);
+    for _ in 0..depth{
+        let mut phase=[0i128;81];
+        for (j,v) in phase.iter_mut().enumerate(){
+            let z=rep(j);
+            for i in 0..8{*v+=row[i]*z[i] as i128;}
+            *v=v.rem_euclid(den);
+        }
+        phases.push(phase);
+        row=std::array::from_fn(|j|(0..8).map(|i|row[i]*D[i][j] as i128).sum::<i128>().rem_euclid(den));
+    }
+    let mut out=ring.integer(0);
+    let mut previous=None;
+    for &(index,v) in entries{
+        if index>=size || previous.map_or(false,|j|index<=j){return Err("ordered distinct support required")}
+        previous=Some(index);
+        let mut i=index;let mut numerator=0i128;
+        for phase in &phases{
+            numerator=(numerator+phase[(i%81) as usize]).rem_euclid(den);i/=81;
+        }
+        let scaled=numerator*order as i128;
+        if scaled%den!=0{return Err("nonintegral character exponent")}
+        let e=(scaled/den) as usize;
+        ring.add_into(&mut out,&ring.shift(&ring.integer(v),e)?)?;
+    }
+    Ok(out)
+}
+pub fn selected_pleccative_depth(depth:usize,entries:&[(u128,i128)],k:&V,max_entries:usize)->R<Vec<crate::cyclotomic::Opposed>>{
+    let v=selected_sparse_depth(depth,entries,k,max_entries)?;
+    Ring::new(3usize.pow(((depth+1)/2) as u32))?.encode_pleccative(&v)
+}
+#[cfg(test)]
+mod sparse_depth_tests{
+    use super::*;
+    #[test] fn no_dense_gather_selected_character(){
+        for n in 0..=3{
+            let p=E8Plan::new(n,531441).unwrap();
+            let entries:Vec<_>=(0..p.size).step_by(97).take(33).map(|i|(i,(i%11) as i128-5)).collect();
+            let sparse:Vec<_>=entries.iter().map(|&(i,v)|(i as u128,v)).collect();
+            for k in I{
+                assert_eq!(selected_sparse_depth(n,&sparse,&k,33).unwrap(),p.selected_sparse(&entries,&k).unwrap());
+            }
+        }
+        // Depth ten's quotient cannot be allocated as a dense field.
+        let n=10;let entries=[(0,2),(81u128.pow(n as u32)-1,-3)];
+        let r=Ring::new(243).unwrap();
+        assert_eq!(selected_sparse_depth(n,&entries,&[0;8],2).unwrap(),r.integer(-1));
+        for k in I{
+            let p=selected_pleccative_depth(n,&entries,&k,2).unwrap();
+            assert_eq!(p.len(),81);
+            assert_eq!(r.decode_pleccative(&p).unwrap(),selected_sparse_depth(n,&entries,&k,2).unwrap());
+        }
+        assert!(selected_sparse_depth(11,&[],&I[0],0).is_err());
+        assert!(selected_sparse_depth(10,&entries,&I[0],1).is_err());
+        assert!(selected_sparse_depth(0,&[(1,1)],&I[0],1).is_err());
+        assert!(selected_sparse_depth(2,&[(2,1),(2,1)],&I[0],2).is_err());
+    }
+}
