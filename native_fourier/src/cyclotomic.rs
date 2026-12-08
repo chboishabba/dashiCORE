@@ -31,6 +31,23 @@ impl Ring {
         }
         Ok(())
     }
+    /// Add v*zeta^exponent directly, at most two checked coefficient writes.
+    /// Avoid a degree-sized monomial allocation per acquired sparse cell.
+    /// Refusal leaves the accumulator unchanged.
+    pub fn add_monomial(&self,a:&mut [i128],exponent:usize,v:i128)->R<()> {
+        self.check(a)?;
+        let j=exponent%self.order;
+        if j<self.degree {
+            let x=a[j].checked_add(v).ok_or("coefficient overflow")?;
+            a[j]=x;
+        } else {
+            let p=j-2*self.h; let q=j-self.h;
+            let x=a[p].checked_sub(v).ok_or("coefficient overflow")?;
+            let y=a[q].checked_sub(v).ok_or("coefficient overflow")?;
+            a[p]=x;a[q]=y;
+        }
+        Ok(())
+    }
     pub fn shift(&self, a: &[i128], exponent: usize) -> R<Vec<i128>> {
         self.check(a)?;
         let mut out=self.integer(0);
@@ -197,5 +214,25 @@ mod pleccative_tests {
         assert!(bad.decode().is_err());
         assert!(Ring::new(1).unwrap().decode_pleccative(&[Opposed::encode([0,1]).unwrap()]).is_err());
         assert!(Ring::new(9).unwrap().decode_pleccative(&[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod monomial_tests {
+    use super::*;
+    #[test] fn direct_monomial_matches_existing_shift(){
+        for order in [1,3,9,27,81,243] {
+            let r=Ring::new(order).unwrap();
+            let mut a=r.integer(0);let mut b=a.clone();
+            for e in 0..order {
+                let v=(e as i128%13)-6;
+                r.add_monomial(&mut a,e,v).unwrap();
+                r.add_into(&mut b,&r.shift(&r.integer(v),e).unwrap()).unwrap();
+                assert_eq!(a,b);
+            }
+        }
+        let r=Ring::new(9).unwrap();let mut a=r.integer(0);a[3]=i128::MIN;
+        let before=a.clone();
+        assert!(r.add_monomial(&mut a,6,1).is_err());assert_eq!(a,before);
     }
 }
