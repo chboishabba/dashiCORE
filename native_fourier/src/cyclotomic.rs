@@ -118,3 +118,84 @@ mod tests {
         assert!(r.execute(&p,&vec![r.integer(0);9]).is_err());
     }
 }
+
+
+/// Ordered original Eisenstein pleccative probes (not intensity measurements).
+/// A higher-root scalar is a unique sequence of these coefficient pairs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opposed {
+    pub forward: [i128; 2],
+    pub opposite: [i128; 2],
+}
+fn coarse([a,b]:[i128;2])->R<[i128;2]> {
+    let m=a.max(b);
+    Ok([m.checked_sub(b.max(0)).ok_or("pleccative overflow")?,
+        m.checked_sub(a.max(0)).ok_or("pleccative overflow")?])
+}
+impl Opposed {
+    pub fn encode(x:[i128;2])->R<Self>{
+        let anti=[x[0].checked_neg().ok_or("pleccative overflow")?,
+                  x[1].checked_neg().ok_or("pleccative overflow")?];
+        Ok(Self{forward:coarse(x)?,opposite:coarse(anti)?})
+    }
+    pub fn decode(&self)->R<[i128;2]>{
+        let x=[self.forward[0].checked_sub(self.opposite[0]).ok_or("pleccative overflow")?,
+               self.forward[1].checked_sub(self.opposite[1]).ok_or("pleccative overflow")?];
+        if Self::encode(x)? != *self {return Err("noncanonical pleccative probes")}
+        Ok(x)
+    }
+}
+impl Ring {
+    /// In the existing Phi_(3^r) power basis, pair positions j and j+h.
+    /// This is an exact coordinate code, not a physical phase observation of
+    /// the entire complex number. At order one, the second slot must be zero.
+    pub fn encode_pleccative(&self,a:&[i128])->R<Vec<Opposed>>{
+        self.check(a)?;
+        if self.order==1{return Ok(vec![Opposed::encode([a[0],0])?])}
+        (0..self.h).map(|j|Opposed::encode([a[j],a[j+self.h]])).collect()
+    }
+    pub fn decode_pleccative(&self,p:&[Opposed])->R<Vec<i128>>{
+        if self.order==1{
+            if p.len()!=1{return Err("pleccative carrier shape")}
+            let [a,b]=p[0].decode()?;
+            if b!=0{return Err("nonreal order-one coefficient")}
+            return Ok(vec![a])
+        }
+        if p.len()!=self.h{return Err("pleccative carrier shape")}
+        let mut a=self.integer(0);
+        for (j,q) in p.iter().enumerate(){
+            let [x,y]=q.decode()?;a[j]=x;a[j+self.h]=y;
+        }
+        Ok(a)
+    }
+    /// Twiddle using the actual original root shift, after restoring the
+    /// signed coefficients. Never rotate only the coarse observation.
+    pub fn shift_pleccative(&self,p:&[Opposed],exponent:usize)->R<Vec<Opposed>>{
+        self.encode_pleccative(&self.shift(&self.decode_pleccative(p)?,exponent)?)
+    }
+}
+#[cfg(test)]
+mod pleccative_tests {
+    use super::*;
+    #[test] fn actual_power_basis_and_twiddle(){
+        for order in [1,3,9,27,81,243] {
+            let r=Ring::new(order).unwrap();
+            let a:Vec<_>=(0..r.degree).map(|j|((j*19+7)%31) as i128-15).collect();
+            let p=r.encode_pleccative(&a).unwrap();
+            assert_eq!(r.decode_pleccative(&p).unwrap(),a);
+            for e in 0..order{
+                let q=r.shift_pleccative(&p,e).unwrap();
+                assert_eq!(r.decode_pleccative(&q).unwrap(),r.shift(&a,e).unwrap());
+                assert_eq!(r.shift_pleccative(&q,(order-e)%order).unwrap(),p);
+            }
+        }
+    }
+    #[test] fn canonical_and_overflow_refusals(){
+        assert!(Opposed::encode([i128::MIN,0]).is_err());
+        assert!(Opposed::encode([i128::MAX,i128::MIN+1]).is_err());
+        let bad=Opposed{forward:[1,1],opposite:[1,1]};
+        assert!(bad.decode().is_err());
+        assert!(Ring::new(1).unwrap().decode_pleccative(&[Opposed::encode([0,1]).unwrap()]).is_err());
+        assert!(Ring::new(9).unwrap().decode_pleccative(&[]).is_err());
+    }
+}
