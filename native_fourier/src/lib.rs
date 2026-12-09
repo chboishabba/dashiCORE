@@ -176,3 +176,88 @@ pub mod audio_real_fft;
 pub mod audio_phase369;
 
 pub mod audio_context;
+
+
+/// Selected complex outputs of the ORIGINAL gather/stage plan.
+/// Classical pruned Cooley–Tukey evaluation. Unlike a dense execution this
+/// memoizes only the predecessor cells of requested outputs. Dense input
+/// validation, root and gather construction remain charged. CPU reference,
+/// not a Vulkan dispatch or a machine-error enclosure.
+pub struct Selected64 {
+    plan:Plan,roots:Vec<[f64;2]>,
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct SelectedWork {
+    pub validated_inputs:usize,pub outputs:usize,pub states:usize,
+    pub edges:usize,pub cache_hits:usize,
+}
+impl Selected64 {
+    pub fn new(n:u32,radices:&[u32],inverse:bool)->Result<Self,&'static str>{
+        let plan=Plan::new(n,radices,inverse)?;
+        let roots=plan.roots64();
+        Ok(Self{plan,roots})
+    }
+    pub fn plan(&self)->&Plan{&self.plan}
+    pub fn execute(&self,input:&[[f64;2]],outputs:&[u32],budget:usize)
+        ->Result<(Vec<[f64;2]>,SelectedWork),&'static str>{
+        if budget==0||budget>16_000_000||input.len()!=self.plan.n as usize||
+            outputs.len()>self.plan.n as usize||outputs.iter().any(|&k|k>=self.plan.n)||
+            input.iter().flatten().any(|v|!v.is_finite()){
+            return Err("selected complex domain")
+        }
+        let mut work=SelectedWork{validated_inputs:input.len(),outputs:outputs.len(),..SelectedWork::default()};
+        let mut memo=std::collections::BTreeMap::new();
+        let out=outputs.iter().map(|&k|self.fold(input,self.plan.stages.len(),k,budget,&mut memo,&mut work))
+            .collect::<Result<Vec<_>,_>>()?;
+        Ok((out,work))
+    }
+    fn fold(&self,x:&[[f64;2]],level:usize,i:u32,budget:usize,
+        memo:&mut std::collections::BTreeMap<(usize,u32),[f64;2]>,
+        w:&mut SelectedWork)->Result<[f64;2],&'static str>{
+        if let Some(&v)=memo.get(&(level,i)){w.cache_hits+=1;return Ok(v)}
+        if w.states>=budget{return Err("selected complex budget")}
+        w.states+=1;
+        let out=if level==0{x[self.plan.gather[i as usize] as usize]}else{
+            let s=self.plan.stages[level-1];let m=s.span/s.radix;
+            let base=i/s.span*s.span;let k=i%s.span;let mut v=[0.;2];
+            for j in 0..s.radix{
+                w.edges+=1;
+                let a=self.fold(x,level-1,base+j*m+k%m,budget,memo,w)?;
+                let b=self.roots[(j*k*(s.n/s.span)%s.n) as usize];
+                v[0]+=a[0]*b[0]-a[1]*b[1];v[1]+=a[0]*b[1]+a[1]*b[0];
+            }
+            if s.normalize!=0{v[0]/=s.n as f64;v[1]/=s.n as f64}
+            v
+        };
+        if out.iter().any(|v|!v.is_finite()){return Err("selected complex range")}
+        memo.insert((level,i),out);Ok(out)
+    }
+}
+#[cfg(test)]
+mod selected_complex_tests{
+    use super::*;
+    #[test]fn original_plan_selected_forward_inverse_and_budget(){
+        for rs in [vec![],vec![3],vec![3,3,3],vec![2,3,5],vec![9,3]]{
+            let n: u32=rs.iter().product();
+            let input:Vec<_>=(0..n).map(|i|[(i%7) as f64,(i%11) as f64]).collect();
+            let outputs=if n==1{vec![0]}else{vec![n-1,0,n/3]};
+            for inverse in [false,true]{
+                let p=Selected64::new(n,&rs,inverse).unwrap();
+                let (out,w)=p.execute(&input,&outputs,10000).unwrap();
+                assert_eq!(w.outputs,outputs.len());assert_eq!(w.validated_inputs,n as usize);
+                for (&k,v) in outputs.iter().zip(out){
+                    let mut want=[0.;2];
+                    for (j,&a) in input.iter().enumerate(){
+                        let theta=std::f64::consts::TAU*j as f64*k as f64/n as f64*
+                            if inverse{1.}else{-1.};
+                        let b=[theta.cos(),theta.sin()];
+                        want[0]+=a[0]*b[0]-a[1]*b[1];want[1]+=a[0]*b[1]+a[1]*b[0];
+                    }
+                    if inverse{want[0]/=n as f64;want[1]/=n as f64;}
+                    assert!((v[0]-want[0]).abs()<1e-9&&(v[1]-want[1]).abs()<1e-9);
+                }
+                if n>1{assert!(p.execute(&input,&[0],1).is_err());}
+            }
+        }
+    }
+}
