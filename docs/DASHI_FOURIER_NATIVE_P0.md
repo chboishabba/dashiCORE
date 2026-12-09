@@ -409,3 +409,21 @@ Independent RTX model 14b8ca8a checked 2048 selected stage outputs against
 NumPy, 1700 physical delay error checks, 2160 aligned chirp coordinate
 comparisons and budget refusal. Native compilation remains open.
 See [RTX P0](https://github.com/chboishabba/dashiRTX/blob/research/dashirtx-geometric-frontier-20261208/RTX_P0_ROADMAP.md).
+
+
+## Bounded selected stage execution for RTX — 2026-12-09
+
+34cca0c2 factors original selected stage predecessor traversal, used
+by Selected64 and SelectedBounds. 0cde55f9 outward Q40 rectangles and
+rational-turn quadrant-reduced Taylor root construction; 6e6db0fe
+checked positive quotient, square, integer sqrt, phase interval,
+upper norm, and independent root-cache/work accounting. No libm
+in bounded path; checked range failures refuse. Geometry-independent
+root cache retained across calls, source memo local to execution.
+Independent RTX model 450758e2 (2120 roots, 719 selected outputs,
+540 delay outputs) and 18bb50e5 (96 directional scalar kernel
+observations) passed locally. Native and device acceptance pending.
+RTX bounded delay and retained directional chirp consume original
+Plan with explicit state/root and direct fold budgets; no alternate
+production topology. The bounded dense chirp plane is not yet the
+sparse physical frontier. See [RTX P0](https://github.com/chboishabba/dashiRTX/blob/research/dashirtx-geometric-frontier-20261208/RTX_P0_ROADMAP.md).
