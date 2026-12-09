@@ -395,3 +395,17 @@ See [DASHI audio chord P0](DASHI_AUDIO_CHORD_P0.md) for the causal PCM receiver,
 ## 2026-12-08 — local host receipt and bounded production differential
 
 User-reported pinned 8ab69803: native_fourier cargo test 29/29; release bins built; VkFFT binding imported; native differential 318/318 (worst relative L2 complex64 2.937e-7, complex128 1.961e-15); strict owner 13 positive / 24 refusal PASS; compiled host gate 93 PASS, three reserved-identifier GLSL failures, one 90s production-dispatch timeout. Zero physical GPU benchmarks. faa2615e already repairs the three identifiers and adds a real precision-bound compiler gate. New source splits the original deterministic production SPIR-V differential into a case manifest and one complete original plan per bounded child, including retained refinement. Original input RNG, oracles, ABI and per-dispatch fuel are unchanged. Host receipt checks each case index, label, exact stage count and stage-kind union; timeouts and missing cases cannot pass. Stage-start/end logs distinguish build and interpreter progress. Default unsharded production entry remains for direct diagnosis. This does not assert that every individual case fits 90s; an individual timeout must remain open and be diagnosed without changing the acceptance corpus. New sharding source not yet locally executed. Rerun compiled host on new head before physical admission; preserve GFX803 generation/retirement rules and original VkFFT workload/precision thresholds. No CI, reset or GPU work requested.
+
+
+## RTX consumer — selected complex stage execution (2026-12-09)
+
+44d56064 exposes Selected64 over the original native Plan: immutable roots,
+gather and stage descriptors, recursive predecessor evaluation with shared
+(stage,index) memo, explicit state budget, inverse normalization preserved.
+CPU reference, no machine error enclosure or GPU claim. RTX #6 local
+sibling integration consumes the original plan for optical delay queries
+and aligned 2D chirp moments; no duplicate production Fourier plan.
+Independent RTX model 14b8ca8a checked 2048 selected stage outputs against
+NumPy, 1700 physical delay error checks, 2160 aligned chirp coordinate
+comparisons and budget refusal. Native compilation remains open.
+See [RTX P0](https://github.com/chboishabba/dashiRTX/blob/research/dashirtx-geometric-frontier-20261208/RTX_P0_ROADMAP.md).
