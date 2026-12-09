@@ -214,23 +214,16 @@ impl Selected64 {
     fn fold(&self,x:&[[f64;2]],level:usize,i:u32,budget:usize,
         memo:&mut std::collections::BTreeMap<(usize,u32),[f64;2]>,
         w:&mut SelectedWork)->Result<[f64;2],&'static str>{
-        if let Some(&v)=memo.get(&(level,i)){w.cache_hits+=1;return Ok(v)}
-        if w.states>=budget{return Err("selected complex budget")}
-        w.states+=1;
-        let out=if level==0{x[self.plan.gather[i as usize] as usize]}else{
-            let s=self.plan.stages[level-1];let m=s.span/s.radix;
-            let base=i/s.span*s.span;let k=i%s.span;let mut v=[0.;2];
-            for j in 0..s.radix{
-                w.edges+=1;
-                let a=self.fold(x,level-1,base+j*m+k%m,budget,memo,w)?;
-                let b=self.roots[(j*k*(s.n/s.span)%s.n) as usize];
+        selected_fold(&self.plan,x,level,i,budget,memo,w,[0.;2],
+            &mut |mut v,a,k|{
+                let b=self.roots[k as usize];
                 v[0]+=a[0]*b[0]-a[1]*b[1];v[1]+=a[0]*b[1]+a[1]*b[0];
-            }
-            if s.normalize!=0{v[0]/=s.n as f64;v[1]/=s.n as f64}
-            v
-        };
-        if out.iter().any(|v|!v.is_finite()){return Err("selected complex range")}
-        memo.insert((level,i),out);Ok(out)
+                Ok(v)
+            },&mut |mut v,n|{
+                if n!=1{v[0]/=n as f64;v[1]/=n as f64}
+                if v.iter().any(|x|!x.is_finite()){return Err("selected complex range")}
+                Ok(v)
+            })
     }
 }
 #[cfg(test)]
@@ -261,3 +254,29 @@ mod selected_complex_tests{
         }
     }
 }
+
+
+// One selected predecessor traversal for both approximate and bounded
+// scalar carriers. Roots, arithmetic and inverse division are supplied by
+// the carrier; all share the ORIGINAL gather and stage descriptors.
+fn selected_fold<T:Copy>(p:&Plan,x:&[T],level:usize,i:u32,budget:usize,
+    memo:&mut std::collections::BTreeMap<(usize,u32),T>,w:&mut SelectedWork,zero:T,
+    add:&mut impl FnMut(T,T,u32)->Result<T,&'static str>,
+    finish:&mut impl FnMut(T,u32)->Result<T,&'static str>)->Result<T,&'static str>{
+    if let Some(&v)=memo.get(&(level,i)){w.cache_hits+=1;return Ok(v)}
+    if w.states>=budget{return Err("selected complex budget")}
+    w.states+=1;
+    let out=if level==0{x[p.gather[i as usize] as usize]}else{
+        let s=p.stages[level-1];let m=s.span/s.radix;
+        let base=i/s.span*s.span;let k=i%s.span;let mut v=zero;
+        for j in 0..s.radix{
+            w.edges+=1;
+            let a=selected_fold(p,x,level-1,base+j*m+k%m,budget,memo,w,zero,add,finish)?;
+            v=add(v,a,j*k*(s.n/s.span)%s.n)?;
+        }
+        finish(v,if s.normalize!=0{s.n}else{1})?
+    };
+    memo.insert((level,i),out);Ok(out)
+}
+
+pub mod selected_bounds;
