@@ -38,6 +38,44 @@ impl Interval{
         let a=checked(self.lo.checked_mul(n))?;let b=checked(self.hi.checked_mul(n))?;
         Self::new(a.min(b),a.max(b))
     }
+    /// Fixed-grid enclosure of an exact rational.
+    pub fn ratio(n:i128,d:i128)->R<Self>{
+        if d<=0{return Err("interval divisor")}
+        let x=checked(n.checked_mul(SCALE))?;
+        Self::new(x.div_euclid(d),ceil_div(x,d)?)
+    }
+    /// Divide by a strictly positive interval.
+    pub fn quotient(self,b:Self)->R<Self>{
+        if b.lo<=0{return Err("interval denominator crosses zero")}
+        let mut lo=i128::MAX;let mut hi=i128::MIN;
+        for a in self.endpoints(){for d in b.endpoints(){
+            let x=checked(a.checked_mul(SCALE))?;
+            lo=lo.min(x.div_euclid(d));hi=hi.max(ceil_div(x,d)?);
+        }}
+        Self::new(lo,hi)
+    }
+    /// Squaring retains the exact zero lower endpoint on sign crossing.
+    pub fn square(self)->R<Self>{
+        let a=checked(self.lo.checked_abs())?;let b=checked(self.hi.checked_abs())?;
+        let lo=if self.lo<=0&&self.hi>=0{0}else{a.min(b)};
+        let hi=a.max(b);
+        Self::new(checked(lo.checked_mul(lo))?/SCALE,ceil_div(checked(hi.checked_mul(hi))?,SCALE)?)
+    }
+    pub fn sqrt(self)->R<Self>{
+        if self.lo<0{return Err("negative interval square root")}
+        let a=checked(self.lo.checked_mul(SCALE))? as u128;
+        let b=checked(self.hi.checked_mul(SCALE))? as u128;
+        fn floor_root(n:u128)->u128{
+            let mut lo=0u128;let mut hi=1u128<<64;
+            while hi-lo>1{let m=(lo+hi)/2;if m<=n/m{lo=m}else{hi=m}}
+            lo
+        }
+        let l=floor_root(a);let h=floor_root(b);
+        Self::new(l as i128,(h+u128::from(h*h!=b)) as i128)
+    }
+    pub fn abs_upper(self)->R<i128>{
+        Ok(checked(self.lo.checked_abs())?.max(checked(self.hi.checked_abs())?))
+    }
     pub fn widen(self,r:i128)->R<Self>{
         if r<0{return Err("interval radius")}
         Self::new(checked(self.lo.checked_sub(r))?,checked(self.hi.checked_add(r))?)
@@ -80,6 +118,23 @@ pub fn unit_turn(k:i128,n:i128)->R<ComplexBox>{
     let (re,im)=match quadrant{0=>(c,s),1=>(s.neg()?,c),2=>(c.neg()?,s.neg()?),_=>(s,c.neg()?)};
     Ok(ComplexBox{re,im})
 }
+/// Bound exp(2 pi i t) for t on the Q40 turn grid. Reduce the lower
+/// endpoint exactly; any remaining phase variation is bounded by
+/// 2*pi*width (coordinatewise Lipschitz) and intersected with [-1,1].
+pub fn phase_turns(t:Interval)->R<ComplexBox>{
+    let [l,h]=t.endpoints();
+    let width=checked(h.checked_sub(l))?;
+    let full=Interval::new(-SCALE,SCALE)?;
+    if width>=SCALE{return Ok(ComplexBox{re:full,im:full})}
+    let v=unit_turn(l,SCALE)?;
+    let eps=Interval::exact(6908435304716).mul(Interval::exact(width))?.endpoints()[1];
+    let clamp=|a:Interval|->R<Interval>{
+        let [l,h]=a.widen(eps)?.endpoints();
+        Interval::new(l.max(-SCALE),h.min(SCALE))
+    };
+    Ok(ComplexBox{re:clamp(v.re)?,im:clamp(v.im)?})
+}
+
 /// Lazy, plan-owned root cache. Source and selected predecessor memo are
 /// per execution; no stale reuse. Root generation has a separate budget.
 pub struct SelectedBounds{plan:Plan,roots:BTreeMap<u32,ComplexBox>}
@@ -100,17 +155,19 @@ impl SelectedBounds{
         let mut work=BoundWork{selected:SelectedWork{validated_inputs:input.len(),outputs:outputs.len(),
             ..SelectedWork::default()},..BoundWork::default()};
         let mut memo=BTreeMap::new();let roots=&mut self.roots;
+        let mut new_roots=0;let mut root_hits=0;
         let mut add=|v:ComplexBox,a:ComplexBox,k:u32|{
-            let b=if let Some(&b)=roots.get(&k){work.root_hits+=1;b}else{
-                if work.new_roots>=root_budget{return Err("bounded root budget")}
+            let b=if let Some(&b)=roots.get(&k){root_hits+=1;b}else{
+                if new_roots>=root_budget{return Err("bounded root budget")}
                 let b=unit_turn(if p.inverse{k as i128}else{-(k as i128)},p.n as i128)?;
-                roots.insert(k,b);work.new_roots+=1;b
+                roots.insert(k,b);new_roots+=1;b
             };
             v.add(a.mul(b)?)
         };
         let out=outputs.iter().map(|&k|selected_fold(p,input,p.stages.len(),k,budget,&mut memo,
             &mut work.selected,ComplexBox::ZERO,&mut add,&mut |v,n|v.div(n as i128)))
             .collect::<R<Vec<_>>>()?;
+        work.new_roots=new_roots;work.root_hits=root_hits;
         Ok((out,work))
     }
 }
