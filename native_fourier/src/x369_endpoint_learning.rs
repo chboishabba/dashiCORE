@@ -11,14 +11,14 @@ fn trit(x:i8)->bool{(-1..=1).contains(&x)}
 fn digits(mut id:usize,n:usize)->Vec<i8>{
     (0..n).map(|_|{let v=id%3;id/=3;v as i8-1}).collect()
 }
-fn field(w:usize,t:i8)->Result<Field,&'static str>{Field::from_trits(&vec![t;w])}
-fn valid_basis(b:&[Vec<usize>],arity:usize)->bool{
+pub(crate) fn field(w:usize,t:i8)->Result<Field,&'static str>{Field::from_trits(&vec![t;w])}
+pub(crate) fn valid_basis(b:&[Vec<usize>],arity:usize)->bool{
     let mut seen=BTreeSet::new();
     !b.is_empty() && b.iter().all(|t|t.len()<=2*arity &&
         t.iter().all(|&i|i<arity) && !t.windows(2).any(|w|w[0]>w[1]) &&
         !t.windows(3).any(|w|w[0]==w[2]) && seen.insert(t.clone()))
 }
-fn compile(w:usize,arity:usize,basis:&[Vec<usize>],coeff:&[Field])->Result<Program,&'static str>{
+pub(crate) fn compile(w:usize,arity:usize,basis:&[Vec<usize>],coeff:&[Field])->Result<Program,&'static str>{
     if basis.len()!=coeff.len(){return Err("coefficient basis mismatch");}
     let mut gates:Vec<Gate>=(0..arity).map(Gate::Input).collect();
     let mut output=None;
