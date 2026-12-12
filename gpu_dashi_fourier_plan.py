@@ -178,6 +178,7 @@ def tiled_geometry(op):
     return m,R,B,(n//(m*R))*((m+B-1)//B)
 
 def dispatch_groups(op):
+    if op.kind=="heisenberg":return ((op.n if op.params[2]>=2 else op.n//3)+63)//64
     if op.kind in ("audio_project","audio_sparse_project","audio_delta_project"):return op.params[2]
     if op.kind=="carry_init_status":return (op.params[0]+2+63)//64
     if op.kind=="carry_block_status":return (op.params[0]+255)//256

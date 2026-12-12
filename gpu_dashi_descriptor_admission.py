@@ -177,6 +177,11 @@ def fp_spans(kind,params,out,table,phase,item_words):
         valid=[int(j) for j in table[:n] if kind!="affine" or int(j)!=MASK]
         return result(max(valid,default=0)+1,n,n,n*item_words if kind=="affine" else 0)
     a,b,c,d=map(int,params)
+    if kind=="heisenberg":
+        from gpu_dashi_heisenberg import stage_geometry
+        n=stage_geometry(tuple(params),out)
+        need(phase is None and len(table)==3,"Heisenberg root extent")
+        return result(n,n,3*item_words)
     if kind=="audio_magnitude":
         need(1<=a<=32768 and b==a+1 and c==d==0 and phase is None and len(table)==b,"audio magnitude geometry")
         return result(a,b,b*item_words)

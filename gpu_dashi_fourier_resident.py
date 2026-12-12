@@ -27,6 +27,10 @@ class ResidentFourier:
         if plan.algorithm in ("audio-projection","audio-magnitude-cache") and _device_bindings:
             raise ValueError("audio graph requires its own original input allocation")
         check_tensor_request(plan)
+        from gpu_dashi_heisenberg import validate_plan as validate_heisenberg_plan
+        validate_heisenberg_plan(plan)
+        if plan.algorithm=="heisenberg-369" and _device_bindings:
+            raise ValueError("Heisenberg plan requires its complete original input")
         handles.validate_owner()
         self.h=handles;self.p=plan;self.d=handles.device
         self.timing=bool(timing);self.query_pool=None;self.last_gpu_ms=None

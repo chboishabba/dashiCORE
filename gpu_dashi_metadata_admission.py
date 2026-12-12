@@ -352,6 +352,11 @@ def check_fp_metadata(op,dtype,seen):
             array(m,dtype);finite(m);need(len(m)==op.n,"affine phase extent")
         return True
     a,b,c,d=map(int,op.params)
+    if k=="heisenberg":
+        from gpu_dashi_heisenberg import stage_geometry
+        stage_geometry(tuple(op.params),op.n);array(t,dtype);finite(t)
+        need(m is None and np.array_equal(t,phase_table(3,-1 if d else 1,dtype)),"Heisenberg root direction")
+        return True
     if k=="audio_magnitude":
         array(t,dtype);finite(t)
         want=phase_table(2*a,-1,dtype)[:b].copy();want[0]=1;want[-1]=-1
