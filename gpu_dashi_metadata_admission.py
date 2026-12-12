@@ -355,7 +355,7 @@ def check_fp_metadata(op,dtype,seen):
     if k=="heisenberg":
         from gpu_dashi_heisenberg import stage_geometry
         stage_geometry(tuple(op.params),op.n);array(t,dtype);finite(t)
-        need(m is None and np.array_equal(t,phase_table(3,-1 if d else 1,dtype)),"Heisenberg root direction")
+        need(m is None and np.array_equal(t,phase_table(3,-1 if d&1 else 1,dtype)),"Heisenberg root direction")
         return True
     if k=="audio_magnitude":
         array(t,dtype);finite(t)

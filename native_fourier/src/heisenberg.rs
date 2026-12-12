@@ -13,9 +13,36 @@ pub fn plan(pairs:u32,inverse:bool)->Result<Vec<[u32;4]>, &'static str>{
     if inverse{stages.reverse();stages[0][2]=3;}
     Ok(stages)
 }
+/// Fuse consecutive digit axes, keeping the centre-zero bypass separate.
+pub fn fused_plan(pairs:u32,inverse:bool)->Result<Vec<[u32;4]>, &'static str>{
+    let p=plan(pairs,false)?;
+    let mut out=Vec::new();let mut i=0;
+    while i+1<p.len(){
+        let [n,stride,mode,_]=p[i];
+        let mut count=1usize;
+        while count<4 && i+count+1<p.len() && p[i+count][2]==mode {
+            count+=1;
+        }
+        out.push([n,stride,mode+4,2*(count as u32)+u32::from(inverse)]);
+        i+=count;
+    }
+    out.push([p[0][0],3u32.pow(pairs),if inverse{3}else{2},u32::from(inverse)]);
+    if inverse{out.reverse();}
+    Ok(out)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn fused_reverse(){
+        for p in 1..=6{
+            let f=fused_plan(p,false).unwrap();let i=fused_plan(p,true).unwrap();
+            assert_eq!(f.len(),i.len());
+            for (a,b) in f[..f.len()-1].iter().zip(i[1..].iter().rev()){
+                assert_eq!(&a[..3],&b[..3]);assert_eq!(a[3]+1,b[3]);
+            }
+        }
+        assert_eq!(fused_plan(6,false).unwrap().len(),5);
+    }
     #[test]fn bounds_and_reverse(){
         assert!(plan(0,false).is_err());assert!(plan(7,true).is_err());
         for p in 1..=6{

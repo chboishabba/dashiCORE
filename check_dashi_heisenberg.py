@@ -6,7 +6,7 @@ from dataclasses import replace
 from unittest.mock import patch
 from types import SimpleNamespace
 import numpy as np
-from gpu_dashi_heisenberg import compile_heisenberg,validate_plan,expected
+from gpu_dashi_heisenberg import compile_heisenberg,validate_plan,expected,fused_expected
 from gpu_dashi_fourier_plan import dispatch_groups
 from gpu_dashi_producer_admission import check_flow
 from gpu_dashi_metadata_admission import check_fp_metadata
@@ -19,7 +19,13 @@ def add3(a,b,d,s):
     return v
 
 def emulate(p,x):
+    stages=[]
     for op in p.ops:
+        n,stride,mode,inv=op.params
+        if mode in (4,5):
+            stages.extend(replace(op,params=(n,stride*3**j,mode-4,inv&1)) for j in range(inv//2))
+        else:stages.append(op)
+    for op in stages:
         n,stride,mode,inv=op.params
         if mode>=2:
             d=stride;L=d*d;i=np.arange(n)
@@ -67,7 +73,7 @@ def main():
     rng=np.random.default_rng(369);counts=[];refused=0
     def compile(r,inv,dt,**kw):
         if args.fixture:
-            response=SimpleNamespace(stdout=json.dumps(expected(r,inv)))
+            response=SimpleNamespace(stdout=json.dumps((fused_expected if kw.get('fused',True) else expected)(r,inv)))
             with patch("gpu_dashi_heisenberg.subprocess.run",return_value=response):
                 return compile_heisenberg(r,inv,dt,"fixture-only",**kw)
         return compile_heisenberg(r,inv,dt,args.rust,**kw)
@@ -80,7 +86,8 @@ def main():
         tol=3e-5 if dtype==np.complex64 else 3e-12
         for r in range(1,args.max_rank+1):
             p=compile(r,False,dtype);q=compile(r,True,dtype)
-            for plan in (p,q):
+            base=compile(r,False,dtype,fused=False);back=compile(r,True,dtype,fused=False)
+            for plan in (p,q,base,back):
                 validate_plan(plan);words=plan.dtype.itemsize//4
                 routes=[(i%2,(i+1)%2,-1) for i in range(len(plan.ops))]
                 check_flow(plan.ops,routes,{0:plan.n*words},len(plan.ops)%2,plan.n*words,words,False)
@@ -88,6 +95,8 @@ def main():
                 assert all(dispatch_groups(op)<=65535 for op in plan.ops)
             x=(rng.normal(size=p.n)+1j*rng.normal(size=p.n)).astype(dtype)
             y=emulate(p,x);z=emulate(q,y)
+            assert np.linalg.norm(y-emulate(base,x))/max(np.linalg.norm(y),1e-30)<tol
+            assert np.linalg.norm(z-emulate(back,y))/np.linalg.norm(x)<tol
             err=np.linalg.norm(z-x)/np.linalg.norm(x)
             assert err<tol
             if r<=2:assert np.linalg.norm(y-direct(x,r))/np.linalg.norm(y)<tol

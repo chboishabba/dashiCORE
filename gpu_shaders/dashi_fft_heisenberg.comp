@@ -19,7 +19,45 @@ uint add3(uint a,uint b,uint d,uint sign){
         v+=((a%3u+sign*(b%3u))%3u)*k;a/=3u;b/=3u;
     }return v;
 }
+shared C A[243];
+shared C Bbuf[243];
+// Independent digit block; all lanes reach every barrier, including bypass.
+void fused(){
+    uint count=p.inverse>>1u,R=1u;
+    for(uint h=0u;h<count;++h)R*=3u;
+    uint m=p.stride,B=min(m,243u/R),chunks=m/B;
+    uint gid=gl_WorkGroupID.x,base=(gid/chunks)*m*R,k0=(gid%chunks)*B;
+    uint lane=gl_LocalInvocationID.x;
+    for(uint i=lane;i<R*B;i+=64u){
+        A[i]=src[base+(i/B)*m+k0+i%B];
+    }
+    barrier();
+    uint step=1u;
+    for(uint h=0u;h<count;++h){
+        for(uint i=lane;i<(R/3u)*B;i+=64u){
+            uint j=i/B,k=i%B,off=(j/step)*3u*step+j%step;
+            uint q=off*B+k,u=q+step*B,v=u+step*B;
+            C a=(h&1u)==0u?A[q]:Bbuf[q];
+            C b=(h&1u)==0u?A[u]:Bbuf[u];
+            C c=(h&1u)==0u?A[v]:Bbuf[v];
+            C x=a,y=b,z=c;
+            if(p.mode==4u || (k0+k)%3u==0u){
+                C s=b+c,t=a-S(0.5)*s,delta=b-c;
+                C w=C(-delta.y,delta.x)*roots[1].y;
+                S scale=(p.inverse&1u)==0u?S(1):S(1)/S(3);
+                x=(a+s)*scale;y=(t+w)*scale;z=(t-w)*scale;
+            }
+            if((h&1u)==0u){Bbuf[q]=x;Bbuf[u]=y;Bbuf[v]=z;}
+            else{A[q]=x;A[u]=y;A[v]=z;}
+        }
+        barrier();step*=3u;
+    }
+    for(uint i=lane;i<R*B;i+=64u){
+        dst[base+(i/B)*m+k0+i%B]=(count&1u)==0u?A[i]:Bbuf[i];
+    }
+}
 void main(){
+    if(p.mode>=4u){fused();return;}
     uint i=gl_GlobalInvocationID.x;
     if(p.mode>=2u){
         if(i>=p.n)return;
