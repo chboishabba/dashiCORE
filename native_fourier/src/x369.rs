@@ -284,7 +284,7 @@ impl Field {
 /// Gather are explicit equivalent operations, not extra opaque functions.
 #[derive(Clone,Debug)]
 pub enum Gate {
-    Input(usize), Constant(i8), Add(usize,usize), Mul(usize,usize), Neg(usize),
+    Input(usize), Constant(i8), Literal(Field), Add(usize,usize), Mul(usize,usize), Neg(usize),
     Choose{selector:usize,negative:usize,zero:usize,positive:usize},
     Gather{source:usize,map:Vec<usize>},
 }
@@ -317,6 +317,7 @@ impl Program {
                         Chart::OriginalTriTruth=>x.add(&one)?}
                 },
                 Gate::Constant(v)=>Field::constant(self.width,*v)?,
+                Gate::Literal(v)=>{if v.width!=self.width{return Err("literal width");}v.clone()},
                 Gate::Add(a,b)=>get(*a)?.add(get(*b)?)?,
                 Gate::Mul(a,b)=>get(*a)?.mul(get(*b)?)?,
                 Gate::Neg(a)=>get(*a)?.neg(),
@@ -424,7 +425,7 @@ mod tests{
 /// compile only the existing closed Gate constructors into bounded buffers.
 #[repr(C)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct DeviceGate {pub op:u32,pub a:u32,pub b:u32,pub c:u32,pub d:u32}
+pub struct DeviceGate {pub op:u32,pub a:u32,pub b:u32,pub c:u32,pub d:u32,pub dst:u32}
 #[derive(Debug)]
 pub struct DevicePorts {
     pub width:u32,
@@ -432,43 +433,79 @@ pub struct DevicePorts {
     pub descriptors:Vec<[u32;4]>,
     pub gates:Vec<DeviceGate>,
     pub gather:Vec<u32>,
+    pub literals:Vec<Pair>,
+}
+fn gate_refs(g:&Gate)->Vec<usize>{
+    match g{
+        Gate::Input(_) | Gate::Constant(_) | Gate::Literal(_)=>vec![],
+        Gate::Add(a,b)|Gate::Mul(a,b)=>vec![*a,*b],
+        Gate::Neg(a)=>vec![*a],
+        Gate::Choose{selector,negative,zero,positive}=>vec![*selector,*negative,*zero,*positive],
+        Gate::Gather{source,..}=>vec![*source],
+    }
 }
 impl DevicePorts {
     pub fn lower(width:usize,ports:&[Port])->Result<Self,&'static str>{
-        // 64 word lanes, 32 registers: 16 KiB shared register bank.
+        // 64 word lanes, 32 live registers, not 32 total instructions.
         if width==0 || width>2048 || ports.is_empty() || ports.len()>16 {
             return Err("device port carrier");
         }
-        let mut bank=Self{width:width as u32,descriptors:Vec::new(),gates:Vec::new(),gather:Vec::new()};
+        let mut bank=Self{width:width as u32,descriptors:Vec::new(),gates:Vec::new(),
+            gather:Vec::new(),literals:Vec::new()};
         for p in ports {
             for (program,arity) in [(&p.output,2),(&p.history,3)] {
                 let count=program.gates.len();
-                if program.width!=width||program.arity!=arity||count==0||count>32||program.output>=count{
+                if program.width!=width||program.arity!=arity||count==0||count>4096||program.output>=count{
                     return Err("device program size");
                 }
-                bank.descriptors.push([bank.gates.len() as u32,count as u32,program.output as u32,
-                    match program.chart{Chart::BalancedResidue=>0,Chart::OriginalTriTruth=>1}]);
+                let start=bank.gates.len() as u32;
+                let mut uses=vec![0usize;count]; uses[program.output]+=1;
                 for (i,g) in program.gates.iter().enumerate(){
-                    let reg=|r:usize|if r<i{Ok(r as u32)}else{Err("non-topological device program")};
-                    let rec=match g{
-                        Gate::Input(j)=>{if *j>=arity{return Err("input slot");}
-                            DeviceGate{op:0,a:*j as u32,b:0,c:0,d:0}},
+                    for r in gate_refs(g){
+                        if r>=i{return Err("non-topological device program");}
+                        uses[r]+=1;
+                    }
+                }
+                let mut phys=vec![0u32;count];let mut live=[false;32];
+                for (i,g) in program.gates.iter().enumerate(){
+                    // Allocate BEFORE releasing last-use operands: gather
+                    // reads across lanes, so source and destination cannot alias.
+                    let dst=live.iter().position(|v|!*v).ok_or("live device register budget")?;
+                    live[dst]=true;phys[i]=dst as u32;
+                    let reg=|r:usize|phys[r];
+                    let mut rec=DeviceGate{op:0,a:0,b:0,c:0,d:0,dst:dst as u32};
+                    match g{
+                        Gate::Input(j)=>{if *j>=arity{return Err("input slot");}rec.a=*j as u32;},
                         Gate::Constant(v)=>{if !(-1..=1).contains(v){return Err("constant");}
-                            DeviceGate{op:1,a:if *v<0{2}else{*v as u32},b:0,c:0,d:0}},
-                        Gate::Add(a,b)=>DeviceGate{op:2,a:reg(*a)?,b:reg(*b)?,c:0,d:0},
-                        Gate::Mul(a,b)=>DeviceGate{op:3,a:reg(*a)?,b:reg(*b)?,c:0,d:0},
-                        Gate::Neg(a)=>DeviceGate{op:4,a:reg(*a)?,b:0,c:0,d:0},
-                        Gate::Choose{selector,negative,zero,positive}=>DeviceGate{op:5,
-                            a:reg(*selector)?,b:reg(*negative)?,c:reg(*zero)?,d:reg(*positive)?},
+                            rec.op=1;rec.a=if *v<0{2}else{*v as u32};},
+                        Gate::Add(a,b)=>{rec.op=2;rec.a=reg(*a);rec.b=reg(*b);},
+                        Gate::Mul(a,b)=>{rec.op=3;rec.a=reg(*a);rec.b=reg(*b);},
+                        Gate::Neg(a)=>{rec.op=4;rec.a=reg(*a);},
+                        Gate::Choose{selector,negative,zero,positive}=>{
+                            rec.op=5;rec.a=reg(*selector);rec.b=reg(*negative);rec.c=reg(*zero);rec.d=reg(*positive);
+                        },
                         Gate::Gather{source,map}=>{
                             if map.len()!=width||map.iter().any(|&v|v>=width){return Err("gather scope");}
-                            let start=bank.gather.len() as u32;
+                            if bank.gather.len()+width>1<<24{return Err("gather bank budget");}
+                            rec.op=6;rec.a=reg(*source);rec.b=bank.gather.len() as u32;
                             bank.gather.extend(map.iter().map(|&v|v as u32));
-                            DeviceGate{op:6,a:reg(*source)?,b:start,c:0,d:0}
-                        }
-                    };
+                        },
+                        Gate::Literal(field)=>{
+                            if field.width!=width{return Err("literal width");}
+                            if bank.literals.len()+words(width)>1<<24{return Err("literal bank budget");}
+                            rec.op=7;rec.a=bank.literals.len() as u32;
+                            bank.literals.extend_from_slice(field.as_words());
+                        },
+                    }
                     bank.gates.push(rec);
+                    // The shader barrier occurs before the next instruction.
+                    for r in gate_refs(g){
+                        uses[r]-=1;if uses[r]==0{live[phys[r] as usize]=false;}
+                    }
+                    if uses[i]==0{live[dst]=false;}
                 }
+                bank.descriptors.push([start,count as u32,phys[program.output],
+                    match program.chart{Chart::BalancedResidue=>0,Chart::OriginalTriTruth=>1}]);
             }
         }
         Ok(bank)
@@ -513,9 +550,167 @@ mod static_and_device_tests {
         let history=Program{width:33,arity:3,gates:vec![Gate::Input(2)],output:0,
             chart:Chart::OriginalTriTruth};
         let p=DevicePorts::lower(33,&[Port{output,history}]).unwrap();
-        assert_eq!(std::mem::size_of::<DeviceGate>(),20);
+        assert_eq!(std::mem::size_of::<DeviceGate>(),24);
         assert_eq!(p.descriptors,vec![[0,3,2,0],[3,1,0,1]]);
         assert_eq!(p.gather.len(),33);
-        assert_eq!(p.gates[1],DeviceGate{op:6,a:0,b:0,c:0,d:0});
+        assert_eq!(p.gates[1],DeviceGate{op:6,a:0,b:0,c:0,d:0,dst:1});
+    }
+}
+
+
+/// Existing finite ternary operator compiler, lowered to field-valued
+/// selectors. Each literal is a different trit at every original site.
+/// Table order is semantic (-1,0,+1) per declared variable.
+#[derive(Clone,Debug)]
+pub enum Variable {
+    Input(usize),
+    Gather{input:usize,map:Vec<usize>},
+}
+fn bounded_table(width:usize,k:usize)->Result<usize,&'static str>{
+    let size=3usize.checked_pow(u32::try_from(k).map_err(|_|"arity")?)
+        .ok_or("table arity overflow")?;
+    if width==0||width>1<<20||k==0||size.checked_mul(width).map_or(true,|n|n>1<<24){
+        return Err("declared local table budget");
+    }
+    Ok(size)
+}
+/// Exact observed local table acquisition. No default invented for absent
+/// combinations and no majority vote for an exact source conflict.
+/// A completed table matches only the admitted observations, not unseen
+/// global source states or a future-safe quotient by itself.
+pub struct TableBuilder {width:usize,k:usize,cells:Vec<Option<i8>>}
+impl TableBuilder {
+    pub fn new(width:usize,k:usize)->Result<Self,&'static str>{
+        let n=bounded_table(width,k)?;
+        Ok(Self{width,k,cells:vec![None;n*width]})
+    }
+    pub fn observe(&mut self,aligned:&[&Field],output:&Field)->Result<(),(usize,usize,i8,i8)>{
+        if aligned.len()!=self.k||output.width!=self.width||aligned.iter().any(|v|v.width!=self.width){
+            return Err((usize::MAX,usize::MAX,0,0));
+        }
+        let mut pending=Vec::with_capacity(self.width);
+        for i in 0..self.width {
+            let rank=aligned.iter().fold(0usize,|r,v|3*r+(v.at(i)+1) as usize);
+            let key=rank*self.width+i;let value=output.at(i);
+            if let Some(old)=self.cells[key]{if old!=value{return Err((rank,i,old,value));}}
+            pending.push((key,value));
+        }
+        for (k,v) in pending{self.cells[k]=Some(v);}
+        Ok(())
+    }
+    pub fn missing(&self)->usize{self.cells.iter().filter(|v|v.is_none()).count()}
+    pub fn finish(self)->Result<Vec<Field>,&'static str>{
+        if self.missing()!=0{return Err("incomplete source table");}
+        self.cells.chunks_exact(self.width).map(|row|{
+            Field::from_trits(&row.iter().map(|v|v.unwrap()).collect::<Vec<_>>())
+        }).collect()
+    }
+}
+impl Program {
+    /// Compile explicit local table on original port inputs/gathers.
+    /// Intern identical literal fields and selector subgraphs. No dense
+    /// global network truth table; the caller supplies and pays local cells.
+    pub fn compile_table(width:usize,arity:usize,variables:&[Variable],table:&[Field],
+        chart:Chart,max_gates:usize)->Result<Self,&'static str>{
+        use std::collections::BTreeMap;
+        if arity==0||arity>3||max_gates==0||table.len()!=bounded_table(width,variables.len())?||
+           table.iter().any(|v|v.width!=width){return Err("source table shape");}
+        fn push(g:&mut Vec<Gate>,v:Gate,budget:usize)->Result<usize,&'static str>{
+            if g.len()>=budget{return Err("compiled gate budget");}
+            let i=g.len();g.push(v);Ok(i)
+        }
+        let mut gates=Vec::new();
+        for i in 0..arity{push(&mut gates,Gate::Input(i),max_gates)?;}
+        let mut selectors=Vec::new();
+        for v in variables{
+            match v{
+                Variable::Input(i)=>{if *i>=arity{return Err("source variable slot");}selectors.push(*i);},
+                Variable::Gather{input,map}=>{
+                    if *input>=arity||map.len()!=width||map.iter().any(|&i|i>=width){
+                        return Err("source variable gather");
+                    }
+                    selectors.push(push(&mut gates,Gate::Gather{source:*input,map:map.clone()},max_gates)?);
+                },
+            }
+        }
+        let one=Field::constant(width,1)?;
+        let mut leaves:BTreeMap<Vec<Pair>,usize>=BTreeMap::new();
+        let mut nodes:BTreeMap<(usize,usize,usize,usize),usize>=BTreeMap::new();
+        fn build(table:&[Field],selectors:&[usize],chart:Chart,one:&Field,g:&mut Vec<Gate>,
+            budget:usize,leaves:&mut BTreeMap<Vec<Pair>,usize>,
+            nodes:&mut BTreeMap<(usize,usize,usize,usize),usize>)->Result<usize,&'static str>{
+            if table.iter().all(|v|v==&table[0]){
+                let f=match chart{Chart::BalancedResidue=>table[0].clone(),
+                    Chart::OriginalTriTruth=>table[0].add(one)?};
+                if let Some(&i)=leaves.get(f.as_words()){return Ok(i);}
+                let key=f.as_words().to_vec();
+                let i=push(g,Gate::Literal(f),budget)?;leaves.insert(key,i);return Ok(i);
+            }
+            let (&selector,tail)=selectors.split_first().ok_or("table recursion")?;
+            let n=table.len()/3;
+            let a=build(&table[..n],tail,chart,one,g,budget,leaves,nodes)?;
+            let b=build(&table[n..2*n],tail,chart,one,g,budget,leaves,nodes)?;
+            let c=build(&table[2*n..],tail,chart,one,g,budget,leaves,nodes)?;
+            if a==b&&b==c{return Ok(a);}
+            // Original field codes 0,1,2 correspond to semantic -1,0,+1.
+            // In signed-residue storage the code order is 0,+1,-1.
+            let (negative,zero,positive)=match chart{
+                Chart::BalancedResidue=>(a,b,c),Chart::OriginalTriTruth=>(c,a,b)};
+            let key=(selector,negative,zero,positive);
+            if let Some(&i)=nodes.get(&key){return Ok(i);}
+            let i=push(g,Gate::Choose{selector,negative,zero,positive},budget)?;
+            nodes.insert(key,i);Ok(i)
+        }
+        let output=build(table,&selectors,chart,&one,&mut gates,max_gates,&mut leaves,&mut nodes)?;
+        Ok(Self{width,arity,gates,output,chart})
+    }
+}
+
+#[cfg(test)]
+mod source_table_tests{
+    use super::*;
+    #[test] fn learned_site_specific_table_and_source_chart(){
+        let width=33;
+        let mut table=TableBuilder::new(width,3).unwrap();
+        for a in -1..=1 {for b in -1..=1 {for c in -1..=1 {
+            let x=Field::constant(width,a).unwrap();
+            let h=Field::constant(width,b).unwrap();
+            let y=Field::constant(width,c).unwrap();
+            let out=Field::from_trits(&(0..width).map(|i|
+                ((a+b*c+(i%3) as i8+1).rem_euclid(3))-1).collect::<Vec<_>>()).unwrap();
+            table.observe(&[&x,&h,&y],&out).unwrap();
+        }}}
+        let rows=table.finish().unwrap();
+        let vars=[Variable::Input(0),Variable::Input(1),Variable::Input(2)];
+        for chart in [Chart::BalancedResidue,Chart::OriginalTriTruth]{
+            let p=Program::compile_table(width,3,&vars,&rows,chart,128).unwrap();
+            for a in -1..=1 {for b in -1..=1 {for c in -1..=1 {
+                let x=Field::constant(width,a).unwrap();
+                let h=Field::constant(width,b).unwrap();
+                let y=Field::constant(width,c).unwrap();
+                let rank=((a+1)*9+(b+1)*3+c+1) as usize;
+                assert_eq!(p.run(&[&x,&h,&y]).unwrap(),rows[rank]);
+            }}}
+            let output=Program{width,arity:2,gates:vec![Gate::Input(0)],output:0,chart};
+            assert!(DevicePorts::lower(width,&[Port{output,history:p}]).is_ok());
+        }
+    }
+    #[test] fn conflict_is_atomic_and_missing_is_not_zero(){
+        let z=Field::constant(2,0).unwrap();let p=Field::constant(2,1).unwrap();
+        let mut t=TableBuilder::new(2,1).unwrap();
+        t.observe(&[&z],&p).unwrap();let before=t.missing();
+        assert_eq!(t.observe(&[&z],&z),Err((1,0,1,0)));
+        assert_eq!(t.missing(),before);
+        assert!(t.finish().is_err());
+    }
+    #[test] fn many_instructions_bounded_live_registers(){
+        let width=33;
+        let mut gates=vec![Gate::Input(0),Gate::Input(1)];
+        for i in 2..96 {gates.push(Gate::Add(i-1,0));}
+        let output=Program{width,arity:2,gates,output:95,chart:Chart::BalancedResidue};
+        let history=Program{width,arity:3,gates:vec![Gate::Input(2)],output:0,chart:Chart::BalancedResidue};
+        let bank=DevicePorts::lower(width,&[Port{output,history}]).unwrap();
+        assert!(bank.gates.iter().all(|g|g.dst<32));
+        assert_eq!(bank.descriptors[0][1],96);
     }
 }

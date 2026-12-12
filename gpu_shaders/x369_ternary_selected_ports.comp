@@ -10,10 +10,11 @@ layout(std430,binding=0) readonly buffer Input { uvec2 x[]; };
 layout(std430,binding=1) coherent buffer Hist { uvec2 h[]; };
 layout(std430,binding=2) readonly buffer Decision { int decision[]; };
 layout(std430,binding=3) readonly buffer Desc { uvec4 descriptors[]; };
-struct Gate {uint op;uint a;uint b;uint c;uint d;};
+struct Gate {uint op;uint a;uint b;uint c;uint d;uint dst;};
 layout(std430,binding=4) readonly buffer Gates { Gate gates[]; };
 layout(std430,binding=5) readonly buffer Maps { uint gather_index[]; };
 layout(std430,binding=6) writeonly buffer Output { uvec2 y[]; };
+layout(std430,binding=7) readonly buffer Literals { uvec2 literal_words[]; };
 layout(push_constant) uniform Params {uint width;uint words;uint experts;uint k;} p;
 shared uvec2 regbank[32][64];
 
@@ -59,7 +60,8 @@ uvec2 runProgram(uvec4 desc,uvec2 in0,uvec2 in1,uvec2 in2,uint lane){
     v|=((src>>(j%32u))&uvec2(1u))<<b;
    }
   }
-  regbank[i][lane]=v&uvec2(mask);
+  else if(g.op==7u){if(lane<p.words)v=literal_words[g.a+lane];}
+  regbank[g.dst][lane]=v&uvec2(mask);
   barrier();
  }
  uvec2 outword=regbank[desc.z][lane];
