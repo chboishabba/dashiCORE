@@ -4,7 +4,7 @@
 //! A declared basis, scalar latent carrier, fixed orientation and known
 //! input/endpoint labels only. No inferred latent labels or universal clock.
 use crate::x369::{Chart,Field,Gate,Port,Program};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet,VecDeque};
 
 fn bal(x:i8)->i8{(x+1).rem_euclid(3)-1}
 fn trit(x:i8)->bool{(-1..=1).contains(&x)}
@@ -94,7 +94,7 @@ impl EndpointBank{
     }
     /// Exact backward endpoint restriction. Empty intersection refuses
     /// atomically; there is no mutation of the retained bank on conflict.
-    /// Counts actual tile-steps (each invokes F and T), including rejected fits.
+    /// On success returns actual tile-steps (each invokes F and T).
     pub fn observe(&mut self,word:&[i8],target:i8)->Result<usize,&'static str>{
         Self::validate_word(word)?;
         if !trit(target){return Err("endpoint target");}
@@ -158,6 +158,34 @@ impl EndpointBank{
         }
         Ok(digits(id,self.f.len()+self.t.len()))
     }
+    /// Compare two admitted recurrent operators on ALL finite nonempty input
+    /// words, not merely on the training horizon. BFS over pairs of their
+    /// original scalar histories (at most nine). None is an exact closed
+    /// reachable-pair certificate; Some is a shortest separating word.
+    /// This does not identify internal history gauges or wider architectures.
+    pub fn separating_word(&self,left:usize,right:usize)->Result<Option<Vec<i8>>,&'static str>{
+        let a=self.compile_member(left,1)?;
+        let b=self.compile_member(right,1)?;
+        let step=|p:&Port,h:i8,x:i8|->Result<(i8,i8),&'static str>{
+            let h=field(1,h)?;let x=field(1,x)?;
+            let y=p.output.run(&[&x,&h])?;
+            let n=p.history.run(&[&h,&x,&y])?;
+            Ok((y.trits()[0],n.trits()[0]))
+        };
+        let mut seen=BTreeSet::new();
+        let mut queue=VecDeque::new();
+        seen.insert((self.seed,self.seed));
+        queue.push_back((self.seed,self.seed,Vec::<i8>::new()));
+        while let Some((h,k,word))=queue.pop_front(){
+            for x in -1..=1{
+                let (y,n)=step(&a,h,x)?;let (z,m)=step(&b,k,x)?;
+                let mut next=word.clone();next.push(x);
+                if y!=z{return Ok(Some(next));}
+                if seen.insert((n,m)){queue.push_back((n,m,next));}
+            }
+        }
+        Ok(None)
+    }
     /// Explicit representative choice, not automatic collapse of the bank.
     /// Broadcast learned local operator to a declared physical field width.
     pub fn compile_member(&self,id:usize,width:usize)->Result<Port,&'static str>{
@@ -184,7 +212,10 @@ mod tests{
         for i in 0..8{b.observe(&[bal((i/3) as i8),bal((i%3) as i8)],LABEL[i]).unwrap();}
         assert_eq!(b.survivors(),162);assert_eq!(b.forced(&[-1,-1]).unwrap(),LABEL[8]);
         assert_eq!(b.prediction_mask(&[1,0,0]).unwrap(),7);
-        assert_eq!(b.minimum_support_ids().len(),4);
+        let sparse=b.minimum_support_ids();
+        assert_eq!(sparse.len(),4);
+        assert!(sparse.iter().any(|&a|sparse.iter().any(|&c|
+            b.separating_word(a,c).unwrap().is_some())));
         // Separate endpoint-only recurrence task. No intermediate h or y supplied.
         for (word,y) in [(&[0][..],0),(&[1][..],1),(&[-1][..],-1),
             (&[1,0,0][..],1),(&[0,1,0][..],1),(&[1,1,0][..],-1),
@@ -193,6 +224,9 @@ mod tests{
         assert_eq!(b.training_rows(),15);
         let before=b.live_ids();assert!(b.observe(&[1,0,0],0).is_err());
         assert_eq!(b.live_ids(),before);assert_eq!(b.training_rows(),15);
+        for i in 0..before.len(){for j in i+1..before.len(){
+            assert_eq!(b.separating_word(before[i],before[j]).unwrap(),None);
+        }}
         for id in before{
             let p=b.compile_member(id,384).unwrap();
             assert!(DevicePorts::lower(384,&[p]).is_ok());
