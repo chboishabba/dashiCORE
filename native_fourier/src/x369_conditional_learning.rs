@@ -156,6 +156,62 @@ impl ConditionalBank{
     }
 }
 
+
+/// Predeclared nested basis lift. No held-out endpoint may drive the
+/// architecture choice. A proven empty intersection (not a resource
+/// refusal) triggers replay on a larger family containing the old one
+/// via zero extension of coefficients. No claim of global MDL optimality.
+pub struct AdaptiveBank{
+    levels:Vec<(Vec<Vec<usize>>,Vec<Vec<usize>>)>,
+    level:usize,current:ConditionalBank,history:Vec<(Vec<i8>,i8)>,max_rows:usize,
+}
+impl AdaptiveBank{
+    pub fn new(levels:Vec<(Vec<Vec<usize>>,Vec<Vec<usize>>)>,seed:i8,max_rows:usize)
+        ->Result<Self,&'static str>{
+        if levels.is_empty()||levels.len()>36||max_rows==0{return Err("basis lift registry");}
+        for (f,t) in &levels{ConditionalBank::new(f.clone(),t.clone(),seed)?;}
+        for pair in levels.windows(2){
+            let (f,t)=&pair[0];let (g,u)=&pair[1];
+            if f.len()+t.len()>=g.len()+u.len()||!f.iter().all(|v|g.contains(v))||
+                !t.iter().all(|v|u.contains(v)){return Err("basis lift not a strict extension");}
+        }
+        let current=ConditionalBank::new(levels[0].0.clone(),levels[0].1.clone(),seed)?;
+        Ok(Self{levels,level:0,current,history:Vec::new(),max_rows})
+    }
+    pub fn level(&self)->usize{self.level}
+    pub fn bank(&self)->&ConditionalBank{&self.current}
+    /// Cumulative test budget includes unsuccessful lower-basis attempts
+    /// and all replay work. Refusal leaves the entire old model unchanged.
+    pub fn observe(&mut self,word:&[i8],target:i8,b:Budget)->Result<Work,&'static str>{
+        if self.history.len()>=self.max_rows{return Err("basis lift history budget");}
+        let (next,mut work)=self.current.partition(word,Some(target),b)?;
+        if !next.is_empty(){
+            self.current.bank=next.into_iter().map(|(v,_)|v).collect();
+            self.current.training_rows+=1;
+            self.history.push((word.to_vec(),target));return Ok(work);
+        }
+        for level in self.level+1..self.levels.len(){
+            let (f,t)=&self.levels[level];
+            let mut candidate=ConditionalBank::new(f.clone(),t.clone(),self.current.seed)?;
+            let mut valid=true;
+            for (w,y) in self.history.iter().map(|(w,y)|(w.as_slice(),*y))
+                .chain(std::iter::once((word,target))){
+                let remaining=Budget{tests:b.tests-work.tests,fibres:b.fibres};
+                let (next,spent)=candidate.partition(w,Some(y),remaining)?;
+                work.tests+=spent.tests;work.peak_fibres=work.peak_fibres.max(spent.peak_fibres);
+                if next.is_empty(){valid=false;break;}
+                candidate.bank=next.into_iter().map(|(v,_)|v).collect();
+                candidate.training_rows+=1;
+            }
+            if valid{
+                self.current=candidate;self.level=level;
+                self.history.push((word.to_vec(),target));return Ok(work);
+            }
+        }
+        Err("registered basis family inconsistent")
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -214,4 +270,33 @@ mod tests{
         assert_eq!(c.survivors(),3u128.pow(35));assert_eq!(c.fibre_count(),1);
         assert_eq!(c.predict(&[0],B).unwrap().0,[0,0,3u128.pow(35)]);
     }
+    #[test]
+    fn obstruction_only_lift_replays_train_labels(){
+        let f=vec![vec![],vec![0],vec![1]];
+        let t=vec![vec![],vec![0],vec![1],vec![2]];
+        let (ff,tt)=basis();
+        let levels=vec![(f,t.clone()),(ff.clone(),t),(ff,tt)];
+        let mut add=AdaptiveBank::new(levels.clone(),0,8).unwrap();
+        let mut mul=AdaptiveBank::new(levels,0,8).unwrap();
+        let mut aw=0;let mut mw=0;
+        for i in 0..8{
+            let a=bal((i/3) as i8);let b=bal((i%3) as i8);
+            aw+=add.observe(&[a,b],bal(a+b),B).unwrap().tests;
+            if i==4{
+                let before=mul.bank().bank.clone();
+                assert!(mul.observe(&[a,b],bal(a*b),Budget{tests:1,fibres:100}).is_err());
+                assert_eq!(mul.level(),0);assert_eq!(mul.bank().bank,before);
+                assert_eq!(mul.bank().training_rows(),4);
+            }
+            mw+=mul.observe(&[a,b],bal(a*b),B).unwrap().tests;
+            assert_eq!(add.level(),0);assert_eq!(mul.level(),usize::from(i>=4));
+        }
+        assert_eq!((aw,mw),(350,884));
+        for bank in [&add,&mul]{
+            assert_eq!(bank.bank().survivors(),54);
+            assert_eq!(bank.bank().predict(&[-1,-1],B).unwrap().0,[0,0,54]);
+            assert_eq!(bank.bank().training_rows(),8);
+        }
+    }
+
 }
