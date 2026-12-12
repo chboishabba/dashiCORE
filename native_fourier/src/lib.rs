@@ -289,3 +289,4 @@ pub mod heisenberg_real;
 
 // Original X369 packed source receiver and finite operator ports.
 pub mod x369;
+pub mod x369_learning;
