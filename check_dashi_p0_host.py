@@ -37,6 +37,7 @@ def main():
         "check_dashi_spirv_extended_model.py","check_dashi_shader_build.py")]
     steps.append(("check_dashi_spirv_sparse_dispatch.py",["--synthetic-only"]))
     if args.rust:steps.append(("check_dashi_fourier_native.py",mode))
+    steps.append(("check_dashi_heisenberg.py",["--fixture"] if args.fixture else ["--rust",str(args.rust.resolve().with_name("heisenberg_plan"))]))
     if args.compiled:
         # One bounded subprocess per precision variant; no aggregate timeout
         # masks individual compiler receipts. Both legacy routes are built.

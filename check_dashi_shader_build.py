@@ -35,7 +35,7 @@ def main():
                 if fault[0]=="validate":raise subprocess.CalledProcessError(1,argv)
             return b""
         with patch.object(b,"ROOT",root),patch.object(b,"tool",tool),patch.object(b,"run",run):
-            accept(len(b.INTEGER)==42 and len(b.FP)==13 and len(b.INTEGER|b.FP)==55)
+            accept(len(b.INTEGER)==42 and len(b.FP)==14 and len(b.INTEGER|b.FP)==56)
             x,r=b.build("gather","f32",cache)
             accept(r["binary_sha256"]==b.sha(x) and len(calls)==2)
             y,s=b.build("gather","f32",cache)

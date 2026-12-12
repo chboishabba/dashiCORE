@@ -45,6 +45,9 @@ def main():
     binary=out/"rust"/"release"/"dashi-native-fourier"
     receipt["rust"]={"path":str(binary),"sha256":digest(binary)};save()
     step("rust-cli",[binary,"27","forward"])
+    heisenberg=binary.with_name("heisenberg_plan")
+    receipt["heisenberg_rust"]={"path":str(heisenberg),"sha256":digest(heisenberg)};save()
+    step("heisenberg-cli",[heisenberg,"6","forward"])
     os.environ["VKFFT_INCLUDE_DIR"]=str(include)
     step("vkfft-build",[sys.executable,"setup_vkfft_vulkan.py","build_ext","--build-lib",out/"vkfft","--build-temp",out/"cpp"])
     candidates=list((out/"vkfft").glob("vkfft_vulkan_py*.so"))
