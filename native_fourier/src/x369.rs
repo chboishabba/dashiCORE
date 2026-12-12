@@ -51,7 +51,11 @@ pub struct Decision {
 
 /// Literal packet from LeechTransformer models/x369_ternary_source_route.py.
 /// Coeff: channel, bit, word; offsets/partials: expert, bit, pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoeffLayout { DynamicPull, StaticTriad }
+
 pub struct RoutePacket {
+    pub layout: CoeffLayout,
     pub width: usize,
     pub experts: usize,
     pub top_k: usize,
@@ -62,6 +66,9 @@ pub struct RoutePacket {
     pub offsets: Vec<[i32;2]>,
 }
 impl RoutePacket {
+    pub fn coefficient_rows(&self)->usize{
+        match self.layout{CoeffLayout::DynamicPull=>3,CoeffLayout::StaticTriad=>6}
+    }
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.width==0 || self.width>1<<20 || self.width%3!=0 ||
            self.experts==0 || self.experts>16 || self.top_k==0 ||
@@ -70,7 +77,7 @@ impl RoutePacket {
         }
         if !checked_bank(self.width,1,&self.x) ||
            !checked_bank(self.width,self.experts,&self.history) ||
-           !checked_bank(self.width,3*self.bits,&self.coefficient) ||
+           !checked_bank(self.width,self.coefficient_rows()*self.bits,&self.coefficient) ||
            self.offsets.len()!=self.experts*self.bits ||
            self.offsets.iter().flatten().any(|v| !(-1..=1).contains(v)) {
             return Err("route layout, tail, or offset");
@@ -88,6 +95,27 @@ impl RoutePacket {
         self.validate()?;
         let n=words(self.width);
         let mut out=vec![[0;2];self.experts*self.bits];
+        if self.layout==CoeffLayout::StaticTriad{
+            let q=rotate_words(&self.x,self.width,false);
+            for e in 0..self.experts {
+                let h=&self.history[e*n..(e+1)*n];
+                let h1=rotate_words(h,self.width,false);
+                let h2=rotate_words(h,self.width,true);
+                let products:[Vec<Pair>;3]=[h,h1.as_slice(),h2.as_slice()].map(|v|
+                    q.iter().zip(v).map(|(&a,&b)|product_word(a,b)).collect());
+                for b in 0..self.bits {
+                    let mut v=[0,0];
+                    for w in 0..n {
+                        let get=|k|signed(self.coefficient[(k*self.bits+b)*n+w]);
+                        v[0]+=get(0usize).sum_on(h[w][0] as u64);
+                        for k in 0..3{v[0]+=signed(products[k][w]).dot(get(k+1));}
+                        v[1]+=signed(self.x[w]).dot(get(4))+signed(h[w]).dot(get(5));
+                    }
+                    out[e*self.bits+b]=v;
+                }
+            }
+            return Ok(out);
+        }
         for e in 0..self.experts { for b in 0..self.bits {
             let mut v=[0,0];
             for w in 0..n {
@@ -103,8 +131,10 @@ impl RoutePacket {
     pub fn decide(&self, p: &[[i32;2]]) -> Result<Decision,&'static str>{
         self.validate()?;
         let d=self.width as i32;
+        let (score_bound,orientation_bound)=match self.layout{
+            CoeffLayout::DynamicPull=>(2*d,d),CoeffLayout::StaticTriad=>(4*d,2*d)};
         if p.len()!=self.experts*self.bits || p.iter().any(|v|
-            !(-2*d..=2*d).contains(&v[0]) || !(-d..=d).contains(&v[1])) {
+            !(-score_bound..=score_bound).contains(&v[0]) || !(-orientation_bound..=orientation_bound).contains(&v[1])) {
             return Err("invalid partial buffer");
         }
         let at=|e:usize,b:usize,k:usize| {
@@ -136,6 +166,28 @@ impl RoutePacket {
         if &self.decide(p)?!=observed{return Err("device decision mismatch");}
         Ok(())
     }
+}
+
+// Exact packed permutation for the original interleaved C3 triads.
+// Its shifts include cross-word neighbours and never populate padded bits.
+fn rotate_words(bank:&[Pair],width:usize,inverse:bool)->Vec<Pair>{
+    const M:[u32;3]=[0x49249249,0x92492492,0x24924924];
+    bank.iter().enumerate().map(|(i,a)|{
+        let lo=if i==0{[0;2]}else{bank[i-1]};
+        let hi=bank.get(i+1).copied().unwrap_or([0;2]);
+        let target=if inverse{0}else{2};
+        let m=M[(target+3-(32*i)%3)%3];
+        let f=|k:usize|{
+            let c=a[k];
+            let r=if inverse{(((c<<1)|(lo[k]>>31))&!m)|(((c>>2)|(hi[k]<<30))&m)}
+                else{(((c>>1)|(hi[k]<<31))&!m)|(((c<<2)|(lo[k]>>30))&m)};
+            r&valid(width,i)
+        };
+        [f(0),f(1)]
+    }).collect()
+}
+fn product_word(a:Pair,b:Pair)->Pair{
+    let s=a[0]&b[0];[s,s&!(a[1]^b[1])]
 }
 
 /// Canonical balanced-residue field; the original semantic TriTruth label
@@ -355,7 +407,7 @@ mod tests{
         }
     }
     #[test] fn route_packet_and_ties(){
-        let mut p=RoutePacket{width:3,experts:3,top_k:3,bits:2,x:vec![[0,0]],
+        let mut p=RoutePacket{layout:CoeffLayout::DynamicPull,width:3,experts:3,top_k:3,bits:2,x:vec![[0,0]],
             history:vec![[0,0],[1,1],[1,0]],coefficient:vec![[0,0];6],
             offsets:vec![[1,0],[1,0],[0,0],[1,0],[1,0],[0,0]]};
         let q=p.partials().unwrap();
@@ -364,5 +416,106 @@ mod tests{
         assert!(p.verify_device(&q,&d).is_ok());
         p.offsets[0][0]=0;
         assert!(p.decide(&q).is_err());
+    }
+}
+
+
+/// Literal std430 device program bank. No general runtime code injection:
+/// compile only the existing closed Gate constructors into bounded buffers.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DeviceGate {pub op:u32,pub a:u32,pub b:u32,pub c:u32,pub d:u32}
+#[derive(Debug)]
+pub struct DevicePorts {
+    pub width:u32,
+    // [gate offset, gate count, output register, chart] per output/history port.
+    pub descriptors:Vec<[u32;4]>,
+    pub gates:Vec<DeviceGate>,
+    pub gather:Vec<u32>,
+}
+impl DevicePorts {
+    pub fn lower(width:usize,ports:&[Port])->Result<Self,&'static str>{
+        // 64 word lanes, 32 registers: 16 KiB shared register bank.
+        if width==0 || width>2048 || ports.is_empty() || ports.len()>16 {
+            return Err("device port carrier");
+        }
+        let mut bank=Self{width:width as u32,descriptors:Vec::new(),gates:Vec::new(),gather:Vec::new()};
+        for p in ports {
+            for (program,arity) in [(&p.output,2),(&p.history,3)] {
+                let count=program.gates.len();
+                if program.width!=width||program.arity!=arity||count==0||count>32||program.output>=count{
+                    return Err("device program size");
+                }
+                bank.descriptors.push([bank.gates.len() as u32,count as u32,program.output as u32,
+                    match program.chart{Chart::BalancedResidue=>0,Chart::OriginalTriTruth=>1}]);
+                for (i,g) in program.gates.iter().enumerate(){
+                    let reg=|r:usize|if r<i{Ok(r as u32)}else{Err("non-topological device program")};
+                    let rec=match g{
+                        Gate::Input(j)=>{if *j>=arity{return Err("input slot");}
+                            DeviceGate{op:0,a:*j as u32,b:0,c:0,d:0}},
+                        Gate::Constant(v)=>{if !(-1..=1).contains(v){return Err("constant");}
+                            DeviceGate{op:1,a:if *v<0{2}else{*v as u32},b:0,c:0,d:0}},
+                        Gate::Add(a,b)=>DeviceGate{op:2,a:reg(*a)?,b:reg(*b)?,c:0,d:0},
+                        Gate::Mul(a,b)=>DeviceGate{op:3,a:reg(*a)?,b:reg(*b)?,c:0,d:0},
+                        Gate::Neg(a)=>DeviceGate{op:4,a:reg(*a)?,b:0,c:0,d:0},
+                        Gate::Choose{selector,negative,zero,positive}=>DeviceGate{op:5,
+                            a:reg(*selector)?,b:reg(*negative)?,c:reg(*zero)?,d:reg(*positive)?},
+                        Gate::Gather{source,map}=>{
+                            if map.len()!=width||map.iter().any(|&v|v>=width){return Err("gather scope");}
+                            let start=bank.gather.len() as u32;
+                            bank.gather.extend(map.iter().map(|&v|v as u32));
+                            DeviceGate{op:6,a:reg(*source)?,b:start,c:0,d:0}
+                        }
+                    };
+                    bank.gates.push(rec);
+                }
+            }
+        }
+        Ok(bank)
+    }
+}
+
+#[cfg(test)]
+mod static_and_device_tests {
+    use super::*;
+    #[test] fn static_rotation_and_route(){
+        for n in [3,30,33,63,66,96,99,384] {
+            let x:Vec<i8>=(0..n).map(|i|((i*7+i/5)%3) as i8-1).collect();
+            let a=Field::from_trits(&x).unwrap();
+            let rot=Field::from_words(n,rotate_words(a.as_words(),n,false)).unwrap();
+            let inv=Field::from_words(n,rotate_words(a.as_words(),n,true)).unwrap();
+            assert_eq!(rot.trits(),x.chunks_exact(3).flat_map(|v|[v[1],v[2],v[0]]).collect::<Vec<_>>());
+            assert_eq!(inv.trits(),x.chunks_exact(3).flat_map(|v|[v[2],v[0],v[1]]).collect::<Vec<_>>());
+        }
+        // Per-triad directed u=1,v=-1,w=1 and orientation x+h;
+        // alpha=1. Four static rows can be compared to scalar oracle.
+        let n=33;let a=Field::from_trits(&(0..n).map(|i|((i+i/4)%3) as i8-1).collect::<Vec<_>>()).unwrap();
+        let h=Field::from_trits(&(0..n).map(|i|((2*i+i/3)%3) as i8-1).collect::<Vec<_>>()).unwrap();
+        let mut coeff=Vec::new();
+        for t in [1,1,-1,1,1,1]{coeff.extend_from_slice(Field::constant(n,t).unwrap().as_words());}
+        let p=RoutePacket{layout:CoeffLayout::StaticTriad,width:n,experts:1,top_k:1,bits:1,
+            x:a.as_words().to_vec(),history:h.as_words().to_vec(),coefficient:coeff,offsets:vec![[0,0]]};
+        let (x,y)=(a.trits(),h.trits());
+        let mut score=0i32;let mut orient=0i32;
+        for (v,z) in x.chunks_exact(3).zip(y.chunks_exact(3)){
+            for i in 0..3 {
+                score+=z[i].abs() as i32+v[(i+1)%3] as i32*
+                    (z[i] as i32-z[(i+1)%3] as i32+z[(i+2)%3] as i32);
+                orient+=v[i] as i32+z[i] as i32;
+            }
+        }
+        assert_eq!(p.partials().unwrap(),vec![[score,orient]]);
+    }
+    #[test] fn checked_device_program_bank(){
+        let output=Program{width:33,arity:2,gates:vec![Gate::Input(0),
+            Gate::Gather{source:0,map:(0..33).rev().collect()},Gate::Mul(0,1)],
+            output:2,chart:Chart::BalancedResidue};
+        let history=Program{width:33,arity:3,gates:vec![Gate::Input(2)],output:0,
+            chart:Chart::OriginalTriTruth};
+        let p=DevicePorts::lower(33,&[Port{output,history}]).unwrap();
+        assert_eq!(std::mem::size_of::<DeviceGate>(),20);
+        assert_eq!(p.descriptors,vec![[0,3,2,0],[3,1,0,1]]);
+        assert_eq!(p.gather.len(),33);
+        assert_eq!(p.gates[1],DeviceGate{op:6,a:0,b:0,c:0,d:0});
     }
 }

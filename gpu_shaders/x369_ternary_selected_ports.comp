@@ -1,0 +1,83 @@
+#version 450
+// One workgroup per selected expert, 32 trits per lane.
+// Direct native finite operator programs, NOT a fitted GELU conversion.
+// Source port order: F(canon_x,canon_h), T(canon_h,canon_x,y_c).
+// Uniform metadata/decision and barriers, inactive experts untouched.
+// Host lowers DevicePorts and validates all bounds, distinct IDs,
+// source revision and buffer lengths before dispatch.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Input { uvec2 x[]; };
+layout(std430,binding=1) coherent buffer Hist { uvec2 h[]; };
+layout(std430,binding=2) readonly buffer Decision { int decision[]; };
+layout(std430,binding=3) readonly buffer Desc { uvec4 descriptors[]; };
+struct Gate {uint op;uint a;uint b;uint c;uint d;};
+layout(std430,binding=4) readonly buffer Gates { Gate gates[]; };
+layout(std430,binding=5) readonly buffer Maps { uint gather_index[]; };
+layout(std430,binding=6) writeonly buffer Output { uvec2 y[]; };
+layout(push_constant) uniform Params {uint width;uint words;uint experts;uint k;} p;
+shared uvec2 regbank[32][64];
+
+uint validMask(uint lane){
+ if(lane>=p.words)return 0u;
+ uint r=p.width-32u*lane;return r>=32u?0xffffffffu:(1u<<r)-1u;
+}
+uvec2 invWord(uvec2 a){return uvec2(a.x,a.x^a.y);}
+uvec2 orientWord(uvec2 a,int s){return s<0?invWord(a):(s==0?uvec2(0):a);}
+uvec2 constantWord(uint v,uint mask){return v==0u?uvec2(0):uvec2(mask,v==1u?mask:0u);}
+uvec2 addWord(uvec2 a,uvec2 b,uint mask){
+ uint ap=a.y,an=a.x^a.y,az=mask^a.x;
+ uint bp=b.y,bn=b.x^b.y,bz=mask^b.x;
+ uint pos=(ap&bz)|(az&bp)|(an&bn),neg=(an&bz)|(az&bn)|(ap&bp);
+ return uvec2(pos|neg,pos);
+}
+uvec2 mulWord(uvec2 a,uvec2 b){
+ uint s=a.x&b.x;return uvec2(s,s&~(a.y^b.y));
+}
+uvec2 chooseWord(uvec2 a,uvec2 neg,uvec2 zero,uvec2 pos,uint mask){
+ uint n=a.x^a.y,z=mask^a.x,q=a.y;
+ return (uvec2(n)&neg)|(uvec2(z)&zero)|(uvec2(q)&pos);
+}
+uvec2 runProgram(uvec4 desc,uvec2 in0,uvec2 in1,uvec2 in2,uint lane){
+ uint mask=validMask(lane);
+ uvec2 one=constantWord(1u,mask);
+ for(uint i=0u;i<desc.y;i++){
+  Gate g=gates[desc.x+i];uvec2 v=uvec2(0);
+  if(g.op==0u){
+   v=g.a==0u?in0:(g.a==1u?in1:in2);
+   if(desc.w==1u)v=addWord(v,one,mask);
+  }else if(g.op==1u)v=constantWord(g.a,mask);
+  else if(g.op==2u)v=addWord(regbank[g.a][lane],regbank[g.b][lane],mask);
+  else if(g.op==3u)v=mulWord(regbank[g.a][lane],regbank[g.b][lane]);
+  else if(g.op==4u)v=invWord(regbank[g.a][lane]);
+  else if(g.op==5u)v=chooseWord(regbank[g.a][lane],regbank[g.b][lane],
+       regbank[g.c][lane],regbank[g.d][lane],mask);
+  else if(g.op==6u){
+   // All prior registers are complete at previous barrier.
+   for(uint b=0u;b<32u;b++){
+    uint i0=32u*lane+b;if(i0>=p.width)break;
+    uint j=gather_index[g.b+i0];uvec2 src=regbank[g.a][j/32u];
+    v|=((src>>(j%32u))&uvec2(1u))<<b;
+   }
+  }
+  regbank[i][lane]=v&uvec2(mask);
+  barrier();
+ }
+ uvec2 outword=regbank[desc.z][lane];
+ if(desc.w==1u)outword=addWord(outword,invWord(one),mask);
+ // All lanes have consumed the result before reusing register bank.
+ barrier();return outword;
+}
+void main(){
+ uint slot=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ if(slot>=p.k||p.words==0u||p.words>64u||decision[0]!=0)return;
+ int e0=decision[1u+slot],s=decision[1u+p.k+slot];
+ if(e0<0||uint(e0)>=p.experts||s< -1||s>1)return;
+ uint e=uint(e0);uvec2 cx=uvec2(0),ch=uvec2(0);
+ if(lane<p.words){cx=orientWord(x[lane],s);ch=orientWord(h[e*p.words+lane],s);}
+ uvec2 yc=runProgram(descriptors[2u*e],cx,ch,uvec2(0),lane);
+ uvec2 hc=runProgram(descriptors[2u*e+1u],ch,cx,yc,lane);
+ if(lane<p.words){
+  y[slot*p.words+lane]=orientWord(yc,s);
+  h[e*p.words+lane]=orientWord(hc,s);
+ }
+}
