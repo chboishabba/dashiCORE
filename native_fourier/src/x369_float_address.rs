@@ -89,6 +89,26 @@ impl FloatAddressBank{
             }
         }).collect())
     }
+    /// Exact original primitive embedding into the binary comparator chart.
+    /// Canonical zero is +0; no float instruction or tolerance.
+    pub fn from_trit_field(format:Format,field:&Field)->Result<Self,&'static str>{
+        let (e,f,bias)=format.parts();let one=(bias as u64)<<f;
+        let raw=field.trits().into_iter().map(|v|match v{
+            -1=>one|(1u64<<(e+f)),0=>0,1=>one,_=>unreachable!()
+        }).collect::<Vec<_>>();
+        Self::from_bits(format,&raw)
+    }
+    /// Strict inverse on the primitive image. The full address bank remains
+    /// the lossless fallback for signed zero and all nonprimitive values.
+    pub fn to_trit_field(&self)->Result<Field,&'static str>{
+        let (e,f,bias)=self.format.parts();let one=(bias as u64)<<f;
+        let neg=one|(1u64<<(e+f));
+        let xs=self.to_bits()?.into_iter().map(|v|{
+            if v==0{Ok(0)}else if v==one{Ok(1)}else if v==neg{Ok(-1)}
+            else{Err("outside canonical primitive trit image")}
+        }).collect::<Result<Vec<_>,_>>()?;
+        Field::from_trits(&xs)
+    }
     pub fn plane_count(&self)->usize{1+self.scale_address.len()+self.fraction_address.len()}
 }
 
@@ -108,6 +128,18 @@ mod tests{
             assert_eq!(a[4],ExactValue::Finite{negative:false,significand:1u64<<f,scale:-(f as i32)});
             assert_eq!(a[6],ExactValue::Infinity{negative:false});
             assert_eq!(a[8],ExactValue::NaN{negative:false,payload:1});
+        }
+    }
+    #[test]
+    fn primitive_float_square(){
+        let f=Field::from_trits(&(0..384).map(|i|(i%3) as i8-1).collect::<Vec<_>>()).unwrap();
+        for format in [Format::Binary32,Format::Binary64]{
+            let b=FloatAddressBank::from_trit_field(format,&f).unwrap();
+            assert_eq!(b.to_trit_field().unwrap(),f);
+            let (e,k,_)=format.parts();
+            let z=FloatAddressBank::from_bits(format,&[1u64<<(e+k)]).unwrap();
+            assert!(z.to_trit_field().is_err());
+            assert_eq!(z.to_bits().unwrap(),vec![1u64<<(e+k)]);
         }
     }
     #[test]
