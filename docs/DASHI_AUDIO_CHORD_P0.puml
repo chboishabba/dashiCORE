@@ -1,0 +1,35 @@
+@startuml
+title DASHI local audio analyser — C4 container view
+skinparam monochrome true
+skinparam shadowing false
+left to right direction
+actor "Musician / analyst" as person
+rectangle "Capture or file decoder\n(external process)" as capture <<External>>
+rectangle "DASHI local workstation" {
+  rectangle "Raw PCM CLI\nRust; no microphone permission" as cli <<Container>>
+  rectangle "Causal window receiver\nBounded ring; timestamps" as window <<Component>>
+  rectangle "Original Fourier plan\nExplicit CPU backend" as cpu <<Component>>
+  rectangle "Resident Vulkan Fourier\nExisting owner; audio binding pending" as gpu <<Component>>
+  rectangle "Harmonic NNLS\nApproximate note evidence" as fit <<Component>>
+  rectangle "Calibrated observation bands\nPhysical producer pending" as cal <<Component>>
+  rectangle "Exact support bounds / reference selection\nConsumer ambiguity" as bounds <<Component>>
+  rectangle "JSONL note evidence\nLocal stdout" as result <<Container>>
+  rectangle "Symbolic chord catalogue\nContextual labels pending" as chord <<Component>>
+}
+person --> capture : explicitly selects source
+capture --> cli : mono s16le
+cli --> window : ordered PCM
+window --> cpu : causal Hann frame
+window ..> gpu : future admitted binding
+cpu --> fit : magnitude
+fit --> result : notes/chroma/residual
+fit ..> cal : calibration input, not certificate
+cal ..> bounds : declared sound bands
+bounds ..> chord : required / possible masks
+chord ..> result : future contextual interpretation
+result --> person : local evidence
+legend bottom
+Solid = source implemented (native execution pending)
+Dotted = explicit remaining integration boundary
+endlegend
+@enduml

@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform Params { uint Q;uint parts;uint modulus;uint reserved; } p;
+void main(){
+ uint y=gl_GlobalInvocationID.x;if(y>=p.Q)return;
+ uint a=0u;for(uint j=0u;j<p.parts;++j){uint v=a+src[y*p.parts+j];a=v>=p.modulus?v-p.modulus:v;}
+ dst[y]=a;
+}

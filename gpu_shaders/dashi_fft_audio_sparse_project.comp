@@ -1,0 +1,35 @@
+#version 450
+#ifdef DASHI_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#define C dvec2
+#define S double
+#else
+#define C vec2
+#define S float
+#endif
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { C src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { C dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Dict { C weights[]; };
+layout(std430,set=0,binding=3) readonly buffer Chart { uint chart[]; };
+layout(push_constant) uniform Params { uint bins; uint rows; uint pairs; uint entries; } p;
+shared C partial[64];
+void main(){
+ uint pair=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,row=2u*pair;
+ C acc=C(0);
+ uint lo=chart[pair],hi=chart[pair+1u];
+ for(uint j=lo+lane;j<hi;j+=64u){
+   S y=src[chart[p.pairs+1u+j]].x;
+   acc+=weights[j]*y;
+ }
+ if(row==p.rows || row+1u==p.rows){
+   S q=S(0);
+   for(uint k=lane;k<p.bins;k+=64u){S y=src[k].x;q+=y*y;}
+   if(row==p.rows)acc.x=q;else acc.y=q;
+ }
+ partial[lane]=acc;barrier();
+ for(uint stride=32u;stride>0u;stride>>=1u){
+   if(lane<stride)partial[lane]+=partial[lane+stride];barrier();
+ }
+ if(lane==0u)dst[pair]=partial[0];
+}

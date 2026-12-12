@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { int src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Meta { uvec4 meta[]; };
+layout(std430,set=0,binding=3) readonly buffer Decode { uint lut[]; };
+layout(push_constant) uniform Params { uint Q;uint K;uint L;uint reserved; } p;
+shared ivec2 sums[64];
+uvec2 digits5(uint rank){
+ uint e=lut[rank],s=e&31u,pos=e>>5u;
+ return uvec2((~(s&~pos))&31u,(~s)&31u);
+}
+uvec2 digits10(uint rank){
+ return digits5(rank%243u)|(digits5(rank/243u)<<5u);
+}
+int dot3(uvec2 x,uvec2 y){
+ uint live=x.x&y.x;
+ int v=bitCount(live)-2*bitCount((x.y^y.y)&live);
+ return (v%3+3)%3;
+}
+
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ uvec4 m=meta[k];uvec2 c=m.zw;
+ ivec2 a=ivec2(0);
+ for(uint y=lane;y<p.Q;y+=64u){
+  int t=0,c0=0,c1=0;
+  for(uint j=0u;j<9u;++j){int v=src[9u*y+j];t+=v;if(((m.x>>j)&1u)!=0u)c0+=v;if(((m.y>>j)&1u)!=0u)c1+=v;}
+  int c2=t-c0-c1;ivec2 v=ivec2(c0-c2,c1-c2);int r=dot3(digits10(y),c);
+  a+=r==0?v:r==1?ivec2(-v.y,v.x-v.y):ivec2(v.y-v.x,-v.x);
+ }
+ sums[lane]=a;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]+=sums[lane+s];barrier();}
+ if(lane==0u)dst[k]=sums[0];
+}

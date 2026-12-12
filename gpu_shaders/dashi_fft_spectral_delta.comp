@@ -1,0 +1,22 @@
+#version 450
+// Video-codec-style predicted spectrum + exact signed residual corrections.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint words[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Frequencies { uint frequencies[]; };
+layout(push_constant) uniform Params { uint n; uint count; uint k; uint reserved; } p;
+shared ivec2 sums[64];
+uint phase(uint j,uint k){uint s=0u;while(k!=0u){s+=(j%3u)*(k%3u);j/=3u;k/=3u;}return s%3u;}
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,f=frequencies[k];
+ ivec2 a=ivec2(0);
+ for(uint i=lane;i<p.count;i+=64u){
+  uint w=words[2u*p.k+i],addr=w&1048575u;
+  int v=int(w>>20u)-2;
+  uint e=phase(addr,f);
+  a+=e==0u?ivec2(v,0):e==1u?ivec2(0,v):ivec2(-v,-v);
+ }
+ sums[lane]=a;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]+=sums[lane+s];barrier();}
+ if(lane==0u)dst[k]=ivec2(int(words[2u*k]),int(words[2u*k+1u]))+sums[0];
+}

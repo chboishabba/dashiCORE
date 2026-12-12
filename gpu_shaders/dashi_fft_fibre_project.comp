@@ -1,0 +1,62 @@
+#version 450
+// Common high-character kernel quotient. Original packed source retained.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint ranks[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Meta { uint meta[]; };
+layout(std430,set=0,binding=3) readonly buffer Decode { uint lut[]; };
+layout(push_constant) uniform Params { uint blocks;uint Q;uint S;uint parts; } p;
+shared int sums[576];
+uvec2 digits5(uint rank){
+ uint e=lut[rank],s=e&31u,pos=e>>5u;
+ return uvec2((~(s&~pos))&31u,(~s)&31u);
+}
+uvec2 digits10(uint rank){
+ return digits5(rank%243u)|(digits5(rank/243u)<<5u);
+}
+int dot3(uvec2 x,uvec2 y){
+ uint live=x.x&y.x;
+ int v=bitCount(live)-2*bitCount((x.y^y.y)&live);
+ return (v%3+3)%3;
+}
+
+uint address(uint y,uint z){
+ uint r=meta[0],d=meta[1],b=0u,t=z;
+ uvec2 zz=digits10(z);
+ for(uint i=0u;i<d;++i){b+=(t%3u)*meta[5u+i];t/=3u;}
+ uint off=5u+d;
+ for(uint i=0u;i<r;++i){
+  int phase=dot3(zz,uvec2(meta[off+3u*i+1u],meta[off+3u*i+2u]));
+  uint digit=uint((int(y%3u)-phase+3)%3);y/=3u;
+  b+=digit*meta[off+3u*i];
+ }
+ return b;
+}
+void main(){
+ uint y=gl_WorkGroupID.x/p.parts,part=gl_WorkGroupID.x%p.parts,lane=gl_LocalInvocationID.x;
+ uint chunk=meta[4],start=part*chunk,end=min(start+chunk,p.S);
+ int a[9];for(uint j=0u;j<9u;++j)a[j]=0;
+ for(uint z=start+lane;z<end;z+=64u){
+  uint b=address(y,z),rank=(ranks[b>>1u]>>((b&1u)*15u))&32767u;
+  uint lo=lut[rank%243u],hi=lut[rank/243u];
+  uint s=((lo&31u)|((hi&31u)<<5u))&511u;
+  uint pos=((lo>>5u)|((hi>>5u)<<5u))&s;
+  for(uint j=0u;j<9u;++j)a[j]+=int((pos>>j)&1u)*2-int((s>>j)&1u);
+ }
+ for(uint j=0u;j<9u;++j)sums[64u*j+lane]=a[j];
+ barrier();
+ for(uint step=32u;step>0u;step>>=1u){
+  if(lane<step)for(uint j=0u;j<9u;++j)sums[64u*j+lane]+=sums[64u*j+lane+step];
+  barrier();
+ }
+ if(lane<meta[2]){
+  uint off=5u+meta[1]+3u*meta[0]+2u*lane,m0=meta[off],m1=meta[off+1u];
+  int c0=0,c1=0,total=0;
+  for(uint j=0u;j<9u;++j){
+   int v=sums[64u*j];total+=v;
+   if(((m0>>j)&1u)!=0u)c0+=v;
+   if(((m1>>j)&1u)!=0u)c1+=v;
+  }
+  int c2=total-c0-c1;dst[(lane*p.Q+y)*p.parts+part]=ivec2(c0-c2,c1-c2);
+ }
+}

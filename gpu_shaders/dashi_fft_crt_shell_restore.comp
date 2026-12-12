@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { uint dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Meta { uint meta[]; };
+layout(push_constant) uniform Params { uint n;uint r0;uint r1;uint r2; } p;
+uint mont(uint x,uint y){
+ uint hi,lo,qhi,qlo,c;umulExtended(x,y,hi,lo);uint q=lo*meta[1];umulExtended(q,meta[0],qhi,qlo);uint z=uaddCarry(lo,qlo,c);
+ uint v=hi+qhi+c;return v>=meta[0]?v-meta[0]:v;
+}
+uint addmod(uint a,uint b){uint v=a+b;return v>=meta[0]?v-meta[0]:v;}
+uint submod(uint a,uint b){return a>=b?a-b:a+meta[0]-b;}
+void main(){
+ uint j=gl_GlobalInvocationID.x;if(j>=p.n)return;
+ uint v=src[0];
+ for(uint m=1u;m<p.n;m*=3u){
+  uint i=j%m,t=j/m%3u,a=src[m+i],b=src[2u*m+i];
+  v=mont(t==0u?submod(addmod(v,addmod(a,a)),b):t==1u?submod(addmod(v,addmod(b,b)),a):submod(submod(v,a),b),meta[2]);
+ }
+ dst[j]=v;
+}

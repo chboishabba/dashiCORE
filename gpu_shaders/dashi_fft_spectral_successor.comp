@@ -1,0 +1,26 @@
+#version 450
+// Resident predecessor + explicit shift/orientation + bounded sparse residual.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint words[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Frequencies { uint frequencies[]; };
+layout(push_constant) uniform Params { uint n; uint capacity; uint k; uint reserved; } p;
+shared ivec2 sums[64];
+uint phase(uint j,uint k){uint v=0u;while(k!=0u){v+=(j%3u)*(k%3u);j/=3u;k/=3u;}return v%3u;}
+ivec2 rotate(ivec2 v,uint r){return r==0u?v:r==1u?ivec2(-v.y,v.x-v.y):ivec2(v.y-v.x,-v.x);}
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,f=frequencies[k],base=2u*p.k;
+ uint count=min(words[base],p.capacity),shift=words[base+1u];
+ ivec2 a=ivec2(0);
+ for(uint i=lane;i<count;i+=64u){
+  uint w=words[base+3u+i];int v=int(w>>20u)-2;
+  a+=rotate(ivec2(v,0),phase(w&1048575u,f));
+ }
+ sums[lane]=a;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]+=sums[lane+s];barrier();}
+ if(lane==0u){
+  ivec2 prior=rotate(ivec2(int(words[2u*k]),int(words[2u*k+1u])),phase(shift,f));
+  if(words[base+2u]!=0u)prior=-prior;
+  dst[k]=prior+sums[0];
+ }
+}

@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { ivec2 src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(push_constant) uniform Params { uint k; uint groups; uint a; uint b; } p;
+shared ivec2 sums[64];
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;ivec2 v=ivec2(0);
+ for(uint j=lane;j<p.groups;j+=64u)v+=src[k*p.groups+j];
+ sums[lane]=v;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]+=sums[lane+s];barrier();}
+ if(lane==0u)dst[k]=sums[0];
+}

@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint ranks[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Constructors { uvec4 ctor[]; };
+layout(std430,set=0,binding=3) readonly buffer Decode { uint lut[]; };
+layout(push_constant) uniform Params { uint blocks; uint k; uint chunk; uint groups; } p;
+shared ivec2 sums[256];
+// Original Pack5 decode; nine-trit input rank and signed SWAR.
+uvec2 decode9(uint rank){
+ uint lo=lut[rank%243u],hi=lut[rank/243u];
+ uint s=((lo&31u)|((hi&31u)<<5u))&511u;
+ return uvec2(s,((lo>>5u)|((hi>>5u)<<5u))&s);
+}
+int signedSum(uvec2 a,uint mask){
+ uint s=a.x&mask;return 2*bitCount(s&a.y)-bitCount(s);
+}
+ivec2 localPair(uvec2 a,uint m0,uint m1){
+ int c0=signedSum(a,m0),c1=signedSum(a,m1);
+ int c2=signedSum(a,511u)-c0-c1;
+ return ivec2(c0-c2,c1-c2);
+}
+
+// Raw radix-three digit 0 -> 0, 1 -> +1, 2 -> -1.
+// Original Pack5 LUT encodes raw digit 0 as -1, 1 as 0, 2 as +1.
+uvec2 digits5(uint rank){
+ uint e=lut[rank],s=e&31u,pos=e>>5u;
+ return uvec2((~(s&~pos))&31u,(~s)&31u);
+}
+uvec2 digits10(uint rank){
+ uvec2 a=digits5(rank%243u),b=digits5(rank/243u);
+ return a|(b<<5u);
+}
+ivec2 contribution(uvec2 x,uvec2 b,uvec4 c){
+ uint live=b.x&c.z;
+ int q=bitCount(live)-2*bitCount((b.y^c.w)&live);
+ int r=(q%3+3)%3;
+ ivec2 v=localPair(x,c.x,c.y);
+ return r==0?v:r==1?ivec2(-v.y,v.x-v.y):ivec2(v.y-v.x,-v.x);
+}
+void main(){
+ uint lane=gl_LocalInvocationID.x,group=gl_WorkGroupID.x;
+ uint blockGroup=group%p.groups,firstK=4u*(group/p.groups);
+ uvec4 c[4];ivec2 a[4];
+ for(uint f=0u;f<4u;++f){c[f]=firstK+f<p.k?ctor[firstK+f]:uvec4(0);a[f]=ivec2(0);}
+ uint wordsN=(p.blocks+1u)/2u;
+ uint start=blockGroup*p.chunk,end=min(start+p.chunk,wordsN);
+ for(uint i=start+lane;i<end;i+=64u){
+  uint word=ranks[i],b=2u*i;
+  uvec2 x=decode9(word&32767u),d=digits10(b);
+  bool tail=b+1u<p.blocks;
+  uvec2 y=uvec2(0),e=uvec2(0);
+  if(tail){y=decode9((word>>15u)&32767u);e=digits10(b+1u);}
+  for(uint f=0u;f<4u;++f)if(firstK+f<p.k){
+   a[f]+=contribution(x,d,c[f]);if(tail)a[f]+=contribution(y,e,c[f]);
+  }
+ }
+ for(uint f=0u;f<4u;++f)sums[64u*f+lane]=a[f];
+ barrier();
+ for(uint step=32u;step>0u;step>>=1u){
+  if(lane<step)for(uint f=0u;f<4u;++f)sums[64u*f+lane]+=sums[64u*f+lane+step];
+  barrier();
+ }
+ if(lane==0u)for(uint f=0u;f<4u;++f)if(firstK+f<p.k)
+  dst[(firstK+f)*p.groups+blockGroup]=sums[64u*f];
+}

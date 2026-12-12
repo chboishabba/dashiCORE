@@ -1,0 +1,42 @@
+#version 450
+// Constructor-relative phase masks. Original tensor (C3)^d.
+// Two 9-trit numeric ranks per u32, two low masks and high rank per frequency.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Src { uint ranks[]; };
+layout(std430,set=0,binding=1) writeonly buffer Dst { ivec2 dst[]; };
+layout(std430,set=0,binding=2) readonly buffer Constructors { uint constructors[]; };
+layout(std430,set=0,binding=3) readonly buffer Decode { uint lut[]; };
+layout(push_constant) uniform Params { uint wordsN; uint blocks; uint count; uint reserved; } p;
+shared ivec2 sums[64];
+int signedSum(uint s,uint pos,uint mask){
+ uint selectedSupport=s&mask;return 2*bitCount(selectedSupport&pos)-bitCount(selectedSupport);
+}
+uint phase(uint j,uint k){
+ uint v=0u;
+ while(k!=0u){v+=(j%3u)*(k%3u);j/=3u;k/=3u;}
+ return v%3u;
+}
+ivec2 blockValue(uint rank,uint block,uint m0,uint m1,uint h){
+ uint lo=lut[rank%243u],hi=lut[rank/243u];
+ uint s=((lo&31u)|((hi&31u)<<5u))&511u;
+ uint pos=((lo>>5u)|((hi>>5u)<<5u))&s;
+ int c0=signedSum(s,pos,m0),c1=signedSum(s,pos,m1);
+ int c2=signedSum(s,pos,511u)-c0-c1;
+ uint shift=phase(block,h);
+ if(shift==1u)return ivec2(c2-c1,c0-c1);
+ if(shift==2u)return ivec2(c1-c0,c2-c0);
+ return ivec2(c0-c2,c1-c2);
+}
+void main(){
+ uint k=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ uint m0=constructors[3u*k],m1=constructors[3u*k+1u],h=constructors[3u*k+2u];
+ ivec2 accum=ivec2(0);
+ for(uint i=lane;i<p.wordsN;i+=64u){
+  uint v=ranks[i],b=2u*i;
+  accum+=blockValue(v&32767u,b,m0,m1,h);
+  if(b+1u<p.blocks)accum+=blockValue((v>>15u)&32767u,b+1u,m0,m1,h);
+ }
+ sums[lane]=accum;barrier();
+ for(uint s=32u;s>0u;s>>=1u){if(lane<s)sums[lane]+=sums[lane+s];barrier();}
+ if(lane==0u)dst[k]=sums[0];
+}

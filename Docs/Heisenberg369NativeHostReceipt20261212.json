@@ -1,0 +1,54 @@
+{
+  "schema": "dashi.heisenberg.native.host-reproduction.v1",
+  "source": "d7d1f9c39980b1e8dab981e63c39e17487b2b98a",
+  "executed": {
+    "exact_f7_address_oracle": {
+      "ranks": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "direct_coefficients": 999,
+      "rank6_forward_inverse_output_writes": 44641044,
+      "max_groups": 24912
+    },
+    "local_host_fixture": {
+      "compiler_blob": "3ec3805f70eb946f5ac60e0df104ec9bc30b578a",
+      "test_blob": "e00d4d84769fedca0b139d89a0355a645fd948ef",
+      "both_git_blob_hashes_verified": true,
+      "source_scope": "Full matching compiler and harness files, relevant plan/descriptor/metadata/producer function bodies extracted locally; explicit schedule fixture, not full repository checkout",
+      "plans": 24,
+      "stages": 216,
+      "precision_rank_cases": 12,
+      "refusals": 36,
+      "fp32_relative_l2": [
+        8.825062280948259e-8,
+        1.4055191854822624e-7,
+        1.6446462325347966e-7,
+        1.9830697794986918e-7,
+        2.2514605291235057e-7,
+        2.52656803922946e-7
+      ],
+      "fp64_relative_l2": [
+        1.9555466987467689e-16,
+        2.437118746343695e-16,
+        3.036558716620084e-16,
+        3.3948885185003436e-16,
+        3.750161576551798e-16,
+        4.0677623038256304e-16
+      ]
+    }
+  },
+  "limits": {
+    "rust_compilation": false,
+    "spirv_compilation": false,
+    "physical_execution": false,
+    "full_checkout": false,
+    "agda_kernel": false,
+    "ci": false,
+    "performance_claim": false
+  }
+}

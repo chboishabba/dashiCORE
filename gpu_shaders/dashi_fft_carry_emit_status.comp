@@ -1,0 +1,15 @@
+#version 450
+// Original Paper9 limb_carry_emit_u32.comp, commit b5c35d7043b6ad689f2f89865aa841b36c1c1d4a, blob 541de75a0127c6a21cc09c9b588b4b583e5ad7e7.
+// Only refusal-bit product and descriptor routing transported.
+// Inclusive preceding prefix applied to carry zero gives the actual
+// incoming carry. Host checks final carry and extra high digit are zero.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer In { uvec4 scanned[]; };
+layout(std430,set=0,binding=1) writeonly buffer Out { uint words[]; };
+layout(push_constant) uniform PC { uint n; } pc;
+void main(){
+ uint i=gl_GlobalInvocationID.x;if(i>=pc.n)return;
+ uint c=i==0u?0u:(scanned[i-1u].y&3u);
+ words[i]=scanned[i].x+c;
+ if(i==pc.n-1u)words[pc.n]=scanned[i].y;
+}
