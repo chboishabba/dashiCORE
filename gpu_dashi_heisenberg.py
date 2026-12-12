@@ -31,9 +31,11 @@ def fused_expected(r,inverse):
 
 def fused_geometry(params):
     n,m,mode,flags=params
+    if type(flags) is not int or not 1<=flags//2<=4 or not 1<=m<=n:
+        raise ValueError("Heisenberg fused word domain")
     R=3**(flags//2)
     B=min(m,243//R)
-    if not 1<=flags//2<=4 or m%B or n%(m*R):
+    if m%B or n%(m*R):
         raise ValueError("Heisenberg fused geometry")
     return R,B,n//(R*B)
 

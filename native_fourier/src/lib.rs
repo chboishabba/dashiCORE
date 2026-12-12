@@ -282,3 +282,5 @@ fn selected_fold<T:Copy>(p:&Plan,x:&[T],level:usize,i:u32,budget:usize,
 pub mod selected_bounds;
 
 pub mod heisenberg;
+
+pub mod heisenberg_sparse;
