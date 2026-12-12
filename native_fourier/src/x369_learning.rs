@@ -206,4 +206,33 @@ mod tests{
             assert_eq!(h[0],f(w,target));
         }
     }
+    #[test]
+    fn site_specific_cross_word_nonlinearity(){
+        let w=384;
+        let map:Vec<usize>=(0..w).map(|i|(i+1)%w).collect();
+        let mut l=Learner::new(w,2,vec![Variable::Input(0),Variable::Gather{input:1,map:map.clone()}],
+            vec![vec![],vec![0],vec![1],vec![0,0],vec![0,1],vec![1,1]]).unwrap();
+        let target=|x:&Field,h:&Field|{
+            let a=x.trits();let b=h.trits();
+            Field::from_trits(&(0..w).map(|i|{
+                let u=a[i];let v=b[map[i]];
+                bal((i%3) as i8-1+u*v+(if i%2==0{u*u}else{-v*v}))
+            }).collect::<Vec<_>>()).unwrap()
+        };
+        for a in -1..=1{for b in -1..=1{
+            let x=f(w,a);let h=f(w,b);let y=target(&x,&h);
+            l.observe(&[&x,&h],&y).unwrap();
+        }}
+        let p=l.compile(128).unwrap();
+        for seed in 0..30{
+            let x=Field::from_trits(&(0..w).map(|i|((i+seed+i/7)%3) as i8-1).collect::<Vec<_>>()).unwrap();
+            let h=Field::from_trits(&(0..w).map(|i|((2*i+seed+i/5)%3) as i8-1).collect::<Vec<_>>()).unwrap();
+            let y=target(&x,&h);
+            assert_eq!(l.predict(&[&x,&h]).unwrap(),y);
+            assert_eq!(p.run(&[&x,&h]).unwrap(),y);
+        }
+        let history=Program{width:w,arity:3,gates:vec![Gate::Input(2)],output:0,chart:Chart::BalancedResidue};
+        assert!(DevicePorts::lower(w,&[Port{output:p,history}]).is_ok());
+    }
+
 }
