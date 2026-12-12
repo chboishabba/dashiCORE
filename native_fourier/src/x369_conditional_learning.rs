@@ -289,7 +289,7 @@ mod tests{
                 assert_eq!(mul.bank().training_rows(),4);
             }
             mw+=mul.observe(&[a,b],bal(a*b),B).unwrap().tests;
-            assert_eq!(add.level(),0);assert_eq!(mul.level(),usize::from(i>=4));
+            assert_eq!(add.level(),0);assert_eq!(mul.level(),(i>=4) as usize);
         }
         assert_eq!((aw,mw),(350,884));
         for bank in [&add,&mul]{
