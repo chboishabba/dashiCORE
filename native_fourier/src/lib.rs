@@ -284,3 +284,5 @@ pub mod selected_bounds;
 pub mod heisenberg;
 
 pub mod heisenberg_sparse;
+
+pub mod heisenberg_real;
