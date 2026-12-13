@@ -351,7 +351,7 @@ fn block_commit(p:&BlockSection,m:&TaskModel,a:&TaskArchitecture,table:&Path,b:B
     let mut raw=Vec::new();fs::File::open(table)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
     if raw.len()!=4*n{return fail("block GPU root mask extent");}
     let masks=raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
-    let ranked=p.complete_ranked(&masks,b.work)?;
+    let ranked=p.complete_ranked_limited(&masks,b.work,b.cells)?;
     let sections=ranked.sections;
     let mut completed=0usize;let mut unknown=0usize;let mut checked=0usize;
     for (row,anchors) in sections.iter().zip(&p.anchors){
