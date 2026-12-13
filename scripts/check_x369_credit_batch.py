@@ -1,0 +1,73 @@
+"""Host-only differential for actual batched credit packet and checkpoint.
+Vectorized independent direct F/T reference. No Vulkan handles or fake
+device acceptance. GPU readback parity is required by supervised runner.
+"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import numpy as np
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from gpu_dashi_x369_packet import validate_credit_packet
+
+def table(p):
+    # Independent direct oriented F/T recurrence; no reduced formula.
+    n=39366;q=np.arange(n,dtype=np.int32)
+    r=np.where(q<19683,-1,1);q=q%19683
+    coeff=[]
+    for _ in range(9):
+        coeff.append(q%3-1);q=q//3
+    a,b,t,u,A,B,U,e,f=coeff
+    bal=lambda v:(v+1)%3-1
+    result=[]
+    for i in range(p["digits"]):
+        hist=p["counts"][i*36:(i+1)*36]
+        loss=np.zeros(n,dtype=np.uint32)
+        for x in range(3):
+            h=bal(r*bal(u*bal(a+b*r*(x-1))))
+            H=bal(r*bal(U*bal(A+B*r*(x-1))))
+            y=bal(e+f*h)
+            for k in range(3):
+                loss+=(y!=k-1).astype(np.uint32)*hist[3*x+k]
+            for z in range(3):
+                h2=bal(r*bal(t*r*H+u*bal(a+b*r*(z-1))))
+                y2=bal(e+f*h2)
+                for k in range(3):
+                    loss+=(y2!=k-1).astype(np.uint32)*hist[9+9*x+3*z+k]
+        result.append(loss)
+    return np.stack(result).astype("<u4")
+
+def main(binary):
+    identity="9"*64;limits=["10000000","1000000000","24"]
+    def call(*args):
+        q=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,check=True,timeout=45)
+        return [json.loads(s) for s in q.stdout.splitlines()]
+    with tempfile.TemporaryDirectory() as tmp:
+        d=Path(tmp);src=d/"source.tokens"
+        row=lambda tokens:" ".join(map(str,[len(tokens)-1,*[v for x,y in zip(tokens,tokens[1:]) for v in [x,y,*([0]*65)]]]))
+        src.write_text("X369PARALLEL2 2048 384 2\n"+row([0,2,0])+"\n"+row([2047,1024])+"\n")
+        p=call("parallel-credit-plan",src,2)[0]
+        validate_credit_packet(p)
+        assert p["digits"]==7 and p["windows"]==2 and p["transitions"]==3
+        bad=dict(p,counts=p["counts"][:]);bad["counts"][0]+=1
+        try:validate_credit_packet(bad)
+        except ValueError:pass
+        else:raise AssertionError("bad histogram accepted")
+        losses=table(p)
+        f=d/"reference.u32";f.write_bytes(losses.tobytes())
+        z=call("parallel-credit-commit",src,identity,2,f,d/"batch",*limits)[0]
+        assert z["tokens"]==3 and z["verified_gpu_rows"]==7*39366 and z["windows"]==2
+        cp=d/"batch"/z["checkpoint"]
+        e=call("parallel-eval",src,identity,cp,0,*limits)[0]
+        assert e["trit_loss"]==z["trit_loss"]
+        # Ordinary source projection remains the correctness reference.
+        original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
+        assert original[-1]["trit_loss"]==z["trit_loss"]
+        losses[0,0]^=np.uint32(1);f.write_bytes(losses.tobytes())
+        q=subprocess.run([str(binary),"parallel-credit-commit",str(src),identity,"2",str(f),
+            str(d/"refused"),*limits],capture_output=True,timeout=45)
+        assert q.returncode!=0 and not (d/"refused").exists()
+        print("384-wide cumulative consumer table, original training optimum, corrupt-row refusal PASS")
+if __name__=="__main__":main(Path(sys.argv[1]).resolve())
