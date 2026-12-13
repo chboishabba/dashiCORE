@@ -595,6 +595,26 @@ impl CreditBank{
     pub fn optimum(&self,b:Budget)->Result<Option<Solution>,&'static str>{
         self.optimum_inner(&mut Work::default(),b)
     }
+    /// Exact evidence score of an explicit original coefficient member.
+    /// None means a hard obstruction, never an absent/unknown coefficient.
+    pub fn score_member(&self,coefficients:&[Vec<i8>])->Result<Option<u64>,&'static str>{
+        if coefficients.len()!=self.slots.len()||coefficients.iter().zip(&self.slots)
+            .any(|(c,s)|c.len()!=s.len()||c.iter().any(|&t|!trit(t))){
+            return Err("credit member shape");
+        }
+        let values=coefficients.iter().flatten().copied().collect::<Vec<_>>();
+        let mut loss=0u64;
+        for f in self.factors.values(){
+            let key=f.scope.iter().map(|&i|values[i]).collect::<Vec<_>>();
+            let Some(s)=f.rows.get(&key) else{return Ok(None);};
+            loss=loss.checked_add(s.loss).ok_or("credit member loss overflow")?;
+        }
+        Ok(Some(loss))
+    }
+    pub fn compatible_window(&self,j:&Junction,learned:usize)->Result<(),&'static str>{
+        self.check_window(j,learned)
+    }
+
     /// Atomic update. Projection, accumulated rows and the final exact
     /// optimum share one work/cell budget. A refusal leaves the previous
     /// credit bank (including all nonoptimal rows) unchanged.
