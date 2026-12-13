@@ -282,13 +282,13 @@ impl Field {
 
 /// Literal lowering of the existing finite compiler Expr. Select and
 /// Gather are explicit equivalent operations, not extra opaque functions.
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Gate {
     Input(usize), Constant(i8), Literal(Field), Add(usize,usize), Mul(usize,usize), Neg(usize),
     Choose{selector:usize,negative:usize,zero:usize,positive:usize},
     Gather{source:usize,map:Vec<usize>},
 }
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Chart {
     BalancedResidue,
     // Original Base369TriTruthField codes low=0,mid=1,high=2.
@@ -296,7 +296,7 @@ pub enum Chart {
     // and by -1 afterwards. Do NOT silently identify those charts.
     OriginalTriTruth,
 }
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Program {
     pub width:usize,pub arity:usize,pub gates:Vec<Gate>,pub output:usize,pub chart:Chart,
 }
@@ -452,11 +452,18 @@ impl DevicePorts {
         }
         let mut bank=Self{width:width as u32,descriptors:Vec::new(),gates:Vec::new(),
             gather:Vec::new(),literals:Vec::new()};
+        let mut canonical:Vec<(&Program,[u32;4])>=Vec::new();
         for p in ports {
             for (program,arity) in [(&p.output,2),(&p.history,3)] {
                 let count=program.gates.len();
                 if program.width!=width||program.arity!=arity||count==0||count>4096||program.output>=count{
                     return Err("device program size");
+                }
+                // Exact program identity only. Contextual descriptor slots
+                // may reference the same immutable instruction/literal bank.
+                // History allocations remain per selected context.
+                if let Some((_,desc))=canonical.iter().find(|(p,_)|*p==program){
+                    bank.descriptors.push(*desc);continue;
                 }
                 let start=bank.gates.len() as u32;
                 let mut uses=vec![0usize;count]; uses[program.output]+=1;
@@ -504,8 +511,9 @@ impl DevicePorts {
                     }
                     if uses[i]==0{live[dst]=false;}
                 }
-                bank.descriptors.push([start,count as u32,phys[program.output],
-                    match program.chart{Chart::BalancedResidue=>0,Chart::OriginalTriTruth=>1}]);
+                let desc=[start,count as u32,phys[program.output],
+                    match program.chart{Chart::BalancedResidue=>0,Chart::OriginalTriTruth=>1}];
+                canonical.push((program,desc));bank.descriptors.push(desc);
             }
         }
         Ok(bank)
@@ -542,6 +550,20 @@ mod static_and_device_tests {
             }
         }
         assert_eq!(p.partials().unwrap(),vec![[score,orient]]);
+    }
+    #[test] fn canonical_program_bank_independent_histories(){
+        let w=33;
+        let f=Program{width:w,arity:2,gates:vec![Gate::Input(0),Gate::Input(1),Gate::Add(0,1)],
+            output:2,chart:Chart::BalancedResidue};
+        let t=Program{width:w,arity:3,gates:vec![Gate::Input(2)],output:0,chart:Chart::BalancedResidue};
+        let ports=[Port{output:f.clone(),history:t.clone()},Port{output:f,history:t}];
+        let d=DevicePorts::lower(w,&ports).unwrap();
+        assert_eq!(d.gates.len(),4);assert_eq!(d.descriptors[0],d.descriptors[2]);
+        assert_eq!(d.descriptors[1],d.descriptors[3]);
+        let a=Field::constant(w,1).unwrap();let z=Field::constant(w,0).unwrap();
+        let r=execute_selected(&a,&[z,a.clone()],&ports,&Decision{ids:vec![0,1],signs:vec![1,1]}).unwrap();
+        assert_eq!(r.unweighted[0],a);assert_eq!(r.unweighted[1],Field::constant(w,-1).unwrap());
+        assert_ne!(r.next_history[0],r.next_history[1]);
     }
     #[test] fn checked_device_program_bank(){
         let output=Program{width:33,arity:2,gates:vec![Gate::Input(0),
