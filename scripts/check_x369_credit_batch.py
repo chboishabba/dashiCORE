@@ -88,6 +88,22 @@ def main(binary,artifact_dir):
         f=d/"reference.u32";f.write_bytes(losses.tobytes())
         z=call("parallel-credit-commit",src,identity,2,f,d/"batch",*limits)[0]
         assert z["tokens"]==3 and z["verified_gpu_rows"]==7*81 and z["represented_member_rows"]==7*39366 and z["windows"]==2
+        # Exercise the real disjoint-range CLI, not just the additive identity.
+        p0=call("parallel-credit-range-plan",src,0,1)[0]
+        p1=call("parallel-credit-range-plan",src,1,2)[0]
+        validate_credit_packet(p0);validate_credit_packet(p1)
+        assert p0["windows"]==p1["windows"]==1
+        d0=d/"delta0.u32";d1=d/"delta1.u32";c0=d/"cumulative0.u32";c1=d/"cumulative1.u32"
+        d0.write_bytes(quotient(p0).tobytes());d1.write_bytes(quotient(p1).tobytes())
+        call("parallel-credit-merge-range",src,0,1,"-",d0,c0)
+        call("parallel-credit-merge-range",src,1,2,c0,d1,c1)
+        assert c1.read_bytes()==f.read_bytes()
+        merged=call("parallel-credit-commit",src,identity,2,c1,d/"merged",*limits)[0]
+        assert merged["trit_loss"]==z["trit_loss"] and merged["tokens"]==z["tokens"]
+        broken=bytearray(d1.read_bytes());broken[0]^=1;d1.write_bytes(broken)
+        rejected=subprocess.run([str(binary),"parallel-credit-merge-range",str(src),"1","2",str(c0),
+            str(d1),str(d/"rejected.u32")],capture_output=True,timeout=45)
+        assert rejected.returncode!=0 and not (d/"rejected.u32").exists()
         cp=d/"batch"/z["checkpoint"]
         call("parallel-generation-plan",src,identity,cp,16,artifact_dir,*limits,0,2)
         shutil.copyfile(src,artifact_dir/"block-source.tokens")
