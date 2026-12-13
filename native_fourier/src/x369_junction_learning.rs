@@ -1,6 +1,6 @@
 //! Exact finite-horizon network credit via local coefficient fibres and
 //! separator contraction. Original Leech-LILA: Anatolii Kornienko.
-//! No coefficient product enumeration. Dense tables only on explicitly
+//! No coefficient product enumeration. Sparse compatible rows on explicitly
 //! charged local trace scopes and induced separators; no universal clock.
 use crate::x369_conditional_learning::Affine;
 use std::collections::{BTreeMap,BTreeSet};
@@ -35,12 +35,13 @@ impl Work{
         self.operations=self.operations.checked_add(n).ok_or("network work overflow")?;
         if self.operations>b.work{return Err("network work budget");} Ok(())
     }
-    fn allocate(&mut self,n:usize,b:Budget)->Result<usize,&'static str>{
+    fn check_scope(&mut self,n:usize,b:Budget)->Result<(),&'static str>{
         if n>b.scope{return Err("network separator scope budget");}
-        let len=3usize.checked_pow(n as u32).ok_or("network table overflow")?;
-        self.cells=self.cells.checked_add(len).ok_or("network cell overflow")?;
-        if self.cells>b.cells{return Err("network cell budget");}
-        self.peak_scope=self.peak_scope.max(n);Ok(len)
+        self.peak_scope=self.peak_scope.max(n);Ok(())
+    }
+    fn store(&mut self,n:usize,b:Budget)->Result<(),&'static str>{
+        self.cells=self.cells.checked_add(n).ok_or("network cell overflow")?;
+        if self.cells>b.cells{return Err("network cell budget");}Ok(())
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -53,16 +54,16 @@ impl Score{
     }
 }
 #[derive(Clone)]
-struct Factor{scope:Vec<usize>,rows:Vec<Option<Score>>}
-struct Choice{variable:usize,scope:Vec<usize>,arg:Vec<i8>}
+struct Factor{scope:Vec<usize>,rows:BTreeMap<Vec<i8>,Score>}
+struct Choice{variable:usize,scope:Vec<usize>,arg:BTreeMap<Vec<i8>,i8>}
 fn union<'a>(it:impl Iterator<Item=&'a [usize]>)->Vec<usize>{
     it.flatten().copied().collect::<BTreeSet<_>>().into_iter().collect()
 }
 fn digits(mut i:usize,n:usize)->Vec<i8>{
     (0..n).map(|_|{let x=(i%3) as i8-1;i/=3;x}).collect()
 }
-fn rank(scope:&[usize],outer:&[usize],values:&[i8])->usize{
-    scope.iter().rev().fold(0,|r,i|3*r+(values[outer.binary_search(i).expect("subset scope")]+1) as usize)
+fn project(scope:&[usize],outer:&[usize],values:&[i8])->Vec<i8>{
+    scope.iter().map(|i|values[outer.binary_search(i).expect("subset scope")]).collect()
 }
 fn atoms_scope(atoms:impl Iterator<Item=Atom>)->Vec<usize>{
     atoms.filter_map(|a|match a{Atom::Var(i)=>Some(i),_=>None}).collect::<BTreeSet<_>>().into_iter().collect()
@@ -81,6 +82,71 @@ fn restrict_block(block:&Block,scope:&[usize],values:&[i8],work:&mut Work,b:Budg
         let Some(next)=a.restrict(&q,e.output.read(scope,values)) else{return Ok(None);};a=next;
     }
     Ok(Some(a))
+}
+// Build only feasible local traces. After each equation, immediately
+// restrict the shared coefficient fibre; no dense 3^scope table.
+// A deterministic assignment to the prefix of equations has one RREF.
+fn local_factor(block:&Block,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
+    let scope=block_scope(block);work.check_scope(scope.len(),b)?;
+    let mut frontier=vec![(vec![None;scope.len()],Affine::new(block.basis.len()))];
+    work.store(1,b)?;
+    for eq in &block.equations{
+        let positions=atoms_scope(eq.inputs.iter().copied().chain(std::iter::once(eq.output)))
+            .iter().map(|i|scope.binary_search(i).unwrap()).collect::<Vec<_>>();
+        let mut next=Vec::new();
+        for (assignment,a) in frontier{
+            let free=positions.iter().copied().filter(|&i|assignment[i].is_none()).collect::<Vec<_>>();
+            let n=3usize.checked_pow(free.len() as u32).ok_or("local trace branch overflow")?;
+            let k=block.basis.len();
+            for i in 0..n{
+                work.pay(1+(k+1)*(2*k+1),b)?;
+                let mut values=assignment.clone();
+                for (j,v) in free.iter().zip(digits(i,free.len())){values[*j]=Some(v);}
+                let read=|atom:Atom|match atom{
+                    Atom::Const(x)=>x,Atom::Var(i)=>values[scope.binary_search(&i).unwrap()].unwrap()
+                };
+                let x=eq.inputs.iter().map(|&v|read(v)).collect::<Vec<_>>();
+                let q=block.basis.iter().map(|t|t.iter().fold(1,|p,&i|bal(p*x[i]))).collect::<Vec<_>>();
+                if let Some(n)=a.restrict(&q,read(eq.output)){
+                    work.store(1,b)?;next.push((values,n));
+                }
+            }
+        }
+        frontier=next;
+        if frontier.is_empty(){break;}
+    }
+    let mut rows=BTreeMap::new();
+    for (v,a) in frontier{
+        let v=v.into_iter().collect::<Option<Vec<_>>>().ok_or("unpaid local trace")?;
+        let s=Score{loss:0,count:Some(3u128.pow(a.dimension() as u32))};
+        if rows.insert(v,s).is_some(){return Err("duplicate local trace");}
+    }
+    Ok(Factor{scope,rows})
+}
+// Indexed natural join on common trace coordinates. Count once per
+// compatible pair; assignment uniqueness prevents duplicate products.
+fn join(a:Factor,c:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
+    let scope=union([a.scope.as_slice(),c.scope.as_slice()].into_iter());
+    work.check_scope(scope.len(),b)?;
+    let shared=a.scope.iter().copied().filter(|i|c.scope.binary_search(i).is_ok()).collect::<Vec<_>>();
+    let mut index=BTreeMap::<Vec<i8>,Vec<(&Vec<i8>,Score)>>::new();
+    for (v,&s) in &c.rows{
+        work.pay(1,b)?;index.entry(project(&shared,&c.scope,v)).or_default().push((v,s));
+    }
+    let mut rows=BTreeMap::new();
+    for (v,&s) in &a.rows{
+        work.pay(1,b)?;
+        if let Some(matches)=index.get(&project(&shared,&a.scope,v)){
+            for &(z,t) in matches{
+                work.pay(1,b)?;work.store(1,b)?;
+                let key=scope.iter().map(|i|match a.scope.binary_search(i){
+                    Ok(j)=>v[j],Err(_)=>z[c.scope.binary_search(i).unwrap()]
+                }).collect::<Vec<_>>();
+                if rows.insert(key,s.product(t)?).is_some(){return Err("duplicate separator join");}
+            }
+        }
+    }
+    Ok(Factor{scope,rows})
 }
 #[derive(Debug)]
 pub struct Solution{
@@ -127,25 +193,23 @@ impl Junction{
         self.validate()?;
         let mut work=Work::default();let mut factors=Vec::new();
         for block in &self.blocks{
-            let scope=block_scope(block);
-            let len=work.allocate(scope.len(),b)?;
-            let mut rows=Vec::with_capacity(len);
-            for i in 0..len{
-                work.pay(1,b)?;
-                let a=restrict_block(block,&scope,&digits(i,scope.len()),&mut work,b)?;
-                rows.push(a.map(|a|Score{loss:0,count:Some(3u128.pow(a.dimension() as u32))}));
-            }
-            factors.push(Factor{scope,rows});
+            let f=local_factor(block,&mut work,b)?;
+            if f.rows.is_empty(){return Ok(None);}
+            factors.push(f);
         }
         for l in &self.labels{
             let scope=atoms_scope(l.terms.iter().map(|t|t.1));
-            let len=work.allocate(scope.len(),b)?;let mut rows=Vec::with_capacity(len);
+            work.check_scope(scope.len(),b)?;
+            let len=3usize.checked_pow(scope.len() as u32).ok_or("label scope overflow")?;
+            let mut rows=BTreeMap::new();
             for i in 0..len{
                 work.pay(1+l.terms.len(),b)?;
                 let v=digits(i,scope.len());
                 let y=l.terms.iter().fold(0,|s,(c,a)|bal(s+*c*a.read(&scope,&v)));
-                rows.push(if y==l.target{Some(Score::one())}else{l.penalty.map(|loss|Score{loss,count:Some(1)})});
+                if y==l.target{work.store(1,b)?;rows.insert(v,Score::one());}
+                else if let Some(loss)=l.penalty{work.store(1,b)?;rows.insert(v,Score{loss,count:Some(1)});}
             }
+            if rows.is_empty(){return Ok(None);}
             factors.push(Factor{scope,rows});
         }
         let mut todo=(0..self.variables).collect::<BTreeSet<_>>();let mut choices=Vec::new();
@@ -160,46 +224,38 @@ impl Junction{
                 if best.as_ref().map_or(true,|(k,_)|key<*k){best=Some((key,s));}
             }
             let ((_,v),full)=best.ok_or("no network separator")?;todo.remove(&v);
-            let (bucket,rest):(Vec<_>,Vec<_>)=factors.into_iter().partition(|f|f.scope.binary_search(&v).is_ok());
+            let (mut bucket,rest):(Vec<_>,Vec<_>)=factors.into_iter().partition(|f|f.scope.binary_search(&v).is_ok());
             factors=rest;
+            work.check_scope(full.len(),b)?;
+            bucket.sort_by_key(|f|f.rows.len());
+            let mut it=bucket.into_iter();
+            let mut joint=it.next().ok_or("empty separator bucket")?;
+            for other in it{joint=join(joint,other,&mut work,b)?;if joint.rows.is_empty(){return Ok(None);}}
+            let pos=joint.scope.binary_search(&v).unwrap();
             let scope=full.iter().copied().filter(|&i|i!=v).collect::<Vec<_>>();
-            // Full separator enumeration has 3 times the output cells.
-            if full.len()>b.scope{return Err("network induced scope budget");}
-            work.peak_scope=work.peak_scope.max(full.len());
-            let len=work.allocate(scope.len(),b)?;
-            let mut rows=Vec::with_capacity(len);let mut arg=Vec::with_capacity(len);
-            for i in 0..len{
-                let mut vals=digits(i,scope.len());let position=full.binary_search(&v).unwrap();
-                vals.insert(position,0);let mut best:Option<Score>=None;let mut choice=0;
-                for a in -1..=1{
-                    vals[position]=a;work.pay(bucket.len().max(1),b)?;
-                    let mut joint=Some(Score::one());
-                    for f in &bucket{
-                        joint=match (joint,f.rows[rank(&f.scope,&full,&vals)]){
-                            (Some(p),Some(q))=>Some(p.product(q)?),_=>None};
-                        if joint.is_none(){break;}
-                    }
-                    if let Some(q)=joint{
-                        match &mut best{
-                            Some(p) if p.loss==q.loss=>p.count=p.count.zip(q.count).and_then(|(a,b)|a.checked_add(b)),
-                            Some(p) if p.loss<q.loss=>(),
-                            _=>{best=Some(q);choice=a;}
-                        }
-                    }
+            let mut rows=BTreeMap::<Vec<i8>,Score>::new();let mut arg=BTreeMap::new();
+            for (mut key,q) in joint.rows{
+                work.pay(1,b)?;
+                let a=key.remove(pos);
+                match rows.get_mut(&key){
+                    Some(p) if p.loss==q.loss=>p.count=p.count.zip(q.count).and_then(|(a,b)|a.checked_add(b)),
+                    Some(p) if p.loss<q.loss=>(),
+                    Some(p)=>{*p=q;arg.insert(key,a);},
+                    None=>{work.store(1,b)?;rows.insert(key.clone(),q);arg.insert(key,a);}
                 }
-                rows.push(best);arg.push(choice);
             }
+            if rows.is_empty(){return Ok(None);}
             factors.push(Factor{scope:scope.clone(),rows});
             choices.push(Choice{variable:v,scope,arg});
         }
         let mut score=Score::one();
         for f in factors{
             if !f.scope.is_empty(){return Err("uneliminated trace");}
-            let Some(q)=f.rows[0] else{return Ok(None);};score=score.product(q)?;
+            let Some(&q)=f.rows.get(&Vec::new()) else{return Ok(None);};score=score.product(q)?;
         }
         let all=(0..self.variables).collect::<Vec<_>>();let mut trace=vec![0;self.variables];
         for c in choices.into_iter().rev(){
-            trace[c.variable]=c.arg[rank(&c.scope,&all,&trace)];
+            trace[c.variable]=*c.arg.get(&project(&c.scope,&all,&trace)).ok_or("invalid separator traceback")?;
         }
         let mut coefficients=Vec::new();
         for block in &self.blocks{
