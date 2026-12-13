@@ -63,4 +63,37 @@ def run(binary):
             capture_output=True,timeout=10)
         assert q.returncode!=0,"wrong training identity accepted"
         print("native train/resume/eval/generate",expected,"oracle optimum models",count)
-if __name__=="__main__":run(Path(sys.argv[1]).resolve())
+
+def parallel(binary):
+    identity="3"*64;limits=["4000000","200000000","16"]
+    def row(sign,target):
+        # Same lexical input. Only the first independent support axis
+        # changes. Other axes explicitly missing; no semantic authority.
+        axis=[sign,1,int(sign==1),int(sign==-1),1]
+        return " ".join(map(str,[1,0,target,*axis,*([0]*60)]))+"\n"
+    with tempfile.TemporaryDirectory() as t:
+        d=Path(t);data=d/"parallel.tokens";header="X369PARALLEL1 2 66 2\n"
+        data.write_text(header+row(-1,0)+row(1,1))
+        def call(*args):
+            q=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,timeout=25,check=True)
+            return [json.loads(s) for s in q.stdout.splitlines()]
+        full=call("parallel-train",data,identity,d/"full",2,*limits,"-")
+        first=call("parallel-train",data,identity,d/"first",1,*limits,"-")
+        resume=d/"first"/first[-1]["checkpoint"]
+        rest=call("parallel-train",data,identity,d/"rest",1,*limits,resume)
+        final=d/"full"/full[-1]["checkpoint"]
+        assert final.read_bytes()==(d/"rest"/rest[-1]["checkpoint"]).read_bytes()
+        assert full[-1]["trit_loss"]==0
+        assert full[-1]["computational_width"]==66 and full[-1]["demanded_trace"]<20
+        e=call("parallel-eval",data,identity,final,0,*limits)[0]
+        assert e["tokens"]==2 and e["exact"]==2 and e["invalid"]==0
+        swapped=d/"swapped.tokens";swapped.write_text(header+row(1,0)+row(-1,1))
+        e=call("parallel-eval",swapped,identity,final,0,*limits)[0]
+        assert e["exact"]==0,"independent support intervention did not distinguish input"
+        wrong=d/"wrong.tokens";wrong.write_text("X369PARALLEL1 2 67 2\n"+row(-1,0)+row(1,1))
+        q=subprocess.run([str(binary),"parallel-eval",str(wrong),identity,str(final),"0",*limits],
+            capture_output=True,timeout=10)
+        assert q.returncode!=0,"wrong computational width checkpoint admitted"
+        print("parallel field training / resume / intervention / width identity PASS")
+if __name__=="__main__":
+    binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary)
