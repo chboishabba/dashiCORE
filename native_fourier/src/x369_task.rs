@@ -4,7 +4,7 @@
 //! CPU evaluation only; GPU resident dynamic route/readout still unpaid.
 //! Original Leech-LILA: Anatolii Kornienko; DASHI extension.
 use crate::x369::{Decision,Field,Port,Program,execute_selected};
-use std::collections::{BTreeMap,BTreeSet};
+use std::collections::BTreeMap;
 
 /// Each feature coordinate binds an original carrier coordinate; there
 /// is no implicit zero fill, integer token embedding, or hidden score.
