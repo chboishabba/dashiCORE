@@ -219,7 +219,7 @@ impl Field {
         if p[0]&b==0{0}else if p[1]&b!=0{1}else{-1}
     }
     pub fn trits(&self)->Vec<i8>{(0..self.width).map(|i|self.at(i)).collect()}
-    fn constant(width:usize,t:i8)->Result<Self,&'static str>{
+    pub fn constant(width:usize,t:i8)->Result<Self,&'static str>{
         if !(-1..=1).contains(&t){return Err("invalid constant");}
         Self::from_words(width,(0..words(width)).map(|i|{
             let v=valid(width,i);
