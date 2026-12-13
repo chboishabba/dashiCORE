@@ -63,7 +63,7 @@ impl BlockSection{
         if masks.len()!=self.anchors.len()*self.classes.len()||max_work==0{
             return Err("block section mask extent");
         }
-        if masks!=self.reference(){return Err("device root-mask parity");}
+        if masks!=self.reference().as_slice(){return Err("device root-mask parity");}
         let mut work=0usize;let mut sections=Vec::new();let d=self.classes.len();
         for b in 0..self.anchors.len(){
             let mut candidates=Vec::new();
@@ -115,7 +115,8 @@ mod tests{
         assert!(p.complete(&[511,0,0],10000).is_err());
         // Two-digit 8-token vocabulary excludes 8. Each digit root
         // can match in isolation, but the resulting token is invalid.
-        let q=BlockSection::new(8,vec![80,80],vec![vec![Some(0),Some(0),None]]).unwrap();
-        let _=q.complete(&q.reference(),10000).unwrap();
+        let q=BlockSection::new(8,vec![49,49],vec![vec![Some(0),Some(0),None]]).unwrap();
+        assert_eq!(q.reference(),vec![1,1]);
+        assert_eq!(q.complete(&q.reference(),10000).unwrap(),vec![None]);
     }
 }
