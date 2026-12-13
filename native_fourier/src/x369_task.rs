@@ -4,7 +4,7 @@
 //! CPU evaluation only; GPU resident dynamic route/readout still unpaid.
 //! Original Leech-LILA: Anatolii Kornienko; DASHI extension.
 use crate::x369::{Decision,Field,Port,Program,execute_selected};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap,BTreeSet};
 
 /// Each feature coordinate binds an original carrier coordinate; there
 /// is no implicit zero fill, integer token embedding, or hidden score.
@@ -55,24 +55,31 @@ pub fn route_decision(route:&Field,experts:usize)->Result<Decision,&'static str>
 /// produces a Field; unknown codewords refuse rather than nearest-neighbor
 /// selection. The vocabulary IDs exist only at the external boundary.
 #[derive(Clone,Debug)]
-pub struct TokenCodebook{width:usize,entries:Vec<(u32,Field)>}
+pub struct TokenCodebook{
+    width:usize,
+    entries:BTreeMap<u32,Field>,
+    reverse:BTreeMap<Vec<crate::x369::Pair>,u32>,
+}
 impl TokenCodebook{
     pub fn new(entries:Vec<(u32,Field)>)->Result<Self,&'static str>{
         if entries.is_empty()||entries.len()>1<<20{return Err("token codebook size");}
-        let width=entries[0].1.width();let mut ids=BTreeSet::new();let mut code=BTreeSet::new();
-        for (id,f) in &entries{
-            if f.width()!=width||!ids.insert(*id)||!code.insert(f.as_words().to_vec()){
+        let width=entries[0].1.width();
+        let mut by_id=BTreeMap::new();let mut reverse=BTreeMap::new();
+        for (id,f) in entries{
+            if f.width()!=width||by_id.contains_key(&id)||
+                reverse.insert(f.as_words().to_vec(),id).is_some(){
                 return Err("ambiguous token codebook");
             }
+            by_id.insert(id,f);
         }
-        Ok(Self{width,entries})
+        Ok(Self{width,entries:by_id,reverse})
     }
     pub fn encode(&self,id:u32)->Result<Field,&'static str>{
-        self.entries.iter().find(|(i,_)|*i==id).map(|(_,f)|f.clone()).ok_or("unknown input token")
+        self.entries.get(&id).cloned().ok_or("unknown input token")
     }
     pub fn decode(&self,f:&Field)->Result<u32,&'static str>{
         if f.width()!=self.width{return Err("token readout width");}
-        self.entries.iter().find(|(_,v)|v==f).map(|(id,_)|*id).ok_or("unadmitted token codeword")
+        self.reverse.get(f.as_words()).copied().ok_or("unadmitted token codeword")
     }
 }
 pub struct TaskModel{
@@ -514,6 +521,17 @@ mod tests{
         assert!(s.work.peak_scope<=12);
         let m=a.lower_member(&s.coefficients,s.optimum,s.work).unwrap();
         assert_eq!(m.evaluate_tokens(&[ep]).unwrap().trit_loss,s.optimum.loss);
+    }
+
+    #[test]
+    fn indexed_codebook_roundtrips_original_2048_addresses(){
+        let a=corpus_architecture(2048).unwrap();
+        for id in 0..2048{
+            let x=a.input_codes.encode(id).unwrap();
+            assert_eq!(a.output_codes.decode(&x).unwrap(),id);
+        }
+        assert!(a.input_codes.encode(2048).is_err());
+        assert!(a.output_codes.decode(&Field::from_trits(&[1;7]).unwrap()).is_err());
     }
 
 }
