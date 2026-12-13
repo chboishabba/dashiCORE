@@ -212,7 +212,36 @@ impl Junction{
             if rows.is_empty(){return Ok(None);}
             factors.push(Factor{scope,rows});
         }
-        let mut todo=(0..self.variables).collect::<BTreeSet<_>>();let mut choices=Vec::new();
+        // Separate independent incidence components before planning.
+        // Otherwise repeatedly scanning all width-W factors dominates
+        // even when every physical neuron has a tiny local separator.
+        fn root(p:&mut [usize],mut i:usize)->usize{
+            while p[i]!=i{let j=p[i];p[i]=p[j];i=p[i];}i
+        }
+        let mut parent=(0..self.variables).collect::<Vec<_>>();
+        let mut covered=vec![false;self.variables];
+        for f in &factors{
+            work.pay(1+f.scope.len(),b)?;
+            if let Some(&a)=f.scope.first(){
+                for &v in &f.scope{
+                    covered[v]=true;
+                    let x=root(&mut parent,a);let y=root(&mut parent,v);
+                    if x!=y{parent[y]=x;}
+                }
+            }
+        }
+        if covered.iter().any(|&v|!v){return Err("unbound trace variable");}
+        let mut components=BTreeMap::<usize,(BTreeSet<usize>,Vec<Factor>)>::new();
+        let mut constant=Vec::new();
+        for f in factors{
+            if let Some(&a)=f.scope.first(){
+                let entry=components.entry(root(&mut parent,a)).or_default();
+                entry.0.extend(f.scope.iter().copied());entry.1.push(f);
+            }else{constant.push(f);}
+        }
+        let mut choices=Vec::new();
+        for (_, (mut todo,mut factors)) in components{
+
         while !todo.is_empty(){
             let mut best=None;
             // Min induced scope; charge planning scans as well as joins.
@@ -248,8 +277,10 @@ impl Junction{
             factors.push(Factor{scope:scope.clone(),rows});
             choices.push(Choice{variable:v,scope,arg});
         }
+            constant.extend(factors);
+        }
         let mut score=Score::one();
-        for f in factors{
+        for f in constant{
             if !f.scope.is_empty(){return Err("uneliminated trace");}
             let Some(&q)=f.rows.get(&Vec::new()) else{return Ok(None);};score=score.product(q)?;
         }
@@ -550,6 +581,70 @@ mod tests{
         let s=j.solve(B).unwrap().unwrap();
         assert_eq!(s.optimum,Score{loss:0,count:None});
         assert_eq!(s.coefficients.len(),200);
+    }
+
+    #[test]
+    fn registered_original_mod3_endpoint_split(){
+        let f=b(vec![Variable::Input(0),Variable::Input(1)],vec![vec![0],vec![1]]);
+        let t=b(vec![Variable::Input(2)],vec![vec![0]]);
+        let n=Network{width:1,experts:vec![Expert{f,t}]};
+        let episode=|a:i8,b:i8,y:i8|Episode{steps:vec![Step{x:vec![a],selected:vec![0]},
+            Step{x:vec![b],selected:vec![0]}],labels:vec![Readout{terms:vec![(1,0,0)],target:y,penalty:None}]};
+        let labels=[0,1,-1,1,-1,0,-1,0,1];
+        let train=(0..8).map(|i|episode(bal((i/3) as i8),bal((i%3) as i8),labels[i])).collect::<Vec<_>>();
+        let budget=Budget{scope:24,..B};
+        let j=n.unroll(&train).unwrap();assert_eq!(j.variables,14);
+        let s=j.solve(budget).unwrap().unwrap();assert_eq!(s.optimum,Score{loss:0,count:Some(2)});
+        let p=n.lower(&s).unwrap();let mut h=vec![Field::from_trits(&[0]).unwrap()];
+        for _ in 0..2{
+            let r=execute_selected(&Field::from_trits(&[-1]).unwrap(),&h,&p,&Decision{ids:vec![0],signs:vec![1]}).unwrap();
+            h=r.next_history;if h[0].width()!=1{panic!("history width");}
+        }
+        // Force the endpoint by partitioning the already registered
+        // training family, not by using the withheld label to select it.
+        for y in -1..=1{
+            let mut q=train.clone();q.push(episode(-1,-1,y));
+            let s=n.unroll(&q).unwrap().solve(budget).unwrap();
+            assert_eq!(s.map(|s|s.optimum.count),if y==labels[8]{Some(Some(2))}else{None});
+        }
+    }
+    #[test]
+    fn connectome_selection_with_weighted_endpoint(){
+        let w=2;
+        let base=b(vec![Variable::Input(0),Variable::Input(1)],vec![vec![0],vec![1]]);
+        let extended=b(vec![Variable::Input(0),Variable::Input(1),Variable::Gather{input:1,map:vec![1,0]}],
+            vec![vec![0],vec![1],vec![2]]);
+        let t=b(vec![Variable::Input(2)],vec![vec![0]]);
+        let registry=[Network{width:w,experts:vec![Expert{f:base,t:t.clone()}]},
+            Network{width:w,experts:vec![Expert{f:extended,t}]}];
+        let train=[Episode{steps:vec![Step{x:vec![1,0],selected:vec![0]},
+            Step{x:vec![0,0],selected:vec![0]}],
+            labels:vec![Readout{terms:vec![(1,0,1)],target:1,penalty:Some(20)}]}];
+        let fit=select_network(&registry,&train,1,B).unwrap().unwrap();
+        assert_eq!(fit.level,1);assert_eq!(fit.solution.optimum.loss,0);
+        assert_eq!(fit.objective,8);
+        let p=registry[fit.level].lower(&fit.solution).unwrap();
+        let mut h=vec![Field::from_trits(&[0,0]).unwrap()];
+        let d=Decision{ids:vec![0],signs:vec![1]};
+        let r=execute_selected(&Field::from_trits(&[-1,0]).unwrap(),&h,&p,&d).unwrap();h=r.next_history;
+        let r=execute_selected(&Field::from_trits(&[0,0]).unwrap(),&h,&p,&d).unwrap();
+        assert_eq!(r.unweighted[0].trits()[1],-1);
+    }
+    #[test]
+    fn width384_independent_components_and_native_lower(){
+        let w=384;
+        let f=b(vec![Variable::Input(0)],vec![vec![0]]);
+        let t=b(vec![Variable::Input(2)],vec![vec![0]]);
+        let n=Network{width:w,experts:vec![Expert{f,t}]};
+        let y=(0..w).map(|i|bal((i%3) as i8)).collect::<Vec<_>>();
+        let ep=Episode{steps:vec![Step{x:vec![1;w],selected:vec![0]}],
+            labels:(0..w).map(|i|Readout{terms:vec![(1,0,i)],target:y[i],penalty:None}).collect()};
+        let s=n.unroll(&[ep]).unwrap().solve(B).unwrap().unwrap();
+        assert_eq!(s.optimum,Score{loss:0,count:None});assert_eq!(s.work.peak_scope,1);
+        let p=n.lower(&s).unwrap();
+        let r=execute_selected(&Field::from_trits(&vec![1;w]).unwrap(),
+            &[Field::from_trits(&vec![0;w]).unwrap()],&p,&Decision{ids:vec![0],signs:vec![1]}).unwrap();
+        assert_eq!(r.unweighted[0].trits(),y);
     }
 
 }
