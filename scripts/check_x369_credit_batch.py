@@ -5,6 +5,7 @@ device acceptance. GPU readback parity is required by supervised runner.
 import json
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import numpy as np
@@ -89,6 +90,8 @@ def main(binary,artifact_dir):
         assert z["tokens"]==3 and z["verified_gpu_rows"]==7*81 and z["represented_member_rows"]==7*39366 and z["windows"]==2
         cp=d/"batch"/z["checkpoint"]
         call("parallel-generation-plan",src,identity,cp,16,artifact_dir,*limits,0,2)
+        shutil.copyfile(src,artifact_dir/"block-source.tokens")
+        shutil.copyfile(cp,artifact_dir/"block-model.x369")
         e=call("parallel-eval",src,identity,cp,0,*limits)[0]
         assert e["trit_loss"]==z["trit_loss"]
         # Ordinary source projection remains the correctness reference.
