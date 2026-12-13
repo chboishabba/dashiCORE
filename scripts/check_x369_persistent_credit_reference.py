@@ -118,4 +118,38 @@ def run():
     assert sum(len(r) for r in b.values())==3 and score(list(b.items()),(-1,))==4096
     print('projected windows',windows,'complete member loss comparisons',checks,'max retained rows',max_rows)
     print('winner reversal',losses,'repeated windows',4096,'retained rows',3)
-if __name__=='__main__':run()
+# Structural scopes of radix-local-v1 for actual 2048-address width.
+# This is a topology audit, not a row-count or hardware measurement.
+def radix_scope(width,steps,alias):
+    n=6*width+1;route=6*width;next_id=n;fs=[];traces=[];history=[None]*width
+    def fresh():
+        nonlocal next_id
+        v=next_id;next_id+=1;traces.append(v);return v
+    def factor(*xs):fs.append(set(x for x in xs if x is not None))
+    for _ in range(steps):
+        r=route if alias else fresh()
+        if not alias:factor(r,route)
+        active=fresh();factor(r,active);factor(active)
+        for i in range(width):
+            a,b,c,d,e,g=range(6*i,6*i+6)
+            cx,ch,y,t,oy,nh,out=[fresh() for _ in range(7)]
+            factor(r,cx);factor(r,history[i],ch);factor(a,b,cx,y);factor(c,d,ch,y,t)
+            factor(r,y,oy);factor(r,t,history[i],nh);factor(e,g,nh,out);factor(out)
+            history[i]=nh
+    todo=set(traces);peak=0
+    while todo:
+        def s(i):return set.union(*(p for p in fs if i in p))
+        v=min(todo,key=lambda i:(len(s(i)),i));u=s(v);peak=max(peak,len(u))
+        fs=[p for p in fs if v not in p];fs.append(u-{v});todo.remove(v)
+    return peak,max(map(len,fs),default=0),len(traces)
+
+def check_radix_scope():
+    assert radix_scope(7,2,False)==(45,43,102)
+    assert radix_scope(7,2,True)==(9,7,100)
+    for width in (1,3,7):
+        for steps in (1,2,4):
+            assert radix_scope(width,steps,True)[0]<=9
+    print('2048-address two-step scope: 45 -> 9; retained scope: 43 -> 7')
+
+if __name__=='__main__':
+    run();check_radix_scope()
