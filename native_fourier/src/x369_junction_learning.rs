@@ -230,7 +230,7 @@ fn join(a:Factor,c:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
 }
 // Shared separator elimination. A strict subset of variables may be
 // eliminated, retaining the remaining coefficient relation unchanged.
-fn eliminate(mut factors:Vec<Factor>,mut todo:BTreeSet<usize>,work:&mut Work,b:Budget)
+fn eliminate(mut factors:Vec<Factor>,mut todo:BTreeSet<usize>,work:&mut Work,b:Budget,retain_choices:bool)
     ->Result<Option<(Vec<Factor>,Vec<Choice>)>,&'static str>{
     let mut choices=Vec::new();
     while !todo.is_empty(){
@@ -260,13 +260,13 @@ fn eliminate(mut factors:Vec<Factor>,mut todo:BTreeSet<usize>,work:&mut Work,b:B
                 match rows.get_mut(&key){
                     Some(p) if p.loss==q.loss=>p.count=p.count.zip(q.count).and_then(|(a,b)|a.checked_add(b)),
                     Some(p) if p.loss<q.loss=>(),
-                    Some(p)=>{*p=q;arg.insert(key,a);},
-                    None=>{work.store(1,b)?;rows.insert(key.clone(),q);arg.insert(key,a);}
+                    Some(p)=>{*p=q;if retain_choices{arg.insert(key,a);}},
+                    None=>{work.store(1,b)?;if retain_choices{arg.insert(key.clone(),a);}rows.insert(key,q);}
                 }
             }
             if rows.is_empty(){return Ok(None);}
             factors.push(Factor{scope:scope.clone(),rows});
-            choices.push(Choice{variable:v,scope,arg});
+            if retain_choices{choices.push(Choice{variable:v,scope,arg});}
         }
 
     Ok(Some((factors,choices)))
@@ -410,7 +410,7 @@ impl Junction{
         let mut choices=Vec::new();
         for (_, (todo,factors)) in components{
 
-        let Some((factors,local_choices))=eliminate(factors,todo,&mut work,b)? else{return Ok(None);};
+        let Some((factors,local_choices))=eliminate(factors,todo,&mut work,b,true)? else{return Ok(None);};
         choices.extend(local_choices);
             constant.extend(factors);
         }
@@ -526,7 +526,7 @@ impl CreditBank{
             if f.rows.is_empty(){return Ok(None);}factors.push(f);
         }
         let todo=(n..n+j.variables).collect::<BTreeSet<_>>();
-        let Some((factors,_))=eliminate(factors,todo,work,b)? else{return Ok(None);};
+        let Some((factors,_))=eliminate(factors,todo,work,b,false)? else{return Ok(None);};
         if factors.iter().any(|f|f.scope.iter().any(|&i|i>=n)||
             f.rows.values().any(|s|s.count!=Some(1))){
             return Err("credit projection lacks unique local trace certificate");
@@ -578,7 +578,7 @@ impl CreditBank{
                 factors.push(Factor{scope:vec![i],rows:(-1i8..=1).map(|t|(vec![t],Score::one())).collect()});
             }
         }
-        let Some((factors,choices))=eliminate(factors,(0..n).collect(),work,b)? else{return Ok(None);};
+        let Some((factors,choices))=eliminate(factors,(0..n).collect(),work,b,true)? else{return Ok(None);};
         let mut score=Score::one();
         for f in factors{
             if !f.scope.is_empty(){return Err("credit uneliminated coefficient");}
