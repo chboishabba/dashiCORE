@@ -1,0 +1,59 @@
+"""Native functional gate: actual binary, checkpoint resume, heldout, generation.
+A tiny finite control, NOT language corpus quality or physical device acceptance.
+"""
+import json
+from itertools import product
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+T=(-1,0,1)
+def bal(x):return (x+1)%3-1
+def oracle(rows):
+    losses=[]
+    for a,b,c,d,r,e,f in product(T,repeat=7):
+        if not r:continue
+        loss=0
+        for row in rows:
+            h=0
+            for x,y in zip(row,row[1:]):
+                x=x-1;y=y-1
+                v=bal(a+b*r*x)
+                h=bal(r*bal(c*r*h+d*v))
+                z=bal(e+f*h)
+                loss+=z!=y
+        losses.append(loss)
+    return min(losses),losses.count(min(losses))
+def run(binary):
+    identity="1"*64
+    limits=["4000000","200000000","16"]
+    rows=[[0,1],[0,2],[1,2],[2,1]]
+    expected,count=oracle(rows)
+    with tempfile.TemporaryDirectory() as t:
+        d=Path(t);tokens=d/"train.tokens"
+        tokens.write_text("X369TOKENS1 3 4\n"+"".join("2 "+" ".join(map(str,row))+"\n" for row in rows))
+        def call(*args):
+            q=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,timeout=25,check=True)
+            return [json.loads(s) for s in q.stdout.splitlines()]
+        full=call("train",tokens,identity,d/"full",4,*limits,"-")
+        first=call("train",tokens,identity,d/"first",2,*limits,"-")
+        resume=d/"first"/first[-1]["checkpoint"]
+        rest=call("train",tokens,identity,d/"rest",2,*limits,resume)
+        final=d/"full"/full[-1]["checkpoint"];resumed=d/"rest"/rest[-1]["checkpoint"]
+        assert final.read_bytes()==resumed.read_bytes(),"resume changed retained evidence"
+        assert full[-1]["trit_loss"]==rest[-1]["trit_loss"]==expected
+        ev=call("eval",tokens,identity,final,2,*limits)[0]
+        assert ev["tokens"]==4 and ev["trit_loss"]==expected and ev["invalid"]==0
+        held=d/"heldout.tokens";held.write_text("X369TOKENS1 3 1\n3 2 0 1\n")
+        h=call("eval",held,identity,final,2,*limits)[0]
+        assert h["tokens"]==2
+        before=final.read_bytes()
+        g=call("generate",identity,3,final,5,*limits,0)[0]
+        assert len(g["generated"])==5 and not g["invalid_readout_stop"]
+        assert all(0<=i<3 for i in g["generated"])
+        assert final.read_bytes()==before
+        q=subprocess.run([str(binary),"eval",str(tokens),"2"*64,str(final),"2",*limits],
+            capture_output=True,timeout=10)
+        assert q.returncode!=0,"wrong training identity accepted"
+        print("native train/resume/eval/generate",expected,"oracle optimum models",count)
+if __name__=="__main__":run(Path(sys.argv[1]).resolve())
