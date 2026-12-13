@@ -297,3 +297,4 @@ pub mod x369_junction_learning;
 pub mod x369_resident_plan;
 pub mod x369_constituent;
 pub mod x369_task;
+pub mod x369_credit_batch;
