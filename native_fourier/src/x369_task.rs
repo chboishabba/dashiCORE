@@ -182,7 +182,7 @@ fn block(b:&Basis)->Block{
     Block{arity:b.variables.len(),basis:b.terms.clone(),equations:Vec::new()}
 }
 fn fresh(j:&mut Junction)->Result<Atom,&'static str>{
-    if j.variables>=4096{return Err("task acquisition trace budget");}
+    if j.variables>=65536{return Err("task construction trace budget");}
     let a=Atom::Var(j.variables);j.variables+=1;Ok(a)
 }
 fn application(j:&mut Junction,owner:usize,inputs:Vec<Atom>)->Result<Atom,&'static str>{
@@ -231,6 +231,58 @@ fn sym_features(m:&FeatureMap,x:&[Atom],h:&[Vec<Atom>],ys:Option<&[Vec<Atom>]>,
         }
     }).collect()).collect()
 }
+/// Retain precisely the causal predecessors of all task labels, including
+/// operational refusal guards. Every omitted output has a single total
+/// producer at a later position than its operands. Given the original
+/// coefficient assignment it can be uniquely reconstructed. Keep ALL
+/// original learned owner shapes and structural constant anchors, so free
+/// coefficients and model multiplicity are never discarded.
+fn retain_consumer_cone(mut j:Junction,learned:usize)->Result<Junction,&'static str>{
+    let mut parents=vec![None;j.variables];
+    for (owner,b) in j.blocks.iter().enumerate(){
+        for (index,e) in b.equations.iter().enumerate(){
+            match e.output{
+                Atom::Const(_) if owner>=learned&&e.inputs.iter().all(|a|matches!(a,Atom::Const(_)))=>(),
+                Atom::Var(i) if i<j.variables&&parents[i].is_none()&&
+                    e.inputs.iter().all(|a|match a{Atom::Const(_)=>true,Atom::Var(k)=>*k<i})=>{
+                    parents[i]=Some((owner,index));
+                },
+                _=>return Err("task cone requires unique total causal producers"),
+            }
+        }
+    }
+    if parents.iter().any(Option::is_none){return Err("task cone missing producer");}
+    let mut required=vec![false;j.variables];
+    for l in &j.labels{for &(_,a) in &l.terms{
+        if let Atom::Var(i)=a{*required.get_mut(i).ok_or("task cone label")?=true;}
+    }}
+    for i in (0..j.variables).rev(){
+        if required[i]{
+            let (owner,index)=parents[i].unwrap();
+            for &a in &j.blocks[owner].equations[index].inputs{
+                if let Atom::Var(k)=a{required[k]=true;}
+            }
+        }
+    }
+    let mut count=0;let mut map=vec![None;j.variables];
+    for (i,&live) in required.iter().enumerate(){
+        if live{map[i]=Some(count);count+=1;}
+    }
+    if count>4096{return Err("task demanded trace budget");}
+    let remap=|a:Atom|->Result<Atom,&'static str>{match a{
+        Atom::Const(_)=>Ok(a),Atom::Var(i)=>Ok(Atom::Var(map[i].ok_or("unretained task predecessor")?))
+    }};
+    for b in &mut j.blocks{
+        b.equations.retain(|e|match e.output{Atom::Const(_)=>true,Atom::Var(i)=>required[i]});
+        for e in &mut b.equations{
+            e.output=remap(e.output)?;
+            for a in &mut e.inputs{*a=remap(*a)?;}
+        }
+    }
+    for l in &mut j.labels{for (_,a) in &mut l.terms{*a=remap(*a)?;}}
+    j.variables=count;Ok(j)
+}
+
 impl TaskArchitecture{
     /// Shape-only original learned owners, with no episode or label.
     /// Used on restore/generation before any coefficient is interpreted.
@@ -266,11 +318,14 @@ impl TaskArchitecture{
             steps:ep.tokens.iter().map(|&(input,target)|Ok((self.input_codes.encode(input)?,target)))
                 .collect::<Result<Vec<_>,&'static str>>()?
         })).collect::<Result<Vec<_>,&'static str>>()?;
-        self.unroll_fields_with_penalty(&framed,penalty)
+        self.unroll_fields_inner(&framed,penalty,false)
     }
     /// Same unknown router, F/T and readout owners as the token path.
     /// Only the input boundary differs. Input and output widths may differ.
     pub fn unroll_fields_with_penalty(&self,episodes:&[FieldEpisode],penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
+        self.unroll_fields_inner(episodes,penalty,true)
+    }
+    fn unroll_fields_inner(&self,episodes:&[FieldEpisode],penalty:Option<u64>,demand:bool)->Result<TaskAcquisition,&'static str>{
         let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
         if episodes.is_empty()||episodes.len()>4096{return Err("task acquisition scope");}
         let mut j=self.credit_shape()?;
@@ -314,6 +369,7 @@ impl TaskArchitecture{
                 h=next;
             }
         }
+        if demand{j=retain_consumer_cone(j,learned_blocks)?;}
         j.validate()?;Ok(TaskAcquisition{junction:j,learned_blocks})
     }
     /// Lower the original optimal member into the actual task forward path.
@@ -730,6 +786,20 @@ mod tests{
         assert_eq!(m.evaluate_fields(&eps).unwrap().exact,2);
         assert_eq!(m.predict_field(&f(&[0,-1]),&a.reset_history().unwrap()).unwrap().token,Some(10));
         assert_eq!(m.predict_field(&f(&[0,1]),&a.reset_history().unwrap()).unwrap().token,Some(11));
+    }
+
+    #[test]
+    fn consumer_cone_keeps_original_coefficient_multiplicity(){
+        let a=corpus_architecture(3).unwrap();
+        let ep=FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![
+            (a.input_codes.encode(0).unwrap(),1),(a.input_codes.encode(1).unwrap(),2)]};
+        let full=a.unroll_fields_inner(std::slice::from_ref(&ep),Some(1),false).unwrap();
+        let small=a.unroll_fields_with_penalty(&[ep],Some(1)).unwrap();
+        assert!(small.junction.variables<full.junction.variables);
+        assert_eq!(small.learned_blocks,full.learned_blocks);
+        let b=Budget{cells:2000000,work:100000000,scope:16};
+        assert_eq!(small.junction.solve(b).unwrap().unwrap().optimum,
+                   full.junction.solve(b).unwrap().unwrap().optimum);
     }
 
 }
