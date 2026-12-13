@@ -36,6 +36,7 @@ def main():
               ROOT/"scripts/check_x369_persistent_credit_reference.py",
               ROOT/"scripts/check_x369_corpus_native.py",
               ROOT/"scripts/check_x369_parallel_reference.py",
+              ROOT/"scripts/check_x369_consumer_projection_reference.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
@@ -82,6 +83,7 @@ def main():
     step("reconciliation-reference",[sys.executable,ROOT/"scripts/check_x369_reconciliation_reference.py"])
     step("persistent-credit-reference",[sys.executable,ROOT/"scripts/check_x369_persistent_credit_reference.py"])
     step("parallel-frame-reference",[sys.executable,ROOT/"scripts/check_x369_parallel_reference.py"])
+    step("consumer-projection-reference",[sys.executable,ROOT/"scripts/check_x369_consumer_projection_reference.py"])
     binary=out/"rust"/"release"/"x369_corpus"
     step("native-corpus-functional",[sys.executable,ROOT/"scripts/check_x369_corpus_native.py",binary])
     receipt["corpus_binary_sha256"]=digest(binary)
