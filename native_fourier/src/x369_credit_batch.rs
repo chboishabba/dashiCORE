@@ -105,6 +105,20 @@ impl BatchCredit{
         }
         self.transitions as u32-hits
     }
+    /// Loss tables are linear in disjoint source evidence. This is a
+    /// bounded arithmetic primitive, not source provenance or an optimum
+    /// certificate. Callers verify each range and the terminal prefix.
+    pub fn add_verified_range(prior:&[u32],delta:&[u32],start:usize,windows:usize)->Result<Vec<u32>,&'static str>{
+        if prior.is_empty()||prior.len()!=delta.len()||prior.len()%CLASSES!=0||
+            windows==0||start.checked_add(windows).filter(|&n|n<=1_000_000).is_none(){
+            return Err("credit range extent");
+        }
+        let a=(2*start) as u32;let b=(2*windows) as u32;
+        prior.iter().zip(delta).map(|(&x,&y)|{
+            if x>a||y>b{return Err("credit range loss bound");}
+            x.checked_add(y).ok_or("credit range loss overflow")
+        }).collect()
+    }
     pub fn class_reference(&self)->Vec<u32>{
         (0..self.digits).flat_map(|i|(0..CLASSES).map(move |q|self.class_loss(i,q))).collect()
     }
@@ -236,6 +250,22 @@ impl BatchCredit{
 mod tests{
     use super::*;
     use crate::x369_task::{FieldEpisode,SupportAxis,SUPPORT_AXES};
+    #[test]
+    fn disjoint_gpu_class_credit_is_additive(){
+        let rows=vec![vec![0,2047,1],vec![17,19],vec![33,2,7],vec![2047,0],vec![1,4,81]];
+        let all=BatchCredit::from_rows(2048,384,&rows).unwrap();
+        for cut in 1..rows.len(){
+            let left=BatchCredit::from_rows(2048,384,&rows[..cut]).unwrap();
+            let right=BatchCredit::from_rows(2048,384,&rows[cut..]).unwrap();
+            let a=left.class_reference();let b=right.class_reference();
+            assert_eq!(BatchCredit::add_verified_range(&a,&b,cut,rows.len()-cut).unwrap(),all.class_reference());
+            let mut bad=b.clone();bad[0]=(2*(rows.len()-cut)+1) as u32;
+            assert!(BatchCredit::add_verified_range(&a,&bad,cut,rows.len()-cut).is_err());
+        }
+        assert!(BatchCredit::add_verified_range(&[0;CLASSES],&[0;CLASSES],0,0).is_err());
+        assert!(BatchCredit::add_verified_range(&[1;CLASSES],&[0;CLASSES],0,1).is_err());
+        assert!(BatchCredit::add_verified_range(&[0;CLASSES],&[0;CLASSES],1_000_000,1).is_err());
+    }
     #[test]
     fn x369_batch_matches_original_every_member_scalar(){
         let chart=ParallelChart::new(3,66).unwrap();let a=chart.transported_architecture(3).unwrap();

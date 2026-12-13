@@ -267,13 +267,13 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
 // The actual ablated V2 source is a bounded exact histogram of the
 // causal lexical transitions. No evidence-present or longer episode
 // can silently enter this specialized receiver.
-fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{
-    if !c.transported||windows==0||windows>c.rows.len(){
-        return fail("credit batch requires transported source prefix");
+fn batch_range(c:&ParallelCorpus,start:usize,end:usize)->R<BatchCredit>{
+    if !c.transported||start>=end||end>c.rows.len(){
+        return fail("credit batch requires admitted disjoint transported source range");
     }
     let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
-    let mut rows=Vec::with_capacity(windows);
-    for row in &c.rows[..windows]{
+    let mut rows=Vec::with_capacity(end-start);
+    for row in &c.rows[start..end]{
         if row.is_empty()||row.len()>2||row.iter().any(|s|s.axes.iter().any(|a|*a!=zero)){
             return fail("credit batch requires one/two-step all-missing support");
         }
@@ -282,13 +282,44 @@ fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{
     }
     Ok(BatchCredit::from_rows(c.vocab,c.width,&rows)?)
 }
+fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{batch_range(c,0,windows)}
+
+fn read_credit_table(path:&Path,n:usize)->R<Vec<u32>>{
+    let mut raw=Vec::new();
+    fs::File::open(path)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
+    if raw.len()!=4*n{return fail("GPU credit table byte extent");}
+    Ok(raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect())
+}
+
+// Verify the new GPU table on the actual new range, not the old prefix.
+// The prior table is a sealed caller-owned intermediate. Full original
+// prefix parity and witness replay remain mandatory in batch_commit.
+fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
+                    delta:&Path,out:&Path)->R<()>{
+    let h=batch_range(c,start,end)?;
+    let n=h.digits*CLASSES;
+    let losses=read_credit_table(delta,n)?;
+    h.verify_classes(&losses)?;
+    let prior=if start==0{
+        if previous!="-"{return fail("empty prefix must have no prior table");}
+        vec![0;n]
+    }else{
+        if previous=="-"{return fail("prior cumulative table required");}
+        read_credit_table(Path::new(previous),n)?
+    };
+    let cumulative=BatchCredit::add_verified_range(&prior,&losses,start,h.windows)?;
+    let mut dst=fs::OpenOptions::new().write(true).create_new(true).open(out)?;
+    for v in cumulative{dst.write_all(&v.to_le_bytes())?;}
+    dst.sync_all()?;
+    println!("{{\"start\":{},\"end\":{},\"new_windows\":{},\"new_transitions\":{},\"verified_gpu_rows\":{},\"terminal_prefix_parity_pending\":true}}",
+        start,end,h.windows,h.transitions,n);
+    Ok(())
+}
 fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget)->R<()>{
     let start=std::time::Instant::now();
     let h=batch_prefix(c,windows)?;
     let n=h.digits*CLASSES;
-    let mut raw=Vec::new();fs::File::open(table)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
-    if raw.len()!=4*n{return fail("GPU credit table byte extent");}
-    let losses=raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
+    let losses=read_credit_table(table,n)?;
     let s=h.quotient_optimum(&losses,b)?;
     let bank=h.quotient_bank(&losses,b)?;
     let verified_ns=start.elapsed().as_nanos();
@@ -480,6 +511,14 @@ fn run()->R<()>{
             fs::write(dir.join("oracle.json"),oracle)?;
             Ok(())
         },
+        Some("parallel-credit-range-plan") if args.len()==4=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            println!("{}",batch_range(&c,args[2].parse()?,args[3].parse()?)?.json());Ok(())
+        },
+        Some("parallel-credit-merge-range") if args.len()==7=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            batch_merge_range(&c,args[2].parse()?,args[3].parse()?,&args[4],Path::new(&args[5]),Path::new(&args[6]))
+        },
         Some("parallel-credit-plan") if args.len()==3=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             println!("{}",batch_prefix(&c,args[2].parse()?)?.json());Ok(())
@@ -579,7 +618,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
