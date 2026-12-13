@@ -1,0 +1,31 @@
+support frame patterns 243 canonical states 9 refused 234
+causal graphs 300 all-member loss comparisons 8100
+panel 72 steps 1 constructed 441 demanded 51
+panel 72 steps 2 constructed 882 demanded 102
+panel 72 steps 4 constructed 1764 demanded 204
+panel 72 steps 8 constructed 3528 demanded 408
+panel 72 steps 16 constructed 7056 demanded 816
+panel 192 steps 1 constructed 1161 demanded 51
+panel 192 steps 2 constructed 2322 demanded 102
+panel 192 steps 4 constructed 4644 demanded 204
+panel 192 steps 8 constructed 9288 demanded 408
+panel 192 steps 16 constructed 18576 demanded 816
+panel 384 steps 1 constructed 2313 demanded 51
+panel 384 steps 2 constructed 4626 demanded 102
+panel 384 steps 4 constructed 9252 demanded 204
+panel 384 steps 8 constructed 18504 demanded 408
+panel 384 steps 16 constructed 37008 demanded 816
+same-token two-support contexts 2 original coefficient members 13122 exact fitting members 648
+scalar feedback checks 4374
+pulse period 66 1 66
+pulse period 72 7 72
+pulse period 192 7 192
+pulse period 384 7 384
+history reach 1 7 7
+history reach 2 14 14
+history reach 4 28 28
+history reach 8 56 56
+history reach 10 70 65
+history reach 16 112 65
+history reach 32 224 65
+history reach 55 384 65

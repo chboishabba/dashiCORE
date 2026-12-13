@@ -1,0 +1,337 @@
+{
+  "schema": "x369.host-preflight.v1",
+  "status": "PASS_HOST_PREFLIGHT_ONLY",
+  "gpu_executed": false,
+  "device_created": false,
+  "steps": [
+    {
+      "name": "rust-tests",
+      "argv": [
+        "cargo",
+        "test",
+        "--offline",
+        "--manifest-path",
+        "/home/c/Documents/code/dashiCORE_23ea994e/native_fourier/Cargo.toml",
+        "--target-dir",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust",
+        "--lib",
+        "x369"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "rust-release",
+      "argv": [
+        "cargo",
+        "build",
+        "--release",
+        "--offline",
+        "--manifest-path",
+        "/home/c/Documents/code/dashiCORE_23ea994e/native_fourier/Cargo.toml",
+        "--target-dir",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "native-sign-zero-boundary",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_sign_zero_native.py",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust/release/x369_sign_zero"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "conditional-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_conditional_learning_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "junction-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_junction_learning_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "constituent-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_constituent_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "bidi-credit-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_bidi_credit_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "reconciliation-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_reconciliation_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "persistent-credit-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_persistent_credit_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "parallel-frame-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_parallel_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "consumer-projection-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_consumer_projection_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "native-corpus-functional",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_corpus_native.py",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust/release/x369_corpus"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "credit-batch-functional",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_credit_batch.py",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust/release/x369_corpus",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/generation-control"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "generation-packet-functional",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_generation_packet.py",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/generation-control"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "ranked-block-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_ranked_block_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "block-section-functional",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_block_section.py",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust/release/x369_corpus",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/generation-control"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "learned-dispatch-packet",
+      "argv": [
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/rust/release/x369_constituent_packet",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "host-packet-admission",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_23ea994e/scripts/check_x369_packet_host.py",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/dispatch.json"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "shader-build",
+      "argv": [
+        "/usr/bin/python",
+        "-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;d=Path(sys.argv[1]);code,receipt=build('x369_ternary_selected_ports','u32',cache=d/'shader-cache');(d/'x369_selected_ports.spv').write_bytes(code);(d/'shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e",
+        "/home/c/Documents/code/dashiCORE_23ea994e"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "shader-validation",
+      "argv": [
+        "spirv-val",
+        "--target-env",
+        "vulkan1.0",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/x369_selected_ports.spv"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "credit-shader-build",
+      "argv": [
+        "/usr/bin/python",
+        "-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;d=Path(sys.argv[1]);code,receipt=build('x369_ternary_credit_batch','u32',cache=d/'shader-cache');(d/'x369_credit_batch.spv').write_bytes(code);(d/'credit-shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e",
+        "/home/c/Documents/code/dashiCORE_23ea994e"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "credit-shader-validation",
+      "argv": [
+        "spirv-val",
+        "--target-env",
+        "vulkan1.0",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/x369_credit_batch.spv"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "generation-shader-build",
+      "argv": [
+        "/usr/bin/python",
+        "-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;d=Path(sys.argv[1]);code,receipt=build('x369_ternary_generation','u32',cache=d/'shader-cache');(d/'x369_generation.spv').write_bytes(code);(d/'generation-shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e",
+        "/home/c/Documents/code/dashiCORE_23ea994e"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "generation-shader-validation",
+      "argv": [
+        "spirv-val",
+        "--target-env",
+        "vulkan1.0",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/x369_generation.spv"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "block-shader-build",
+      "argv": [
+        "/usr/bin/python",
+        "-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;d=Path(sys.argv[1]);code,receipt=build('x369_ternary_block_section','u32',cache=d/'shader-cache');(d/'x369_block_section.spv').write_bytes(code);(d/'block-shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e",
+        "/home/c/Documents/code/dashiCORE_23ea994e"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "block-shader-validation",
+      "argv": [
+        "spirv-val",
+        "--target-env",
+        "vulkan1.0",
+        "/var/tmp/dashiCORE_host_acceptance_23ea994e/x369_block_section.spv"
+      ],
+      "status": "PASS"
+    }
+  ],
+  "owners": {
+    "native_fourier/src/audio.rs": "f8a036ecd4f921ab26a0ae328b69d7808d45ead402c31b541f6f83706d5f978b",
+    "native_fourier/src/audio_bounds.rs": "78e95e25288ce6d63c8b5cd7085d7e0aaa3b0d4d06f4845cb43b62efdd73337b",
+    "native_fourier/src/audio_chord_rank.rs": "99e453393ca9f88df36812305bebe65f81d5189df36a4ab37ff00785fd97de91",
+    "native_fourier/src/audio_context.rs": "bddde319430cc0f0a996a9312374bd9518199823531dcd2b2301b34e0e4cb92b",
+    "native_fourier/src/audio_phase369.rs": "97f56c302602d1f99dc5dd4da8ad33c9c28160c1c9383ac490ab6fff91a13585",
+    "native_fourier/src/audio_real_fft.rs": "d540f2659fde4c19ead2f20337043bad4f76b65e56f82cd722c6bd2c78268900",
+    "native_fourier/src/audio_reference.rs": "8825f6da8c6d1b74b8db67365c69deb45d887f132e326f3d80b21def5b63f10d",
+    "native_fourier/src/audio_stream.rs": "4f0018667948323aa857707ec6635b55359d6e2a163b630627dbea076341fa78",
+    "native_fourier/src/bin/audio_chords.rs": "559d277252ba31a2c850ea71e575f419ac9617c06731ade5b4cefa6f28ba0b2a",
+    "native_fourier/src/bin/audio_projected.rs": "0d8c860f0c663e294c1f7ba5e65e58d789ee020d7aafb124dced5b772da6eaef",
+    "native_fourier/src/bin/heisenberg_plan.rs": "55e22c952c1873286bba275d05b8480877f7bb2a7247df52e23975db4e0a09bf",
+    "native_fourier/src/bin/x369_constituent_packet.rs": "10918907c5d0ea8e47dae41231068b99555a76a38a8db4e8c21ce0c00ff62fa3",
+    "native_fourier/src/bin/x369_corpus.rs": "86482dd05f62e5aa22496c29aa30a736480b893d91b0cca3a5fd2e6b45e7ff08",
+    "native_fourier/src/bin/x369_sign_zero.rs": "f528ea2d05979482d9d045744697a721dbeef0698a518a84081fab7797e8c219",
+    "native_fourier/src/cyclotomic.rs": "b7d65c8ffcea72ce20c3321176481354429f1c668b1614e7007de6f38fb82dc5",
+    "native_fourier/src/e8_smith.rs": "b80d3b34b7996d049b08d41a354b7ab82e372c180ae5c6fa2381c33f5be378ee",
+    "native_fourier/src/heisenberg.rs": "60203719820597e7e6075c911beaedc56413b9f3dc3ecae54ae3273f53077c2d",
+    "native_fourier/src/heisenberg_real.rs": "3ccc1eeea38509d09ef4a40ab4ab3304b4c4ef1b5bda8b256e17b83d5520b12b",
+    "native_fourier/src/heisenberg_sparse.rs": "308563d70b84ff2e6eb697163bb7e19a71f5842d8b53711f5d0742100d36d4c9",
+    "native_fourier/src/lib.rs": "469546d050c7bfc33e2c6cc4df2c04474d770d6a70c60d52b39f952efe2a3a91",
+    "native_fourier/src/main.rs": "24291c0d86c954090f64d0305dda7a02cabde40a42caf541d79a9142e62603cd",
+    "native_fourier/src/packed.rs": "df71e39d7701ab768b20195fdae5bd7d1bbd4662bc9078ec2692720b07ffa31f",
+    "native_fourier/src/reference.rs": "1ee62e2deee0af1c4124997e90b0c45d02342117ed03880559b9ebd13152ff26",
+    "native_fourier/src/selected_bounds.rs": "1569491a75a6bf2f682bdcbd48eb1f00c17c4e38bc951915a5af32658be1e029",
+    "native_fourier/src/x369.rs": "7e42d33fbb57eda3e80960f3aba8088e239c5d0483b6ffba5ae642b4a5918e36",
+    "native_fourier/src/x369_block_section.rs": "42d8f5ac8d080b08984d29e53c9cd0e4ff96c9fcd8d302c8f1f26572e5ce3eb2",
+    "native_fourier/src/x369_conditional_learning.rs": "b821becfa3fca42a1c257d8eaa6c7fbc07d69653a67f10e4de545b3fcd6f1e4f",
+    "native_fourier/src/x369_constituent.rs": "ebbdbf1594e0473d42422f244b9b6efddaff1b88fc6d24a9a85040728f8c0270",
+    "native_fourier/src/x369_credit_batch.rs": "42e51e43a914f4d516cdb85e70052637779d3b91d589ab7d47bc55f796a40d64",
+    "native_fourier/src/x369_endpoint_learning.rs": "8756e75baeb16cf5505d5597fcf55e3df132c04ccf5a7fea3586e910fe79b0ad",
+    "native_fourier/src/x369_float_address.rs": "497b9a8771b4741021e66b574e0acd1471bef0317ac1b30c8f43035b5dd7cff9",
+    "native_fourier/src/x369_junction_learning.rs": "51aa453064609da0d38eb3e3a2208f721dd1b74eb54ec599882489936dd0ad40",
+    "native_fourier/src/x369_learning.rs": "15a2a0181a0d2f2286c35e7170b4a55f4845c1e38b9284d667211e31255043ef",
+    "native_fourier/src/x369_resident_plan.rs": "f6a072ef9da00b863ec93402dd93fea1b4fec69e08bb72ba355d3100bc06aa07",
+    "native_fourier/src/x369_task.rs": "c4eb06391aadbbf6285977cc9613ebfeca0bf98b93e0e02ef424557bf3288510",
+    "native_fourier/Cargo.toml": "d2ad1005d916e429467c1b734b3fc6d102ae993bb33729f610cb9fe6b6e8b73c",
+    "scripts/check_x369_junction_learning_reference.py": "d091c7c24ee9c08ab995aa6d84bc5a9dab1f469bfb01befbaaba2f135c96d263",
+    "scripts/check_x369_conditional_learning_reference.py": "47f6e75736ace745344ea7a97e0622e249864660062734a9b48c7931b5cb061e",
+    "scripts/check_x369_constituent_reference.py": "c7d52818abd717e6499d72ae76c1cea25ee33ab28c6dae786001f97306f7eaa3",
+    "scripts/check_x369_packet_host.py": "7ed07599c77dcbbecef71037a1c9e656badd3c35dd2cccb677fb5b1dd6f42df2",
+    "scripts/check_x369_sign_zero_native.py": "90dd0d05892194d6fc32f4ace49fb7a771edb6c2896b0dfe11e49b16762a60b3",
+    "scripts/check_x369_bidi_credit_reference.py": "6d36322b8f85cdc0592d4aa14b14ae6a668320b0d677821f7a4285b64a199273",
+    "scripts/check_x369_reconciliation_reference.py": "b7f327f010f7fc750aa3aca7d75616781f96afd1b627ede3c0077234b4b7bdc8",
+    "scripts/check_x369_persistent_credit_reference.py": "f4cc7a9476b248657a638b55eb560e564b480afbe960ee309b6230f3feba22b0",
+    "scripts/check_x369_corpus_native.py": "397f88061c70c563445e232a51a6b0971cde10f7df325dabbb5a6f4cceac0fbc",
+    "scripts/check_x369_parallel_reference.py": "b7b7ae80dc45008ade6d6c562030314fba88a852a578ee83b647e79f7ec6cf31",
+    "scripts/check_x369_consumer_projection_reference.py": "ce5f2b9f0fc6e2a1084ac289049c2f9508493d762bb062100ead2cba8cbbca54",
+    "scripts/check_x369_credit_batch.py": "c6961d156e3ee2da9feb6cd4adbbe925c3c043b4ca2cf25a0bb9c56f93589454",
+    "scripts/check_x369_generation_packet.py": "969195fe765ab1eb0a2c43504474a4a3c62c8c03d21e73086151e0ca0ed13d10",
+    "scripts/check_x369_block_section.py": "1c5bc11f7539d955a26e399aa16f8e3464662fa7dac79d4a079d800616ebb978",
+    "scripts/check_x369_ranked_block_reference.py": "957bee2d4661f765daa4d1f60bec702afa28c7be8d67e67db5258b965ff67036",
+    "gpu_dashi_x369_packet.py": "d3b531ce960aafe0142d20367fad72d7a5cfb116cfb009bdcc5f832492023c5a",
+    "gpu_dashi_x369_resident.py": "2e397b1ee406920ce15dff24c629bdd85d40c9a6df3f5b5b9c8303907dbd11d0",
+    "gpu_dashi_fourier_resident.py": "28c29d9dea0e00e37548aaa21ccbe9e855324856be737821e119b0be066d8c8e",
+    "gpu_dashi_shader_build.py": "b20a13c94949b37a421d257544c20629fbadea9107d1b22c20847b275ab0833b",
+    "gpu_dashi_prefix_receipts.py": "0aac3f3281fd2d58254f0b74b6832b1572a8831bbf43ee0d7b8d0006f31721cf",
+    "gpu_dashi_resident_generation.py": "247deda48c95abfb6a3d6609f0142141d2018272ba6d4683238d17c2944f5c5f",
+    "gpu_vulkan_dispatcher.py": "93dbbfb830a2ce6931c6f3b5a89213f2a90b1ea26e730c4bff9767b41a627ac0",
+    "gpu_shaders/x369_ternary_selected_ports.comp": "3a00da3ead48a31dd81eb1e68e2cd52d83ef2161c96711395d63c3ad7e9ca175",
+    "gpu_shaders/x369_ternary_credit_batch.comp": "1bda8de0fb579a0a649f4afb9892a955d523b38038cf908236569515a14cb915",
+    "gpu_shaders/x369_ternary_block_section.comp": "b713e0306881c966f9f595c41b670bb8a37f6fac2376217559fe4db4fd1c1b86",
+    "check_dashi_native_build.py": "b2664223bca6692a7c252c622d428d8cb6c86926a9a0318fb75b9f40a68ea5fd",
+    "scripts/check_x369_forward_run_gate.py": "ed6f65e519b1aefa4ee813e028f81dfa3975f6a3f293525539153f861c43d4c8"
+  },
+  "missing_tools": [],
+  "physical_retirement_certified": false,
+  "gpu_run_admitted": false,
+  "corpus_binary_sha256": "a06589b180463a1477fe4aaad56ad9bca0e2922cdf7cbb1b68472c9e20069f66",
+  "parallel_corpus_functional": true,
+  "dispatch_sha256": "5c80d1762979338b877cef0076e73280778781403ba758b4b751362537e91143",
+  "oracle_sha256": "cc9d53207fcc052b8f563961093ae841462503badb9793a5e3e67b95d130053a",
+  "shader_receipt_sha256": "89ca766c52476ca541eb1a5161efee18c121dd792e158e93e273e76e75939984",
+  "credit_spv_sha256": "9b53374781c33f840a5fbf99fa32bf06b2afb3fcf3cd68132441d4d807b4ef24",
+  "credit_shader_receipt_sha256": "248641b70311cea27c2d03474e1061a66413b02b9695323659f4b24775be847c",
+  "generation_spv_sha256": "f2ad8ab15a39c77fa970621b6ccebb556a74cf73970c306736c24f5f19f5528e",
+  "generation_shader_receipt_sha256": "4e00ddd57143a267f3ca79fb63808ae756f5588fd5f2538b4dd61725590374b5",
+  "block_spv_sha256": "fb788433ed796077b58a81fc0c9213c65c7b2f8f9feaacd0751b1312ed2c9987",
+  "block_shader_receipt_sha256": "087dc1da63ca308150be5b98e44129e035ad879823eb6bc0730dd4a8d57ac5ed",
+  "spv_sha256": "b6cb5eb6bf57ca72a20759f7ecefcb9089d5be70f7451ff978990e2828481835"
+}

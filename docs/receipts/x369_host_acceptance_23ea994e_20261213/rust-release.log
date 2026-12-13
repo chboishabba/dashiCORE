@@ -1,0 +1,37 @@
+   Compiling dashi-native-fourier v0.1.0 (/home/c/Documents/code/dashiCORE_23ea994e/native_fourier)
+warning: function `bal` is never used
+ --> src/x369_endpoint_learning.rs:9:4
+  |
+9 | fn bal(x:i8)->i8{(x+1).rem_euclid(3)-1}
+  |    ^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable `E` should have a snake case name
+  --> src/x369_credit_batch.rs:74:13
+   |
+74 |         let E=bal(e+f*r*u*a);let V=bal(f*u*b);
+   |             ^ help: convert the identifier to snake case: `e`
+   |
+   = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `V` should have a snake case name
+  --> src/x369_credit_batch.rs:74:34
+   |
+74 |         let E=bal(e+f*r*u*a);let V=bal(f*u*b);
+   |                                  ^ help: convert the identifier to snake case (notice the capitalization): `v`
+
+warning: variable `J` should have a snake case name
+  --> src/x369_credit_batch.rs:75:13
+   |
+75 |         let J=bal(E+f*t*r*uu*aa);let K=bal(f*t*uu*bb);
+   |             ^ help: convert the identifier to snake case: `j`
+
+warning: variable `K` should have a snake case name
+  --> src/x369_credit_batch.rs:75:38
+   |
+75 |         let J=bal(E+f*t*r*uu*aa);let K=bal(f*t*uu*bb);
+   |                                      ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: `dashi-native-fourier` (lib) generated 5 warnings
+    Finished `release` profile [optimized] target(s) in 8.18s
