@@ -199,6 +199,69 @@ pub fn discover(source:&Junction,per_trial:Budget,attach_work:usize,max_trials:u
     Ok(Some(Discovery{fabric,solution,trials,accepted,reserved_work,reserved_cells}))
 }
 
+/// On this finite retained optimal family, test a requested internal seam.
+/// A matching witness is not automatically a theorem: demand every
+/// minimizer agree, not just one selected representative.
+#[derive(Debug)]
+pub enum SeamCheck{Forced{loss:u64},Separated{difference:i8,witness:Solution},Empty}
+pub fn check_seam(j:&Junction,left:Atom,right:Atom,b:Budget)->Result<SeamCheck,&'static str>{
+    let part=Budget{cells:b.cells/3,work:b.work/3,scope:b.scope};
+    let Some(base)=j.solve(part)? else{return Ok(SeamCheck::Empty);};
+    for difference in [-1,1]{
+        let mut test=j.clone();
+        test.labels.push(Label{terms:vec![(1,left),(-1,right)],target:difference,penalty:None});
+        if let Some(witness)=test.solve(part)?{
+            if witness.optimum.loss<base.optimum.loss{return Err("seam restriction improved optimum");}
+            if witness.optimum.loss==base.optimum.loss{return Ok(SeamCheck::Separated{difference,witness});}
+        }
+    }
+    Ok(SeamCheck::Forced{loss:base.optimum.loss})
+}
+
+/// Sparse typed constituent address registry. Matches are on admitted
+/// identities only; no equality of arbitrary functions is assumed.
+/// Rank/depth refinement is separate from the function universe level.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Tower{Triadic,Nonary}
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub struct Address{pub tower:Tower,pub level:u32,pub rank:usize,pub blocks:Vec<Vec<u8>>}
+impl Address{
+    pub fn refine(&self,child:Vec<u8>)->Result<Self,&'static str>{
+        if self.rank==0||child.len()!=self.rank||child.iter().any(|&x|x>2)||self.blocks.len()>=4096{
+            return Err("recursive address block");
+        }
+        let mut out=self.clone();out.blocks.push(child);Ok(out)
+    }
+    pub fn coarsen(&self)->Option<Self>{let mut out=self.clone();out.blocks.pop()?;Some(out)}
+    fn valid(&self)->bool{self.rank>0&&self.rank<=64&&self.blocks.len()<=4096&&
+        self.blocks.iter().all(|b|b.len()==self.rank&&b.iter().all(|&x|x<=2))}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ConstituentId{pub address:Address,pub local:usize}
+/// A demanded higher-level predicate section over already admitted
+/// lower-level constituent identities. Missing entries refuse, rather
+/// than materialize or silently zero-fill an entire function universe.
+#[derive(Default)]
+pub struct DemandSection{writes:BTreeMap<Address,BTreeMap<Address,u8>>}
+impl DemandSection{
+    pub fn write(&mut self,owner:Address,operand:Address,digit:u8)->Result<(),&'static str>{
+        let radix=match owner.tower{Tower::Triadic=>3,Tower::Nonary=>9};
+        if !owner.valid()||!operand.valid()||owner.tower!=operand.tower||
+            operand.level.checked_add(1)!=Some(owner.level)||digit>=radix{
+            return Err("demand section universe/operand mismatch");
+        }
+        let w=self.writes.entry(owner).or_default();
+        if let Some(&v)=w.get(&operand){
+            if v!=digit{return Err("conflicting constituent observation");}
+        }else{w.insert(operand,digit);}
+        Ok(())
+    }
+    pub fn resolve(&self,owner:&Address,operand:&Address)->Option<u8>{
+        self.writes.get(owner)?.get(operand).copied()
+    }
+    pub fn entries(&self)->usize{self.writes.values().map(|w|w.len()).sum()}
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -239,4 +302,30 @@ mod tests{
         assert_eq!(e.trace,vec![1,1,0,0]);
         assert_eq!(e.coefficients[0][0],e.coefficients[1][1]);
     }
+    #[test]
+    fn seam_witness_is_not_global_compatibility(){
+        let blocks=(0..3).map(|i|Block{arity:0,basis:vec![vec![]],
+            equations:vec![Equation{inputs:vec![],output:Atom::Var(i)}]}).collect();
+        let eq=|a,b,y|Label{terms:vec![(1,Atom::Var(a)),(-1,Atom::Var(b))],target:y,penalty:None};
+        let mut j=Junction{variables:3,blocks,labels:vec![eq(0,1,0)]};
+        assert!(matches!(check_seam(&j,Atom::Var(0),Atom::Var(1),B).unwrap(),SeamCheck::Forced{..}));
+        assert!(matches!(check_seam(&j,Atom::Var(1),Atom::Var(2),B).unwrap(),SeamCheck::Separated{..}));
+        j.labels.push(eq(1,2,0));
+        assert!(j.solve(B).unwrap().is_some());
+        j.labels.push(eq(0,2,1));assert!(j.solve(B).unwrap().is_none());
+        for i in 0..3{let mut p=j.clone();p.labels.remove(i);assert!(p.solve(B).unwrap().is_some());}
+    }
+    #[test]
+    fn recursive_address_and_higher_universe_demand(){
+        let root=Address{tower:Tower::Nonary,level:2,rank:2,blocks:vec![]};
+        let operand=root.refine(vec![0,2]).unwrap();
+        assert_eq!(operand.coarsen(),Some(root.clone()));
+        let owner=Address{level:3,..root.clone()};
+        let mut d=DemandSection::default();
+        d.write(owner.clone(),operand.clone(),8).unwrap();
+        assert_eq!(d.resolve(&owner,&operand),Some(8));assert_eq!(d.resolve(&owner,&root),None);
+        assert!(d.write(owner.clone(),operand.clone(),7).is_err());
+        assert!(d.write(owner,Address{level:1,..root},1).is_err());assert_eq!(d.entries(),1);
+    }
+
 }
