@@ -802,4 +802,28 @@ mod tests{
                    full.junction.solve(b).unwrap().unwrap().optimum);
     }
 
+    #[test]
+    fn wide_parallel_panel_acquires_only_demanded_credit(){
+        use crate::x369_junction_learning::CreditBank;
+        let chart=ParallelChart::new(2048,384).unwrap();
+        let a=chart.architecture(2048).unwrap();
+        let mut axes=[SupportAxis{present:true,positive:true,negative:false,
+            authenticated:true};SUPPORT_AXES];
+        let first=chart.frame(&a,41,&axes).unwrap();
+        axes[0].negative=true;
+        let second=chart.frame(&a,322,&axes).unwrap();
+        let ep=FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![(first.clone(),322),(second,41)]};
+        let q=a.unroll_fields_with_penalty(&[ep],Some(1)).unwrap();
+        assert_eq!(q.junction.variables,102);
+        let one=FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![(first,322)]};
+        let q=a.unroll_fields_with_penalty(std::slice::from_ref(&one),Some(1)).unwrap();
+        assert_eq!(q.junction.variables,51);
+        let mut bank=CreditBank::new(&q.junction,q.learned_blocks).unwrap();
+        let s=bank.observe(&q.junction,q.learned_blocks,Budget{
+            cells:4000000,work:200000000,scope:16}).unwrap().unwrap();
+        let model=a.lower_member(&s.coefficients,s.optimum,s.work).unwrap();
+        assert_eq!(s.optimum.loss,0);
+        assert_eq!(model.evaluate_fields(&[one]).unwrap().exact,1);
+    }
+
 }
