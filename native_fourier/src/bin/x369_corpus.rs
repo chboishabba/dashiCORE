@@ -3,7 +3,7 @@
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
-use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS};
+use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
@@ -284,14 +284,14 @@ fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{
 fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget)->R<()>{
     let start=std::time::Instant::now();
     let h=batch_prefix(c,windows)?;
-    let n=h.digits*MEMBERS;
+    let n=h.digits*CLASSES;
     let mut raw=Vec::new();fs::File::open(table)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
     if raw.len()!=4*n{return fail("GPU credit table byte extent");}
     let losses=raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
-    let bank=h.verified_bank(&losses,b)?;
+    let s=h.quotient_optimum(&losses,b)?;
+    let bank=h.quotient_bank(&losses,b)?;
     let verified_ns=start.elapsed().as_nanos();
     let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.transported_architecture(c.vocab)?;
-    let s=bank.optimum(b)?.ok_or("GPU table has no compatible member")?;
     if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
     let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
     let mut total=TokenMetrics::default();
@@ -305,8 +305,8 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
     fs::create_dir_all(dir)?;
     let arch=format!("parallel-panel-v2-w{}",c.width);
     let dst=save_arch(dir,id,c.vocab,&arch,&bank)?;
-    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
-        windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,s.work.peak_scope,
+    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
+        windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,h.digits*MEMBERS,s.work.peak_scope,
         verified_ns,start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
     Ok(())
 }
