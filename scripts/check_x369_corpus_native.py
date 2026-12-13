@@ -106,5 +106,25 @@ def parallel(binary):
         e=call("parallel-eval",moved,identity,m,0,*limits)[0]
         assert e["exact"]==2 and e["invalid"]==0
         print("parallel field training / resume / intervention / width identity PASS")
+def transported_two_step(binary):
+    # Original 2048-vocabulary, 384-wide, two-transition ablated panel.
+    # Both input addresses have every radix digit nonzero. This exercises
+    # the maximal lexical support rather than the earlier scalar control.
+    identity="4"*64;limits=["10000000","1000000000","24"]
+    with tempfile.TemporaryDirectory() as t:
+        d=Path(t);data=d/"wide.tokens"
+        row=[2,0,2,*([0]*65),2,0,*([0]*65)]
+        data.write_text("X369PARALLEL2 2048 384 1\n"+" ".join(map(str,row))+"\n")
+        def call(*args):
+            q=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,timeout=45,check=True)
+            return [json.loads(s) for s in q.stdout.splitlines()]
+        s=call("parallel-train",data,identity,d/"run",1,*limits,"-")[0]
+        assert s["windows"]==1 and s["trit_loss"]==0
+        assert s["computational_width"]==384 and s["charged_cells"]<=10000000
+        assert s["peak_scope"]<=10
+        m=d/"run"/s["checkpoint"]
+        e=call("parallel-eval",data,identity,m,0,*limits)[0]
+        assert e["tokens"]==2 and e["exact"]==2 and e["invalid"]==0
+        print("wide two-step transported all-missing credit PASS",s)
 if __name__=="__main__":
-    binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary)
+    binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary);transported_two_step(binary)
