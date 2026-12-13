@@ -1326,4 +1326,33 @@ mod tests{
         assert_eq!(one.optimum(B).unwrap().unwrap().optimum.count,Some(729));
     }
 
+    #[test]
+    fn consumer_projection_preserves_every_member_including_free_zero_terms(){
+        // Two contexts share the actual polynomial owner, with the
+        // second support operand identically zero in the first window.
+        let make=|support:i8,target:i8|Junction{
+            variables:3,
+            blocks:vec![
+                Block{arity:2,basis:vec![vec![],vec![0],vec![1],vec![0,1]],
+                    equations:vec![Equation{inputs:vec![Atom::Const(-1),Atom::Const(support)],output:Atom::Var(0)},
+                        Equation{inputs:vec![Atom::Const(1),Atom::Const(support)],output:Atom::Var(1)}]},
+                Block{arity:1,basis:vec![vec![0]],equations:vec![Equation{inputs:vec![Atom::Var(1)],output:Atom::Var(2)}]},
+            ],
+            labels:vec![Label{terms:vec![(1,Atom::Var(0))],target:1,penalty:Some(2)},
+                Label{terms:vec![(1,Atom::Var(2)),(-1,Atom::Var(0))],target,penalty:None}]};
+        let q=make(0,0);let mut old=CreditBank::new(&q,2).unwrap();let mut new=old.clone();
+        for q in [q,make(1,0),make(-1,0)]{
+            let s=old.observe(&q,2,B).unwrap().unwrap();
+            let t=new.observe_consumers(&q,2,B).unwrap().unwrap();
+            assert_eq!(s.optimum,t.optimum);
+            for k in 0..243{
+                let v=digits(k,5);let member=vec![v[..4].to_vec(),v[4..].to_vec()];
+                assert_eq!(old.score_member(&member).unwrap(),new.score_member(&member).unwrap());
+            }
+        }
+        let before=new.snapshot();
+        assert!(new.observe_consumers(&make(0,0),2,Budget{cells:1,..B}).is_err());
+        assert_eq!(new.snapshot(),before);
+    }
+
 }
