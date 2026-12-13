@@ -39,7 +39,7 @@ def table(p):
         result.append(loss)
     return np.stack(result).astype("<u4")
 
-def main(binary):
+def main(binary,artifact_dir):
     identity="9"*64;limits=["10000000","1000000000","24"]
     def call(*args):
         q=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,check=True,timeout=45)
@@ -60,6 +60,7 @@ def main(binary):
         z=call("parallel-credit-commit",src,identity,2,f,d/"batch",*limits)[0]
         assert z["tokens"]==3 and z["verified_gpu_rows"]==7*39366 and z["windows"]==2
         cp=d/"batch"/z["checkpoint"]
+        call("parallel-generation-plan",src,identity,cp,16,artifact_dir,*limits,0,2)
         e=call("parallel-eval",src,identity,cp,0,*limits)[0]
         assert e["trit_loss"]==z["trit_loss"]
         # Ordinary source projection remains the correctness reference.
@@ -70,4 +71,4 @@ def main(binary):
             str(d/"refused"),*limits],capture_output=True,timeout=45)
         assert q.returncode!=0 and not (d/"refused").exists()
         print("384-wide cumulative consumer table, original training optimum, corrupt-row refusal PASS")
-if __name__=="__main__":main(Path(sys.argv[1]).resolve())
+if __name__=="__main__":main(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve())
