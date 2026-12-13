@@ -137,4 +137,4 @@ def validate_block_packet(p):
     bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
     h=np.zeros((1,2),dtype=np.uint32)
     return bank,h,[(np.asarray(data,dtype=np.uint32),np.zeros(1,dtype=np.int32),
-        (blocks,digits,length,(blocks*digits+63)//64))]
+        (blocks,digits,length,digits*((blocks+63)//64)))]
