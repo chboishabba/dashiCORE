@@ -5,7 +5,7 @@
 //! Contextual positions are references, NOT parameter or mutable-state owners.
 //! This is a finite registered quotient and greedy discovery, not an
 //! extensional equality decision for the tetrational carrier.
-use crate::x369_junction_learning::{Atom,Block,Budget,Equation,Junction,Label,Score,Solution,Work};
+use crate::x369_junction_learning::{Atom,Block,Budget,Equation,Junction,Label,Solution};
 use std::collections::{BTreeMap,BTreeSet};
 
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -173,14 +173,20 @@ pub fn discover(source:&Junction,per_trial:Budget,attach_work:usize,max_trials:u
     let (mut fabric,_)=Fabric::independent(source,attach_work)?;
     let Some(mut solution)=fabric.junction.solve(per_trial)? else{return Ok(None);};
     let (mut trials,mut accepted)=(0usize,0usize);
+    // Group by the complete declared input/basis signature before proposing
+    // matches. Bound candidate construction, including unsuccessful scans.
+    let mut groups=BTreeMap::<(usize,Vec<Vec<usize>>),Vec<usize>>::new();
+    for (i,b) in source.blocks.iter().enumerate(){
+        groups.entry((b.arity,b.basis.clone())).or_default().push(i);
+    }
     let mut proposals=Vec::new();
-    for i in 0..source.blocks.len(){
-        for j in 0..i{
-            if proposals.len()>=max_trials{break;}
-            let (a,b)=(&source.blocks[i],&source.blocks[j]);
-            if a.arity==b.arity&&a.basis==b.basis{proposals.push((i,j));}
+    'groups: for members in groups.values(){
+        for (n,&i) in members.iter().enumerate(){
+            for &j in &members[..n]{
+                if proposals.len()>=max_trials{break 'groups;}
+                proposals.push((i,j));
+            }
         }
-        if proposals.len()>=max_trials{break;}
     }
     for (i,j) in proposals{
         let a=fabric.attachments[i].owner;let b=fabric.attachments[j].owner;
@@ -326,6 +332,38 @@ mod tests{
         assert_eq!(d.resolve(&owner,&operand),Some(8));assert_eq!(d.resolve(&owner,&root),None);
         assert!(d.write(owner.clone(),operand.clone(),7).is_err());
         assert!(d.write(owner,Address{level:1,..root},1).is_err());assert_eq!(d.entries(),1);
+    }
+
+    #[test]
+    fn contextual_comparison_transfer_and_native_descriptor_sharing(){
+        use crate::x369::{Variable,Field,Decision,DevicePorts,execute_selected};
+        use crate::x369_junction_learning::{Network,Expert,Basis,Episode,Step,Readout};
+        let f=Basis{variables:vec![Variable::Input(0),Variable::Gather{input:0,map:vec![1,0]}],
+            terms:vec![vec![0],vec![1]]};
+        let t=Basis{variables:vec![Variable::Input(2)],terms:vec![vec![0]]};
+        let n=Network{width:2,experts:vec![Expert{f:f.clone(),t:t.clone()},Expert{f,t}]};
+        let train=vec![
+            Episode{steps:vec![Step{x:vec![1,0],selected:vec![0]}],
+                labels:vec![Readout{terms:vec![(1,0,0)],target:1,penalty:None},
+                    Readout{terms:vec![(1,0,1)],target:-1,penalty:None}]},
+            Episode{steps:vec![Step{x:vec![0,1],selected:vec![1]}],
+                labels:vec![Readout{terms:vec![(1,1,0)],target:-1,penalty:None},
+                    Readout{terms:vec![(1,1,1)],target:1,penalty:None}]}
+        ];
+        let j=n.unroll(&train).unwrap();
+        let d=discover(&j,B,100000,32).unwrap().unwrap();
+        assert_eq!(d.fabric.junction.blocks.len(),2);
+        assert_eq!(d.fabric.capacity().generators,3);
+        let p=n.lower(&d.fabric.expand(&d.solution).unwrap()).unwrap();
+        let bank=DevicePorts::lower(2,&p).unwrap();
+        assert_eq!(bank.descriptors[0],bank.descriptors[2]);
+        let history=[Field::constant(2,0).unwrap(),Field::constant(2,1).unwrap()];
+        for a in -1i8..=1{for b in -1i8..=1{
+            let x=Field::from_trits(&[a,b]).unwrap();
+            let r=execute_selected(&x,&history,&p,&Decision{ids:vec![0,1],signs:vec![1,1]}).unwrap();
+            let y=Field::from_trits(&[(a-b+1).rem_euclid(3)-1,(b-a+1).rem_euclid(3)-1]).unwrap();
+            assert_eq!(r.unweighted,vec![y.clone(),y]);
+        }}
     }
 
 }
