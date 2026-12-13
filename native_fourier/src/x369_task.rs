@@ -103,14 +103,20 @@ impl TaskModel{
     /// CPU forward path. A failed route/readout never mutates caller state.
     pub fn predict(&self,token:u32,h:&[Field])->Result<TaskPrediction,&'static str>{
         let x=self.input_codes.encode(token)?;
-        if h.len()!=self.ports.len()||h.iter().any(|f|f.width()!=x.width()){
+        self.predict_field(&x,h)
+    }
+    /// Explicit input boundary for independently supplied, checked
+    /// lexical/relational frames. The source adapter owns their provenance.
+    /// This shares the actual forward path; no label enters prediction.
+    pub fn predict_field(&self,x:&Field,h:&[Field])->Result<TaskPrediction,&'static str>{
+        if x.width()!=self.input_codes.width||h.len()!=self.ports.len()||h.iter().any(|f|f.width()!=x.width()){
             return Err("task contextual history interface");
         }
-        let r=features(&self.route_features,&self.router,&x,h,&[],&[])?;
+        let r=features(&self.route_features,&self.router,x,h,&[],&[])?;
         let route=self.router.run(&r.iter().collect::<Vec<_>>())?;
         let decision=route_decision(&route,self.ports.len())?;
-        let out=execute_selected(&x,h,&self.ports,&decision)?;
-        let r=features(&self.readout_features,&self.readout,&x,&out.next_history,
+        let out=execute_selected(x,h,&self.ports,&decision)?;
+        let r=features(&self.readout_features,&self.readout,x,&out.next_history,
             &decision.ids,&out.unweighted)?;
         let readout=self.readout.run(&r.iter().collect::<Vec<_>>())?;
         let token=match self.output_codes.decode(&readout){
@@ -139,6 +145,14 @@ pub struct TokenEpisode{
     /// Teacher-forced input addresses and observed output addresses.
     /// No route, orientation, hidden-state or intermediate port target.
     pub tokens:Vec<(u32,u32)>,
+}
+/// A source-owned causal input frame plus an external output label.
+/// A frame is a packed trit field, never a score or a token embedding
+/// magnitude. Provenance/temporal admission is outside this algebra.
+#[derive(Clone)]
+pub struct FieldEpisode{
+    pub initial:Vec<Field>,
+    pub steps:Vec<(Field,u32)>,
 }
 pub struct TaskArchitecture{
     pub network:Network,
@@ -243,6 +257,20 @@ impl TaskArchitecture{
     /// selected-output guards remain hard. Loss is metadata, never an
     /// activation or coefficient. A wrong codeword is not a token label.
     pub fn unroll_tokens_with_penalty(&self,episodes:&[TokenEpisode],penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
+        if episodes.is_empty()||episodes.len()>4096{return Err("task acquisition scope");}
+        if episodes.iter().any(|ep|ep.tokens.is_empty()||ep.tokens.len()>4096){
+            return Err("task episode scope");
+        }
+        let framed=episodes.iter().map(|ep|Ok(FieldEpisode{
+            initial:ep.initial.clone(),
+            steps:ep.tokens.iter().map(|&(input,target)|Ok((self.input_codes.encode(input)?,target)))
+                .collect::<Result<Vec<_>,&'static str>>()?
+        })).collect::<Result<Vec<_>,&'static str>>()?;
+        self.unroll_fields_with_penalty(&framed,penalty)
+    }
+    /// Same unknown router, F/T and readout owners as the token path.
+    /// Only the input boundary differs. Input and output widths may differ.
+    pub fn unroll_fields_with_penalty(&self,episodes:&[FieldEpisode],penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
         let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
         if episodes.is_empty()||episodes.len()>4096{return Err("task acquisition scope");}
         let mut j=self.credit_shape()?;
@@ -256,10 +284,11 @@ impl TaskArchitecture{
         let support=fixed(&mut j,1,vec![vec![0,0]],&[1]);
         for ep in episodes{
             if ep.initial.len()!=n||ep.initial.iter().any(|f|f.width()!=w)||
-                ep.tokens.is_empty()||ep.tokens.len()>4096{return Err("task episode scope");}
+                ep.steps.is_empty()||ep.steps.len()>4096{return Err("task episode scope");}
             let mut h=ep.initial.iter().map(|f|f.trits().into_iter().map(Atom::Const).collect::<Vec<_>>()).collect::<Vec<_>>();
-            for &(input,target) in &ep.tokens{
-                let x=self.input_codes.encode(input)?.trits().into_iter().map(Atom::Const).collect::<Vec<_>>();
+            for (input,target) in &ep.steps{
+                if input.width()!=w{return Err("task explicit frame width");}
+                let x=input.trits().into_iter().map(Atom::Const).collect::<Vec<_>>();
                 let features=sym_features(&self.route_features,&x,&h,None,&[],&mut j,support)?;
                 let r=apply_basis(&mut j,route_start,&self.router,&features,n)?;
                 let mut active=Atom::Const(0);
@@ -278,7 +307,7 @@ impl TaskArchitecture{
                 }
                 let feats=sym_features(&self.readout_features,&x,&next,Some(&outputs),&r,&mut j,support)?;
                 let out=apply_basis(&mut j,readout_start,&self.readout,&feats,o)?;
-                let target=self.output_codes.encode(target)?.trits();
+                let target=self.output_codes.encode(*target)?.trits();
                 for (a,y) in out.into_iter().zip(target){
                     label(&mut j,a,y)?;j.labels.last_mut().unwrap().penalty=penalty;
                 }
@@ -405,6 +434,21 @@ impl TaskModel{
                 let y=self.output_codes.encode(target)?;
                 m.tokens+=1;m.exact+=if p.token==Some(target){1}else{0};
                 m.invalid+=if p.token.is_none(){1}else{0};
+                m.trit_loss+=p.readout.trits().iter().zip(y.trits()).filter(|(a,b)|**a!=*b).count() as u64;
+                h=p.next_history;
+            }
+        }
+        Ok(m)
+    }
+    pub fn evaluate_fields(&self,episodes:&[FieldEpisode])->Result<TokenMetrics,&'static str>{
+        let mut m=TokenMetrics::default();
+        for ep in episodes{
+            let mut h=ep.initial.clone();
+            for (input,target) in &ep.steps{
+                let p=self.predict_field(input,&h)?;
+                let y=self.output_codes.encode(*target)?;
+                m.tokens+=1;m.exact+=(p.token==Some(*target)) as u64;
+                m.invalid+=p.token.is_none() as u64;
                 m.trit_loss+=p.readout.trits().iter().zip(y.trits()).filter(|(a,b)|**a!=*b).count() as u64;
                 h=p.next_history;
             }
