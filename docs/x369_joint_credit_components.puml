@@ -9,6 +9,8 @@ rectangle "dashiCORE native Rust" {
   component "Task acquisition\nUnknown route, F, T, readout" as Task
   component "Canonical constituent fabric\nSeparate contextual histories" as Fabric
   component "Junction contraction\nTrace / coefficient / anchored charts" as Solver
+  component "Retained credit bank\nCoefficient loss factors; no old traces" as Credit
+  component "Native corpus runner\nTrain / checkpoint / resume" as Run
   component "TaskModel\nChecked packed trit programs" as Model
 }
 rectangle "Existing GPU ownership" {
@@ -16,12 +18,17 @@ rectangle "Existing GPU ownership" {
   component "Leech gfx803 supervision\nPCI identity, passive observation" as Lease
   component "Resident selected F/T\nExplicit schedule today" as Resident
 }
-Source --> Codes : tokens and endpoint labels
+Source --> Codes : admitted original token windows
 Codes --> Task
 Task --> Fabric : candidate attachments
 Fabric --> Solver : compatible relations
 Task --> Solver : original independent family
+Solver --> Credit : project each reset window
+Credit --> Solver : exact retained relation
+Credit --> Run : exclusive checkpoints
+Run --> Credit : restore without replay
 Solver --> Model : witnessed representative
+Run --> Model : evaluate / generate
 Model ..> Resident : dynamic route/readout unpaid
 Preflight --> Lease : accepted host receipt required
 Lease --> Resident : bounded diagnostic only
