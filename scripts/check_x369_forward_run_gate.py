@@ -20,6 +20,7 @@ def digest(path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--cpu-only", action="store_true", help="native learning acceptance; never GPU admission")
     a = p.parse_args()
     out = a.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -32,6 +33,8 @@ def main():
               ROOT/"scripts/check_x369_sign_zero_native.py",
               ROOT/"scripts/check_x369_bidi_credit_reference.py",
               ROOT/"scripts/check_x369_reconciliation_reference.py",
+              ROOT/"scripts/check_x369_persistent_credit_reference.py",
+              ROOT/"scripts/check_x369_corpus_native.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
@@ -61,7 +64,8 @@ def main():
         row["status"]="PASS"
         save()
     save()
-    missing = [x for x in ("cargo","rustc","glslc","spirv-val") if shutil.which(x) is None]
+    required_tools=("cargo","rustc") if a.cpu_only else ("cargo","rustc","glslc","spirv-val")
+    missing = [x for x in required_tools if shutil.which(x) is None]
     if missing:
         receipt.update(status="BLOCKED_TOOLCHAIN",missing_tools=missing)
         save()
@@ -75,6 +79,14 @@ def main():
     step("constituent-reference",[sys.executable,ROOT/"scripts/check_x369_constituent_reference.py"])
     step("bidi-credit-reference",[sys.executable,ROOT/"scripts/check_x369_bidi_credit_reference.py"])
     step("reconciliation-reference",[sys.executable,ROOT/"scripts/check_x369_reconciliation_reference.py"])
+    step("persistent-credit-reference",[sys.executable,ROOT/"scripts/check_x369_persistent_credit_reference.py"])
+    binary=out/"rust"/"release"/"x369_corpus"
+    step("native-corpus-functional",[sys.executable,ROOT/"scripts/check_x369_corpus_native.py",binary])
+    receipt["corpus_binary_sha256"]=digest(binary)
+    if a.cpu_only:
+        if any(digest(ROOT/x)!=h for x,h in hashes.items()):
+            receipt["status"]="SOURCE_CHANGED";save();return 3
+        receipt["status"]="PASS_NATIVE_CPU_ONLY";save();return 0
     step("learned-dispatch-packet",[out/"rust"/"release"/"x369_constituent_packet",out])
     step("host-packet-admission",[sys.executable,ROOT/"scripts/check_x369_packet_host.py",out/"dispatch.json"])
     receipt["dispatch_sha256"]=digest(out/"dispatch.json")
