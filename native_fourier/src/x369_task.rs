@@ -211,6 +211,24 @@ fn sym_features(m:&FeatureMap,x:&[Atom],h:&[Vec<Atom>],ys:Option<&[Vec<Atom>]>,
     }).collect()).collect()
 }
 impl TaskArchitecture{
+    /// Shape-only original learned owners, with no episode or label.
+    /// Used on restore/generation before any coefficient is interpreted.
+    pub fn credit_shape(&self)->Result<Junction,&'static str>{
+        self.network.check()?;
+        let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
+        if self.input_codes.width!=w||o>2048||2*w*n+n+o+4>4096{
+            return Err("task acquisition scope");
+        }
+        check_basis(&self.router,&self.route_features,n)?;
+        check_basis(&self.readout,&self.readout_features,o)?;
+        let mut j=Junction{variables:0,blocks:Vec::new(),labels:Vec::new()};
+        for e in &self.network.experts{
+            for b in [&e.f,&e.t]{for _ in 0..w{j.blocks.push(block(b));}}
+        }
+        for _ in 0..n{j.blocks.push(block(&self.router));}
+        for _ in 0..o{j.blocks.push(block(&self.readout));}
+        j.validate()?;Ok(j)
+    }
     pub fn unroll_tokens(&self,episodes:&[TokenEpisode])->Result<TaskAcquisition,&'static str>{
         self.unroll_tokens_with_penalty(episodes,None)
     }
@@ -218,20 +236,10 @@ impl TaskArchitecture{
     /// selected-output guards remain hard. Loss is metadata, never an
     /// activation or coefficient. A wrong codeword is not a token label.
     pub fn unroll_tokens_with_penalty(&self,episodes:&[TokenEpisode],penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
-        self.network.check()?;
         let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
-        if self.input_codes.width!=w||episodes.is_empty()||episodes.len()>4096||
-            o>2048||2*w*n+n+o+4>4096{return Err("task acquisition scope");}
-        check_basis(&self.router,&self.route_features,n)?;
-        check_basis(&self.readout,&self.readout_features,o)?;
-        let mut j=Junction{variables:0,blocks:Vec::new(),labels:Vec::new()};
-        for e in &self.network.experts{
-            for b in [&e.f,&e.t]{for _ in 0..w{j.blocks.push(block(b));}}
-        }
-        let route_start=j.blocks.len();
-        for _ in 0..n{j.blocks.push(block(&self.router));}
-        let readout_start=j.blocks.len();
-        for _ in 0..o{j.blocks.push(block(&self.readout));}
+        if episodes.is_empty()||episodes.len()>4096{return Err("task acquisition scope");}
+        let mut j=self.credit_shape()?;
+        let route_start=2*w*n;let readout_start=route_start+n;
         let learned_blocks=j.blocks.len();
         let mul=fixed(&mut j,2,vec![vec![0,1]],&[1]);
         // r*t+(1-r^2)*h, exact inactive preservation and oriented update.
