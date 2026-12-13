@@ -13,7 +13,7 @@ from gpu_dashi_prefix_receipts import Prefix
 from gpu_dashi_shader_build import build
 from gpu_vulkan_dispatcher import vk,_write_buffer,_read_buffer
 
-from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_generation_packet,validate_block_packet
+from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_generation_packet,validate_block_packet,validate_repair_packet
 
 class ResidentX369(ResidentFourier):
     """One bounded, externally admitted batch; immutable shared programs,
@@ -24,13 +24,14 @@ class ResidentX369(ResidentFourier):
         self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
-        self.table=self.credit or self.block
-        bank,h,steps=(validate_credit_packet if self.credit else validate_block_packet if self.block else validate_generation_packet if self.generation else validate_packet)(packet)
+        self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
+        self.table=self.credit or self.block or self.repair
+        bank,h,steps=(validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_generation_packet if self.generation else validate_packet)(packet)
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
         if type(diagnostic) is not bool or type(workspace_limit) is not int or not 0<workspace_limit<=256<<20:
             raise ValueError("X369 resident resource policy")
         handles.validate_owner()
-        code,self.shader_receipt=build("x369_ternary_credit_batch" if self.credit else "x369_ternary_block_section" if self.block else "x369_ternary_generation" if self.generation else "x369_ternary_selected_ports","u32")
+        code,self.shader_receipt=build("x369_ternary_credit_batch" if self.credit else "x369_ternary_block_repair" if self.repair else "x369_ternary_block_section" if self.block else "x369_ternary_generation" if self.generation else "x369_ternary_selected_ports","u32")
         if expected_shader_sha256 is not None and self.shader_receipt.get("binary_sha256")!=expected_shader_sha256:
             raise ValueError("runtime X369 shader differs from host preflight")
         self.h=handles;self.d=handles.device
