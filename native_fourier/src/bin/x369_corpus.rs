@@ -81,7 +81,7 @@ struct Evidence{counts:BTreeMap<u32,u64>,base_hits:u64,n:u64}
 impl Evidence{
     fn add(&mut self,y:u32,base:Option<u32>){
         *self.counts.entry(y).or_default()+=1;
-        self.base_hits+=u64::from(base==Some(y));self.n+=1;
+        self.base_hits+=(base==Some(y)) as u64;self.n+=1;
     }
     fn mode(&self)->Option<(u32,u64)>{
         self.counts.iter().map(|(&id,&n)|(id,n))
@@ -102,12 +102,12 @@ struct AuditMetrics{
 impl AuditMetrics{
     fn add(&mut self,y:u32,base:Option<u32>,majority:u32,bigram:u32,context:u32,
         repair:Option<u32>,seen:bool){
-        self.tokens+=1;self.native+=u64::from(base==Some(y));
-        self.majority+=u64::from(majority==y);self.bigram+=u64::from(bigram==y);
-        self.context+=u64::from(context==y);
-        self.repair+=u64::from(repair.or(base)==Some(y));
-        self.repaired+=u64::from(repair.is_some());self.seen_context+=u64::from(seen);
-        self.invalid+=u64::from(base.is_none());
+        self.tokens+=1;self.native+=(base==Some(y)) as u64;
+        self.majority+=(majority==y) as u64;self.bigram+=(bigram==y) as u64;
+        self.context+=(context==y) as u64;
+        self.repair+=(repair.or(base)==Some(y)) as u64;
+        self.repaired+=repair.is_some() as u64;self.seen_context+=seen as u64;
+        self.invalid+=base.is_none() as u64;
     }
     fn json(&self)->String{
         format!("{{\"tokens\":{},\"native_exact\":{},\"prefix_majority_exact\":{},\"bigram_exact\":{},\"two_token_backoff_exact\":{},\"repair_exact\":{},\"repair_applied\":{},\"seen_context\":{},\"native_invalid\":{}}}",
@@ -146,7 +146,7 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
         let mut overlap=0usize;
         for row in rows{
             let known=seen_windows.contains(row.as_slice());
-            overlap+=usize::from(known);let mut h=a.reset_history()?;
+            overlap+=known as usize;let mut h=a.reset_history()?;
             for (i,pair) in row.windows(2).enumerate(){
                 let (x,y)=(pair[0],pair[1]);let p=m.predict(x,&h)?;
                 let key=(if i==0{None}else{Some(row[i-1])},x);
