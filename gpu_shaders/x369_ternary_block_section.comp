@@ -1,35 +1,54 @@
 #version 450
-// Parallel block refinement: one invocation per block/digit.
-// A missing anchor is zero in metadata, not a learned neutral value.
-// All nine root pairs are transported through the actual learned local
-// reset-window law. Retain the complete feasible mask (no inverse).
+// Reverse anchor pull: transport each original root once per tile,
+// then intersect its position/value masks across 64 independent blocks.
+// Missing anchors never become learned neutral values. No inverse.
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Data { uint data[]; };
 layout(std430,binding=6) writeonly buffer Masks { uint masks[]; };
 layout(push_constant) uniform Params {uint blocks;uint digits;uint block_length;uint groups;} p;
+shared uint traces[576]; // nine roots x 64 positions
+shared uint support[192]; // 64 positions x three observed trits
 int bal(int x){return (x+13)%3-1;}
 void main(){
- uint i=gl_GlobalInvocationID.x;
- if(i>=p.blocks*p.digits)return;
- uint b=i/p.digits,d=i%p.digits;
+ uint lane=gl_LocalInvocationID.x;
+ uint d=gl_WorkGroupID.x%p.digits;
+ uint b=(gl_WorkGroupID.x/p.digits)*64u+lane;
  uint q=data[d]/3u;
  int v=int(q%3u)-1;q/=3u;
- int j=int(q%3u)-1;q/=3u;
- int k=int(q%3u)-1;
- uint scale=1u;for(uint a=0u;a<d;a++)scale*=3u;
- uint mask=0u;
- for(uint root=0u;root<9u;root++){
-  int x=int(root%3u)-1,z=int(root/3u)-1;
-  bool ok=true;
+ int j=int(q%3u)-1;
+ q/=3u;int k=int(q%3u)-1;
+ if(lane<9u){
+  int x=int(lane%3u)-1,z=int(lane/3u)-1;
   for(uint pos=0u;pos<p.block_length;pos++){
    int value;
    if(pos==0u)value=x;
    else if(pos==1u)value=z;
    else{value=bal(j+k*x+v*z);x=z;z=value;}
-   uint anchor=data[p.digits+b*p.block_length+pos];
-   if(anchor!=0u&&int(((anchor-1u)/scale)%3u)-1!=value){ok=false;break;}
+   traces[lane*64u+pos]=uint(value+1);
   }
-  if(ok)mask|=1u<<root;
  }
- masks[i]=mask;
+ barrier();
+ if(lane<p.block_length){
+  uint masks0=0u,masks1=0u,masks2=0u;
+  for(uint r=0u;r<9u;r++){
+   uint a=traces[r*64u+lane];
+   if(a==0u)masks0|=1u<<r;
+   else if(a==1u)masks1|=1u<<r;
+   else masks2|=1u<<r;
+  }
+  support[3u*lane]=masks0;
+  support[3u*lane+1u]=masks1;
+  support[3u*lane+2u]=masks2;
+ }
+ barrier();
+ // All lanes participate in both barriers, including the last partial tile.
+ if(b>=p.blocks)return;
+ uint scale=1u;for(uint a=0u;a<d;a++)scale*=3u;
+ uint mask=511u;
+ for(uint pos=0u;pos<p.block_length;pos++){
+  uint anchor=data[p.digits+b*p.block_length+pos];
+  if(anchor!=0u)mask&=support[3u*pos+((anchor-1u)/scale)%3u];
+  if(mask==0u)break;
+ }
+ masks[b*p.digits+d]=mask;
 }
