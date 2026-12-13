@@ -42,6 +42,7 @@ class ResidentX369(ResidentFourier):
         self._generation_receipt=handles.resident_generation.admit()
         self._ran=False;self._output_io=[];self._history_io=[];self.diagnostic=diagnostic
         self._bytes=0;self._allocation_count=0;self._limit=workspace_limit
+        self._upload_bytes=0;self._readback_bytes=0
         try:self._build_x369(code,bank,h,steps)
         except BaseException:
             self.close()
@@ -90,9 +91,11 @@ class ResidentX369(ResidentFourier):
         def upload(a):
             a=np.ascontiguousarray(a);buf,n,p=alloc(a.nbytes)
             io=self._alloc(n,True);_write_buffer(d,io[1],a);self._copy(cmd,io[0],buf[0],n)
+            self._upload_bytes+=n
             effects.append((p,"replace",0,n//4));return buf,n,p
         def snapshot(item,shape,where):
             buf,n,p=item;io=self._alloc(n,True);self._copy(cmd,buf[0],io[0],n)
+            self._readback_bytes+=n
             effects.append((p,"read",0,n//4));where.append((io,shape))
         H=upload(h);desc,gates,gather,lit=map(upload,bank)
         items=[]
@@ -148,5 +151,6 @@ class ResidentX369(ResidentFourier):
         h=[_read_buffer(self.d,io[1],shape,np.dtype("uint32")) for io,shape in self._history_io]
         return dict(outputs=y,histories=h,submit_to_fence_ms=submit_ms,
             wall_ms=(time.perf_counter()-start)*1000,submissions=1,fence_waits=1,
-            allocated_payload_bytes=self._bytes,diagnostic=self.diagnostic,
+            allocated_payload_bytes=self._bytes,host_upload_copy_bytes=self._upload_bytes,
+            host_readback_copy_bytes=self._readback_bytes,diagnostic=self.diagnostic,
             physical_retirement_certified=False)
