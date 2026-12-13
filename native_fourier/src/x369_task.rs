@@ -337,6 +337,7 @@ mod tests{
                    TokenEpisode{initial:initial.clone(),tokens:vec![(11,11)]}];
         let (_,s,m)=a.fit_tokens(&train,Budget{cells:1000000,work:100000000,scope:16}).unwrap().unwrap();
         assert_eq!(s.optimum.loss,0);
+        assert_eq!(s.optimum.count,Some(216));
         for (x,y) in [(10,10),(11,11)]{
             let out=m.step(x,&initial).unwrap();assert_eq!(out.token,y);
             // Nonzero endpoint from zero h0 forces expert 0 to participate.
