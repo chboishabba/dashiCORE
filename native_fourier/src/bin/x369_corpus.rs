@@ -237,8 +237,8 @@ fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,res
             return fail("parallel replay disagrees with accumulated credit");
         }
         let dst=save_arch(dir,id,c.vocab,&arch,&next)?;bank=next;
-        println!("{{\"windows\":{},\"total_windows\":{},\"trit_loss\":{},\"retained_rows\":{},\"retained_factors\":{},\"work\":{},\"peak_scope\":{},\"demanded_trace\":{},\"computational_width\":{},\"elapsed_ns\":{},\"checkpoint\":\"{}\"}}",
-            bank.windows(),c.rows.len(),s.optimum.loss,bank.rows(),bank.factors(),s.work.operations,
+        println!("{{\"windows\":{},\"total_windows\":{},\"trit_loss\":{},\"retained_rows\":{},\"retained_factors\":{},\"work\":{},\"charged_cells\":{},\"peak_scope\":{},\"demanded_trace\":{},\"computational_width\":{},\"elapsed_ns\":{},\"checkpoint\":\"{}\"}}",
+            bank.windows(),c.rows.len(),s.optimum.loss,bank.rows(),bank.factors(),s.work.operations,s.work.cells,
             s.work.peak_scope,q.junction.variables,c.width,now.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
         std::io::stdout().flush()?;
     }
