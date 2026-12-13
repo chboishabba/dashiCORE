@@ -83,6 +83,10 @@ pub struct TaskModel{
     pub readout:Program,pub readout_features:FeatureMap,
     pub input_codes:TokenCodebook,pub output_codes:TokenCodebook,
 }
+pub struct TaskPrediction{
+    pub route:Field,pub decision:Decision,pub readout:Field,
+    pub token:Option<u32>,pub next_history:Vec<Field>,pub selected:Vec<Field>,
+}
 pub struct TaskStep{
     pub route:Field,pub decision:Decision,pub readout:Field,
     pub token:u32,pub next_history:Vec<Field>,pub selected:Vec<Field>,
@@ -90,7 +94,7 @@ pub struct TaskStep{
 impl TaskModel{
     /// No CPU reference oracle is constructed. This is the actual native
     /// CPU forward path. A failed route/readout never mutates caller state.
-    pub fn step(&self,token:u32,h:&[Field])->Result<TaskStep,&'static str>{
+    pub fn predict(&self,token:u32,h:&[Field])->Result<TaskPrediction,&'static str>{
         let x=self.input_codes.encode(token)?;
         if h.len()!=self.ports.len()||h.iter().any(|f|f.width()!=x.width()){
             return Err("task contextual history interface");
@@ -102,8 +106,17 @@ impl TaskModel{
         let r=features(&self.readout_features,&self.readout,&x,&out.next_history,
             &decision.ids,&out.unweighted)?;
         let readout=self.readout.run(&r.iter().collect::<Vec<_>>())?;
-        let token=self.output_codes.decode(&readout)?;
-        Ok(TaskStep{route,decision,readout,token,next_history:out.next_history,selected:out.unweighted})
+        let token=match self.output_codes.decode(&readout){
+            Ok(t)=>Some(t),Err("unadmitted token codeword")=>None,Err(e)=>return Err(e)
+        };
+        Ok(TaskPrediction{route,decision,readout,token,next_history:out.next_history,selected:out.unweighted})
+    }
+    /// Free generation refuses unadmitted codewords. Teacher-forced
+    /// evaluation may count them as misses and continue on supplied inputs.
+    pub fn step(&self,token:u32,h:&[Field])->Result<TaskStep,&'static str>{
+        let p=self.predict(token,h)?;
+        Ok(TaskStep{route:p.route,decision:p.decision,readout:p.readout,
+            token:p.token.ok_or("unadmitted token codeword")?,next_history:p.next_history,selected:p.selected})
     }
 }
 
@@ -199,6 +212,12 @@ fn sym_features(m:&FeatureMap,x:&[Atom],h:&[Vec<Atom>],ys:Option<&[Vec<Atom>]>,
 }
 impl TaskArchitecture{
     pub fn unroll_tokens(&self,episodes:&[TokenEpisode])->Result<TaskAcquisition,&'static str>{
+        self.unroll_tokens_with_penalty(episodes,None)
+    }
+    /// Only observed token coordinates are soft; nonempty-route and
+    /// selected-output guards remain hard. Loss is metadata, never an
+    /// activation or coefficient. A wrong codeword is not a token label.
+    pub fn unroll_tokens_with_penalty(&self,episodes:&[TokenEpisode],penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
         self.network.check()?;
         let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
         if self.input_codes.width!=w||episodes.is_empty()||episodes.len()>4096||
@@ -245,7 +264,9 @@ impl TaskArchitecture{
                 let feats=sym_features(&self.readout_features,&x,&next,Some(&outputs),&r,&mut j,support)?;
                 let out=apply_basis(&mut j,readout_start,&self.readout,&feats,o)?;
                 let target=self.output_codes.encode(target)?.trits();
-                for (a,y) in out.into_iter().zip(target){label(&mut j,a,y)?;}
+                for (a,y) in out.into_iter().zip(target){
+                    label(&mut j,a,y)?;j.labels.last_mut().unwrap().penalty=penalty;
+                }
                 h=next;
             }
         }
@@ -259,11 +280,21 @@ impl TaskArchitecture{
         let ports=2*w*n;
         if a.learned_blocks!=ports+n+o||s.coefficients.len()!=a.junction.blocks.len()||
             s.coefficients.len()<a.learned_blocks{return Err("task acquisition solution shape");}
-        let subset=Solution{optimum:s.optimum,trace:Vec::new(),
-            coefficients:s.coefficients[..ports].to_vec(),work:s.work};
+        self.lower_member(&s.coefficients[..a.learned_blocks],s.optimum,s.work)
+    }
+    /// Lower a persistent coefficient member without rebuilding any
+    /// historical traces or assigning values to unresolved structural IDs.
+    pub fn lower_member(&self,coefficients:&[Vec<i8>],optimum:crate::x369_junction_learning::Score,
+        work:crate::x369_junction_learning::Work)->Result<TaskModel,&'static str>{
+        let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
+        let ports=2*w*n;
+        if coefficients.len()!=ports+n+o||coefficients.iter().flatten().any(|&t|!(-1..=1).contains(&t)){
+            return Err("task persistent coefficient shape");
+        }
+        let subset=Solution{optimum,trace:Vec::new(),coefficients:coefficients[..ports].to_vec(),work};
         Ok(TaskModel{ports:self.network.lower(&subset)?,
-            router:Network::program(n,&self.router,self.route_features.len(),&s.coefficients[ports..ports+n])?,
-            readout:Network::program(o,&self.readout,self.readout_features.len(),&s.coefficients[ports+n..ports+n+o])?,
+            router:Network::program(n,&self.router,self.route_features.len(),&coefficients[ports..ports+n])?,
+            readout:Network::program(o,&self.readout,self.readout_features.len(),&coefficients[ports+n..ports+n+o])?,
             route_features:self.route_features.clone(),readout_features:self.readout_features.clone(),
             input_codes:self.input_codes.clone(),output_codes:self.output_codes.clone()})
     }
@@ -303,6 +334,79 @@ impl TaskArchitecture{
             }
         }
         Ok(Some((a,s,model)))
+    }
+}
+
+/// First bounded corpus architecture. All lexical IDs are external
+/// addresses encoded injectively in a declared ternary radix chart.
+/// This is a control for the actual task path, not a claim that radix
+/// proximity captures meaning. No pretrained float parameters.
+pub fn corpus_architecture(vocab:u32)->Result<TaskArchitecture,&'static str>{
+    use crate::x369::Variable;
+    use crate::x369_junction_learning::Expert;
+    if !(2..=65536).contains(&vocab){return Err("corpus vocabulary size");}
+    let mut width=1usize;let mut capacity=3u32;
+    while capacity<vocab{width+=1;capacity*=3;}
+    let mut entries=Vec::new();
+    for id in 0..vocab{
+        let mut k=id;
+        let trits=(0..width).map(|_|{let t=(k%3) as i8-1;k/=3;t}).collect::<Vec<_>>();
+        entries.push((id,Field::from_trits(&trits)?));
+    }
+    let codes=TokenCodebook::new(entries)?;
+    let f=Basis{variables:vec![Variable::Input(0)],terms:vec![vec![],vec![0]]};
+    let t=Basis{variables:vec![Variable::Input(0),Variable::Input(2)],terms:vec![vec![0],vec![1]]};
+    let router=Basis{variables:vec![],terms:vec![vec![]]};
+    let readout=Basis{variables:vec![Variable::Input(0)],terms:vec![vec![],vec![0]]};
+    Ok(TaskArchitecture{network:Network{width,experts:vec![Expert{f,t}]},
+        router,route_features:vec![vec![Binding::Constant(1)]],
+        readout,readout_features:vec![(0..width).map(|site|Binding::History{expert:0,site}).collect()],
+        input_codes:codes.clone(),output_codes:codes})
+}
+impl TaskArchitecture{
+    pub fn reset_history(&self)->Result<Vec<Field>,&'static str>{
+        (0..self.network.experts.len()).map(|_|Field::constant(self.network.width,0)).collect()
+    }
+    pub fn corpus_episode(&self,ids:&[u32])->Result<TokenEpisode,&'static str>{
+        if ids.len()<2||ids.len()>4097{return Err("corpus window length");}
+        for &id in ids{self.input_codes.encode(id)?;self.output_codes.encode(id)?;}
+        Ok(TokenEpisode{initial:self.reset_history()?,tokens:ids.windows(2).map(|x|(x[0],x[1])).collect()})
+    }
+}
+/// Replay a witnessed member on actual teacher-forced observations.
+/// Invalid readout codes are explicitly counted as wrong, not repaired.
+/// The loss is the trit-coordinate objective used by acquisition.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct TokenMetrics{
+    pub tokens:u64,pub exact:u64,pub invalid:u64,pub trit_loss:u64,
+}
+impl TaskModel{
+    pub fn evaluate_tokens(&self,episodes:&[TokenEpisode])->Result<TokenMetrics,&'static str>{
+        let mut m=TokenMetrics::default();
+        for ep in episodes{
+            let mut h=ep.initial.clone();
+            for &(input,target) in &ep.tokens{
+                let p=self.predict(input,&h)?;
+                let y=self.output_codes.encode(target)?;
+                m.tokens+=1;m.exact+=if p.token==Some(target){1}else{0};
+                m.invalid+=if p.token.is_none(){1}else{0};
+                m.trit_loss+=p.readout.trits().iter().zip(y.trits()).filter(|(a,b)|**a!=*b).count() as u64;
+                h=p.next_history;
+            }
+        }
+        Ok(m)
+    }
+    pub fn generate(&self,prompt:&[u32],steps:usize,initial:&[Field])->Result<Vec<u32>,&'static str>{
+        if prompt.is_empty()||steps>4096{return Err("generation scope");}
+        let mut h=initial.to_vec();
+        // Only the prompt is supplied. Thereafter, feed the model's own
+        // decoded output into its next step. Never use an evaluation label.
+        for &token in &prompt[..prompt.len()-1]{h=self.predict(token,&h)?.next_history;}
+        let mut token=*prompt.last().unwrap();let mut generated=Vec::new();
+        for _ in 0..steps{
+            let p=self.step(token,&h)?;token=p.token;h=p.next_history;generated.push(token);
+        }
+        Ok(generated)
     }
 }
 
@@ -365,6 +469,28 @@ mod tests{
             assert!(out.decision.ids.contains(&0));
             if !out.decision.ids.contains(&1){assert_eq!(out.next_history[1],initial[1]);}
         }
+    }
+
+    #[test]
+    fn persistent_corpus_credit_matches_batch_loss_and_generation(){
+        use crate::x369_junction_learning::{Budget,CreditBank};
+        let a=corpus_architecture(3).unwrap();let b=Budget{cells:2000000,work:100000000,scope:16};
+        let episodes=[a.corpus_episode(&[0,1]).unwrap(),a.corpus_episode(&[0,2]).unwrap(),
+            a.corpus_episode(&[1,2]).unwrap()];
+        let one=a.unroll_tokens_with_penalty(&episodes[..1],Some(1)).unwrap();
+        let mut bank=CreditBank::new(&one.junction,one.learned_blocks).unwrap();
+        for ep in &episodes{
+            let q=a.unroll_tokens_with_penalty(std::slice::from_ref(ep),Some(1)).unwrap();
+            bank.observe(&q.junction,q.learned_blocks,b).unwrap().unwrap();
+            bank=CreditBank::restore(&bank.snapshot(),2000000,16).unwrap();
+        }
+        let s=bank.optimum(b).unwrap().unwrap();
+        let full=a.unroll_tokens_with_penalty(&episodes,Some(1)).unwrap();
+        assert_eq!(s.optimum,full.junction.solve(b).unwrap().unwrap().optimum);
+        let m=a.lower_member(&s.coefficients,s.optimum,s.work).unwrap();
+        assert_eq!(m.evaluate_tokens(&episodes).unwrap().trit_loss,s.optimum.loss);
+        let generated=m.generate(&[0],4,&a.reset_history().unwrap()).unwrap();
+        assert_eq!(generated.len(),4);assert!(generated.iter().all(|&x|x<3));
     }
 
 }
