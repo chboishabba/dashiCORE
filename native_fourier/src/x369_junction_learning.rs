@@ -162,6 +162,47 @@ fn coefficient_factor(block:&Block,eq:&Equation,coeff:&[usize],work:&mut Work,b:
     }
     Ok(Factor{scope,rows})
 }
+// Constant-anchor rows may uniquely determine an existing coefficient
+// owner. Reuse its affine restriction instead of inserting new coefficient
+// variables or enumerating the shared application history.
+fn anchored_coefficients(block:&Block,work:&mut Work,b:Budget)
+    ->Result<Option<Option<Vec<i8>>>,&'static str>{
+    let anchors=block.equations.iter().filter(|e|matches!(e.output,Atom::Const(_))&&
+        e.inputs.iter().all(|a|matches!(a,Atom::Const(_)))).cloned().collect::<Vec<_>>();
+    if anchors.is_empty(){return Ok(Some(None));}
+    let fixed=Block{arity:block.arity,basis:block.basis.clone(),equations:anchors};
+    let Some(a)=restrict_block(&fixed,&[],&[],work,b)? else{return Ok(None);};
+    if a.dimension()==0{Ok(Some(Some(a.member(&[])?)))}else{Ok(Some(None))}
+}
+fn anchored_factor(block:&Block,eq:&Equation,coeff:&[i8],work:&mut Work,b:Budget)
+    ->Result<Factor,&'static str>{
+    let scope=atoms_scope(eq.inputs.iter().copied().chain(std::iter::once(eq.output)));
+    let free=atoms_scope(eq.inputs.iter().copied());
+    work.check_scope(scope.len(),b)?;
+    let n=3usize.checked_pow(free.len() as u32).ok_or("anchored separator overflow")?;
+    let mut rows=BTreeMap::new();
+    let cost=1+scope.len()+block.basis.iter().map(|t|1+t.len()).sum::<usize>();
+    for i in 0..n{
+        work.pay(cost,b)?;
+        let v=digits(i,free.len());
+        let xs=eq.inputs.iter().map(|a|a.read(&free,&v)).collect::<Vec<_>>();
+        let y=block.basis.iter().zip(coeff).fold(0i8,|s,(t,&c)|{
+            let q=t.iter().fold(1i8,|p,&k|bal(p*xs[k]));bal(s+c*q)
+        });
+        match eq.output{
+            Atom::Const(t) if t!=y=>continue,
+            Atom::Var(j) if free.binary_search(&j).is_ok() && Atom::Var(j).read(&free,&v)!=y=>continue,
+            _=>(),
+        }
+        let key=scope.iter().map(|j|match free.binary_search(j){
+            Ok(k)=>v[k],Err(_)=>y
+        }).collect::<Vec<_>>();
+        work.store(1,b)?;
+        if rows.insert(key,Score::one()).is_some(){return Err("duplicate anchored factor");}
+    }
+    Ok(Factor{scope,rows})
+}
+enum CoefficientChart{Trace,Separator(Vec<usize>),Anchored(Vec<i8>)}
 // Indexed natural join on common trace coordinates. Count once per
 // compatible pair; assignment uniqueness prevents duplicate products.
 fn join(a:Factor,c:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
@@ -247,7 +288,19 @@ impl Junction{
                 .chain(std::iter::once(e.output))).len()).max().unwrap_or(0);
             let k=block.basis.len();
             work.pay(1+block.equations.iter().map(|e|1+e.inputs.len()).sum::<usize>(),b)?;
-            if hybrid && !block.equations.is_empty() && k+local<trace{
+            // Do not change the reference path's multiplicity or its
+            // scope refusal behavior. Only the hybrid chart uses anchors.
+            let fixed=if hybrid{match anchored_coefficients(block,&mut work,b)?{
+                None=>return Ok(None),Some(v)=>v
+            }}else{None};
+            if let Some(coeff)=fixed{
+                for e in &block.equations{
+                    let f=anchored_factor(block,e,&coeff,&mut work,b)?;
+                    if f.rows.is_empty(){return Ok(None);}
+                    factors.push(f);
+                }
+                coefficient_slots.push(CoefficientChart::Anchored(coeff));
+            }else if hybrid && !block.equations.is_empty() && k+local<trace{
                 let end=total_variables.checked_add(k).ok_or("coefficient address overflow")?;
                 if end>65536{return Err("hybrid separator address budget");}
                 let coeff=(total_variables..end).collect::<Vec<_>>();
@@ -257,12 +310,12 @@ impl Junction{
                     if f.rows.is_empty(){return Ok(None);}
                     factors.push(f);
                 }
-                coefficient_slots.push(Some(coeff));
+                coefficient_slots.push(CoefficientChart::Separator(coeff));
             }else{
                 let f=local_factor(block,&mut work,b)?;
                 if f.rows.is_empty(){return Ok(None);}
                 factors.push(f);
-                coefficient_slots.push(None);
+                coefficient_slots.push(CoefficientChart::Trace);
             }
         }
         for l in &self.labels{
@@ -358,11 +411,13 @@ impl Junction{
         }
         let mut coefficients=Vec::new();
         for (block,slots) in self.blocks.iter().zip(coefficient_slots){
-            if let Some(slots)=slots{
-                coefficients.push(slots.iter().map(|&i|trace[i]).collect());
-            }else{
-                let a=restrict_block(block,&all,&trace,&mut work,b)?.ok_or("invalid network traceback")?;
-                coefficients.push(a.member(&vec![0;a.dimension()])?);
+            match slots{
+                CoefficientChart::Separator(slots)=>coefficients.push(slots.iter().map(|&i|trace[i]).collect()),
+                CoefficientChart::Anchored(coeff)=>coefficients.push(coeff),
+                CoefficientChart::Trace=>{
+                    let a=restrict_block(block,&all,&trace,&mut work,b)?.ok_or("invalid network traceback")?;
+                    coefficients.push(a.member(&vec![0;a.dimension()])?);
+                }
             }
         }
         trace.truncate(self.variables);
@@ -389,7 +444,7 @@ pub struct Readout{pub terms:Vec<(i8,usize,usize)>,pub target:i8,pub penalty:Opt
 #[derive(Clone,Debug)]
 pub struct Episode{pub steps:Vec<Step>,pub labels:Vec<Readout>}
 impl Network{
-    fn check(&self)->Result<(),&'static str>{
+    pub(crate) fn check(&self)->Result<(),&'static str>{
         if !(1..=2048).contains(&self.width)||self.experts.is_empty()||self.experts.len()>16||
             self.width*self.experts.len()*2>4096{return Err("network width/expert scope");}
         for e in &self.experts{
@@ -412,7 +467,7 @@ impl Network{
         }
         Ok(())
     }
-    fn atoms(b:&Basis,inputs:&[&[Atom]],i:usize)->Vec<Atom>{
+    pub(crate) fn atoms(b:&Basis,inputs:&[&[Atom]],i:usize)->Vec<Atom>{
         b.variables.iter().map(|v|match v{
             Variable::Input(j)=>inputs[*j][i],
             Variable::Gather{input,map}=>inputs[*input][map[i]],
@@ -497,8 +552,7 @@ impl Network{
         }
         j.validate()?;Ok(j)
     }
-    fn program(&self,b:&Basis,arity:usize,coeff:&[Vec<i8>])->Result<Program,&'static str>{
-        let w=self.width;
+    pub(crate) fn program(w:usize,b:&Basis,arity:usize,coeff:&[Vec<i8>])->Result<Program,&'static str>{
         if coeff.len()!=w||coeff.iter().any(|c|c.len()!=b.terms.len()){return Err("network coefficient shape");}
         let mut gates=(0..arity).map(Gate::Input).collect::<Vec<_>>();
         let mut vars=vec![None;b.variables.len()];let mut out=None;
@@ -540,8 +594,8 @@ impl Network{
         let mut ports=Vec::new();
         for (e,b) in self.experts.iter().enumerate(){
             let a=self.block_id(e,false,0);let t=self.block_id(e,true,0);
-            ports.push(Port{output:self.program(&b.f,2,&solution.coefficients[a..a+self.width])?,
-                history:self.program(&b.t,3,&solution.coefficients[t..t+self.width])?});
+            ports.push(Port{output:Self::program(self.width,&b.f,2,&solution.coefficients[a..a+self.width])?,
+                history:Self::program(self.width,&b.t,3,&solution.coefficients[t..t+self.width])?});
         }
         DevicePorts::lower(self.width,&ports)?;
         Ok(ports)
@@ -746,6 +800,21 @@ mod tests{
         assert_eq!(cycle.solve(B).unwrap().unwrap().optimum,Score{loss:0,count:Some(245)});
         assert_eq!(cycle.solve(B).unwrap().unwrap().optimum,
                    cycle.solve_trace_reference(B).unwrap().unwrap().optimum);
+    }
+
+    #[test]
+    fn anchored_relation_uses_same_exact_factor_and_counts_once(){
+        let j=Junction{variables:8,blocks:vec![Block{arity:2,basis:vec![vec![0,1]],
+            equations:std::iter::once(Equation{inputs:vec![Atom::Const(1),Atom::Const(1)],
+                output:Atom::Const(1)}).chain((0..8).map(|i|Equation{
+                    inputs:vec![Atom::Var(i),Atom::Const(-1)],output:Atom::Var(i)})).collect()}],
+            labels:vec![]};
+        let a=j.solve(B).unwrap().unwrap();let z=j.solve_trace_reference(B).unwrap().unwrap();
+        assert_eq!(a.optimum,z.optimum);assert_eq!(a.optimum.count,Some(1));
+        assert_eq!(a.trace,vec![0;8]);assert_eq!(a.work.peak_scope,1);
+        let mut bad=j.clone();bad.blocks[0].equations.push(Equation{
+            inputs:vec![Atom::Const(1),Atom::Const(1)],output:Atom::Const(-1)});
+        assert!(bad.solve(B).unwrap().is_none());
     }
 
 }
