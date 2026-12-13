@@ -10,6 +10,7 @@ import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from gpu_dashi_x369_packet import validate_block_packet
+from check_x369_ranked_block_reference import setup
 
 def oracle(p):
     validate_block_packet(p)
@@ -43,6 +44,25 @@ def main(binary,art):
     result=json.loads(call("parallel-block-commit",table).stdout)
     assert result["completed_blocks"]+result["empty_blocks"]==4
     assert result["root_masks"]==expected.tolist()
+    # Independent count and original first/mid/last rank references.
+    # The actual native receiver currently publishes rank zero.
+    assert result["distinct_fibres"]<=p["blocks"]
+    for i,row in enumerate(result["sections"]):
+        anchors=[a-1 if a else None for a in p["data"][7+i*5:7+(i+1)*5]]
+        masks,count,initial,unrank,rank,reconstruct=setup(p["vocab"],p["data"][:7],anchors)
+        n=count(0,initial)
+        assert result["section_counts"][i]==n
+        assert (row is None)==(n==0)
+        if n:
+            assert tuple(row)==reconstruct(unrank(0))
+            for k in {0,n//2,n-1}:assert rank(unrank(k))==k
+    # Packet must request one full 64-lane tile per digit, including tails.
+    for blocks in (1,63,64,65,127,128,4096):
+        z=dict(schema="x369.block-section.v1",vocab=2048,digits=7,blocks=blocks,length=3,
+            data=[40]*7+[0]*(blocks*3))
+        _,_,steps=validate_block_packet(z)
+        assert steps[0][2]==(blocks,7,3,7*((blocks+63)//64))
+
     for i,row in enumerate(result["sections"]):
         if row is not None:
             assert len(row)==5 and all(0<=x<p["vocab"] for x in row)
