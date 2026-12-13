@@ -179,7 +179,7 @@ impl GenerationPlan{
         use crate::x369::{Chart,Gate,Program};
         use crate::x369_task::Binding;
         if m.ports.len()!=1||m.route_features!=vec![vec![Binding::Constant(1)]]||
-            m.router.width!=1||m.router.arity!=1||prompt.is_empty()||steps==0||
+            m.router.width!=1||m.router.arity!=1||prompt.is_empty()||steps==0||steps>64||prompt.len()>64||
             prompt.len()+steps-1>64||!(2..=65536).contains(&vocab){
             return Err("resident generation requires constant single route and bounded prompt");
         }
@@ -230,7 +230,7 @@ impl GenerationPlan{
     }
     /// Separate CPU parity receipt, never used as input to the dispatch.
     pub fn oracle(m:&crate::x369_task::TaskModel,prompt:&[u32],steps:usize)->Result<String,&'static str>{
-        if prompt.is_empty()||steps==0||prompt.len()+steps-1>64||m.ports.len()!=1{return Err("generation oracle shape");}
+        if prompt.is_empty()||steps==0||steps>64||prompt.len()>64||prompt.len()+steps-1>64||m.ports.len()!=1{return Err("generation oracle shape");}
         let mut h=vec![Field::constant(m.ports[0].output.width,0)?];
         for &id in &prompt[..prompt.len()-1]{h=m.predict(id,&h)?.next_history;}
         let mut input=*prompt.last().unwrap();let mut rows=vec![[0u32,0u32];steps];
