@@ -1,0 +1,33 @@
+@startuml
+title X369 joint task acquisition and resident execution boundary
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+actor "Corpus / task owner" as Source
+rectangle "dashiCORE native Rust" {
+  component "Token-code boundary\nOriginal token addresses" as Codes
+  component "Task acquisition\nUnknown route, F, T, readout" as Task
+  component "Canonical constituent fabric\nSeparate contextual histories" as Fabric
+  component "Junction contraction\nTrace / coefficient / anchored charts" as Solver
+  component "TaskModel\nChecked packed trit programs" as Model
+}
+rectangle "Existing GPU ownership" {
+  component "Host preflight\nCompiler, shader, source identity" as Preflight
+  component "Leech gfx803 supervision\nPCI identity, passive observation" as Lease
+  component "Resident selected F/T\nExplicit schedule today" as Resident
+}
+Source --> Codes : tokens and endpoint labels
+Codes --> Task
+Task --> Fabric : candidate attachments
+Fabric --> Solver : compatible relations
+Task --> Solver : original independent family
+Solver --> Model : witnessed representative
+Model ..> Resident : dynamic route/readout unpaid
+Preflight --> Lease : accepted host receipt required
+Lease --> Resident : bounded diagnostic only
+note bottom of Solver
+All primitive learned values are trits.
+Counts, costs and addresses are metadata.
+Loss/count equality is not semantic transfer authority.
+end note
+@enduml
