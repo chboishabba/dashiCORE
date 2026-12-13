@@ -21,7 +21,7 @@ class ResidentX369(ResidentFourier):
     The existing owner performs the ONE submit/retire and poison handling.
     """
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None):
-        self.credit=packet.get('schema')=='x369.credit-batch.v1' if isinstance(packet,dict) else False
+        self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
         bank,h,steps=(validate_credit_packet if self.credit else validate_generation_packet if self.generation else validate_packet)(packet)
         if self.credit and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
