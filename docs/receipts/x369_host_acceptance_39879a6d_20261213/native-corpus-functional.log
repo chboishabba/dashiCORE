@@ -1,0 +1,2 @@
+native train/resume/eval/generate 2 oracle optimum models 900
+parallel field training / resume / intervention / width identity PASS

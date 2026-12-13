@@ -1,0 +1,5 @@
+original [(6561, 7, 21, 9), (2187, 7, 49, 7), (2187, 7, 49, 7), (486, 14, 135, 57), (162, 6, 98, 14), (162, 6, 42, 6), (162, 6, 42, 6), (162, 6, 42, 6), (54, 2, 6, 6), (54, 2, 2, 2), (54, 2, 2, 2), (18, 2, 30, 6), (18, 2, 26, 2), (6, 2, 30, 6), (6, 2, 26, 2)] tests 600 peak 57 longer-word counts [90, 36, 36]
+randomized 144 survivor sets 72 prediction cardinalities 224893 tests 1803 peak
+addition level 0 lift [] tests 350 peak 21 heldout forced
+multiplication level 1 lift [5] tests 884 peak 57 heldout forced
+full basis 150094635296999121 -> 50031545098999707 one consistency test
