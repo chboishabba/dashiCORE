@@ -122,3 +122,19 @@ def validate_generation_packet(p):
     bank,_,_=validate_packet(surrogate)
     d=np.asarray([0,orientation,digits,vocab,len(prompts),count],dtype=np.int32)
     return bank,h,[(np.concatenate(words,axis=0),d,(width,w,2,1))]
+
+def validate_block_packet(p):
+    keys={"schema","vocab","digits","blocks","length","data"}
+    if not isinstance(p,dict) or set(p)!=keys or p["schema"]!="x369.block-section.v1":
+        raise ValueError("X369 block packet schema")
+    vocab,digits,blocks,length=_ints([p[k] for k in ("vocab","digits","blocks","length")],4)
+    if (not 2<=vocab<=65536 or not 1<=digits<=11 or not 3**(digits-1)<vocab<=3**digits
+        or not 1<=blocks<=4096 or not 3<=length<=64):
+        raise ValueError("X369 block packet carrier")
+    data=_ints(p["data"],digits+blocks*length,0,max(vocab,80))
+    if any(x>80 for x in data[:digits]) or any(x>vocab for x in data[digits:]):
+        raise ValueError("X369 block anchor/class extent")
+    bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
+    h=np.zeros((1,2),dtype=np.uint32)
+    return bank,h,[(np.asarray(data,dtype=np.uint32),np.zeros(1,dtype=np.int32),
+        (blocks,digits,length,(blocks*digits+63)//64))]
