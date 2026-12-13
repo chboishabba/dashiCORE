@@ -540,6 +540,32 @@ impl CreditBank{
         }
         Ok(Self{shapes,slots,factors:BTreeMap::new(),windows:0})
     }
+    /// Install an independently verified complete consumer-loss relation.
+    /// Each supplied row has unit trace multiplicity; omitted coefficient
+    /// addresses remain free. Caller owns the equality of supplied losses
+    /// to the causal source (e.g. GPU table + exhaustive native parity).
+    /// This is an ordinary CreditBank, not a second optimizer.
+    pub fn from_verified_consumer_tables(j:&Junction,learned:usize,windows:usize,
+        tables:Vec<(Vec<usize>,BTreeMap<Vec<i8>,u64>)>,b:Budget)
+        ->Result<Self,&'static str>{
+        if windows==0||tables.is_empty(){return Err("empty verified credit table");}
+        let mut out=Self::new(j,learned)?;let mut work=Work::default();
+        for (scope,table) in tables{
+            if scope.iter().any(|&i|i>=out.coordinates())||
+                scope.windows(2).any(|v|v[0]>=v[1])||table.is_empty(){
+                return Err("verified credit scope");
+            }
+            work.check_scope(scope.len(),b)?;
+            work.store(table.len(),b)?;
+            work.pay(table.len(),b)?;
+            if table.keys().any(|k|k.len()!=scope.len()||k.iter().any(|&v|!trit(v))){
+                return Err("verified credit row");
+            }
+            let f=Factor{scope,rows:table.into_iter().map(|(k,loss)|(k,Score{loss,count:Some(1)})).collect()};
+            if !out.accumulate(f,&mut work,b)?{return Err("empty verified coefficient family");}
+        }
+        out.windows=windows;Ok(out)
+    }
     pub fn windows(&self)->usize{self.windows}
     pub fn rows(&self)->usize{self.factors.values().map(|f|f.rows.len()).sum()}
     pub fn factors(&self)->usize{self.factors.len()}
