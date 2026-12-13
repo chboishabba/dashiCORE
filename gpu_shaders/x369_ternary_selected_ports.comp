@@ -69,6 +69,60 @@ uvec2 runProgram(uvec4 desc,uvec2 in0,uvec2 in1,uvec2 in2,uint lane){
  // All lanes have consumed the result before reusing register bank.
  barrier();return outword;
 }
+#ifdef X369_GENERATION
+// Same actual F/T packed program bank, plus a padded readout descriptor.
+// One bounded workgroup; prompt, recurrent history and generated lexical
+// feedback stay device-resident. No per-token host roundtrip.
+// Decision ABI: status, orientation, lexical digits, vocab, prompt count,
+// generation count. Host validates all extents and the original codebook.
+shared uvec2 nextInput;
+shared uint stopped;
+void main(){
+ uint lane=gl_LocalInvocationID.x;
+ if(gl_WorkGroupID.x!=0u||p.k!=1u||p.experts!=2u||p.words==0u||p.words>64u||decision[0]!=0)return;
+ int s=decision[1];
+ uint digits=uint(decision[2]),vocab=uint(decision[3]);
+ uint prompts=uint(decision[4]),steps=uint(decision[5]);
+ if((s!=1&&s!=-1)||digits==0u||digits>11u||digits>p.width||
+    prompts==0u||steps==0u||prompts+steps-1u>64u)return;
+ uvec2 old=uvec2(0);
+ if(lane<p.words)old=h[lane];
+ for(uint i=0u;i+1u<prompts;i++){
+  uvec2 inword=uvec2(0);
+  if(lane<p.words)inword=x[i*p.words+lane];
+  uvec2 cx=orientWord(inword,s),ch=orientWord(old,s);
+  uvec2 yc=runProgram(descriptors[0],cx,ch,uvec2(0),lane);
+  old=orientWord(runProgram(descriptors[1],ch,cx,yc,lane),s);
+ }
+ uvec2 inputWord=uvec2(0);
+ if(lane<p.words)inputWord=x[(prompts-1u)*p.words+lane];
+ if(lane==0u)stopped=0u;
+ barrier();
+ for(uint i=0u;i<steps;i++){
+  uvec2 cx=orientWord(inputWord,s),ch=orientWord(old,s);
+  uvec2 yc=runProgram(descriptors[0],cx,ch,uvec2(0),lane);
+  uvec2 nh=orientWord(runProgram(descriptors[1],ch,cx,yc,lane),s);
+  uvec2 readout=runProgram(descriptors[2],nh,uvec2(0),uvec2(0),lane);
+  if(lane==0u){
+   uint mask=(1u<<digits)-1u,id=0u,power=1u;
+   nextInput=readout&uvec2(mask);
+   for(uint j=0u;j<digits;j++){
+    uint bit=1u<<j;
+    uint digit=(nextInput.x&bit)==0u?1u:((nextInput.y&bit)!=0u?2u:0u);
+    id+=power*digit;power*=3u;
+   }
+   stopped=id>=vocab?1u:0u;
+   y[i]=stopped!=0u?uvec2(0u,2u):uvec2(id,1u);
+   if(stopped!=0u)for(uint j=i+1u;j<steps;j++)y[j]=uvec2(0u);
+  }
+  barrier();
+  if(stopped!=0u)break;
+  old=nh;
+  inputWord=lane==0u?nextInput:uvec2(0);
+ }
+ if(lane<p.words)h[lane]=old;
+}
+#else
 void main(){
  uint slot=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
  if(slot>=p.k||p.words==0u||p.words>64u||decision[0]!=0)return;
@@ -83,3 +137,4 @@ void main(){
   h[e*p.words+lane]=orientWord(hc,s);
  }
 }
+#endif
