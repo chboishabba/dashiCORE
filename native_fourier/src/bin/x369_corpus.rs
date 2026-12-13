@@ -3,6 +3,7 @@
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
+use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
 
@@ -261,9 +262,65 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
     }
     print_metrics(all,baseline,now.elapsed().as_nanos());Ok(())
 }
+// The actual ablated V2 source is a bounded exact histogram of the
+// causal lexical transitions. No evidence-present or longer episode
+// can silently enter this specialized receiver.
+fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{
+    if !c.transported||windows==0||windows>c.rows.len(){
+        return fail("credit batch requires transported source prefix");
+    }
+    let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+    let mut rows=Vec::with_capacity(windows);
+    for row in &c.rows[..windows]{
+        if row.is_empty()||row.len()>2||row.iter().any(|s|s.axes.iter().any(|a|*a!=zero)){
+            return fail("credit batch requires one/two-step all-missing support");
+        }
+        let mut r=vec![row[0].token];r.extend(row.iter().map(|s|s.target));
+        rows.push(r);
+    }
+    Ok(BatchCredit::from_rows(c.vocab,c.width,&rows)?)
+}
+fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget)->R<()>{
+    let start=std::time::Instant::now();
+    let h=batch_prefix(c,windows)?;
+    let n=h.digits*MEMBERS;
+    let mut raw=Vec::new();fs::File::open(table)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
+    if raw.len()!=4*n{return fail("GPU credit table byte extent");}
+    let losses=raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
+    let bank=h.verified_bank(&losses,b)?;
+    let verified_ns=start.elapsed().as_nanos();
+    let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.transported_architecture(c.vocab)?;
+    let s=bank.optimum(b)?.ok_or("GPU table has no compatible member")?;
+    if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
+    let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
+    let mut total=TokenMetrics::default();
+    for row in &c.rows[..windows]{
+        let ep=parallel_episode(&chart,&a,row)?;let z=m.evaluate_fields(&[ep])?;
+        total.tokens+=z.tokens;total.exact+=z.exact;total.invalid+=z.invalid;total.trit_loss+=z.trit_loss;
+    }
+    if total.tokens!=h.transitions as u64||total.trit_loss!=s.optimum.loss{
+        return fail("GPU credit original native replay mismatch");
+    }
+    fs::create_dir_all(dir)?;
+    let arch=format!("parallel-panel-v2-w{}",c.width);
+    let dst=save_arch(dir,id,c.vocab,&arch,&bank)?;
+    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
+        windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,s.work.peak_scope,
+        verified_ns,start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
+    Ok(())
+}
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
+        Some("parallel-credit-plan") if args.len()==3=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            println!("{}",batch_prefix(&c,args[2].parse()?)?.json());Ok(())
+        },
+        Some("parallel-credit-commit") if args.len()==9=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            if !identity(&args[2]){return fail("parallel corpus identity");}
+            batch_commit(&c,&args[2],args[3].parse()?,Path::new(&args[4]),Path::new(&args[5]),budget(&args[6..9])?)
+        },
         Some("parallel-train") if args.len()==9=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("parallel corpus identity");}
@@ -354,7 +411,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-commit (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
