@@ -164,3 +164,81 @@ mod tests{
     }
 
 }
+
+/// Real checkpoint generation for the currently admitted constant-route,
+/// single-expert, all-missing radix chart. Readout is padded to the same
+/// packed program carrier; the first lexical digits retain exact meaning.
+/// This is not a dynamic multi-expert or live semantic generation claim.
+pub struct GenerationPlan{
+    device:DevicePorts,history:Vec<Pair>,prompt:Vec<Vec<Pair>>,
+    orientation:i8,digits:usize,vocab:u32,steps:usize,
+}
+impl GenerationPlan{
+    pub fn prepare(m:&crate::x369_task::TaskModel,vocab:u32,prompt:&[u32],steps:usize)
+        ->Result<Self,&'static str>{
+        use crate::x369::{Chart,Gate,Program};
+        use crate::x369_task::Binding;
+        if m.ports.len()!=1||m.route_features!=vec![vec![Binding::Constant(1)]]||
+            m.router.width!=1||m.router.arity!=1||prompt.is_empty()||steps==0||
+            prompt.len()+steps-1>64||!(2..=65536).contains(&vocab){
+            return Err("resident generation requires constant single route and bounded prompt");
+        }
+        let w=m.ports[0].output.width;let d=m.readout.width;
+        if d==0||d>11||d>w||m.readout.arity!=1||
+            m.readout_features!=vec![(0..d).map(|site|Binding::History{expert:0,site}).collect::<Vec<_>>() ]||
+            3u32.pow((d-1) as u32)>=vocab||3u32.pow(d as u32)<vocab{
+            return Err("resident generation lexical readout chart");
+        }
+        let r=m.router.run(&[&Field::constant(1,1)?])?.trits()[0];
+        if r!=1&&r != -1{return Err("resident generation empty route");}
+        // Verify the actual codebook, rather than assuming numeric IDs
+        // have a particular representation. Padding is absent evidence.
+        for id in 0..vocab{
+            let mut k=id;let mut x=(0..d).map(|_|{let t=(k%3) as i8-1;k/=3;t}).collect::<Vec<_>>();
+            if m.output_codes.encode(id)?.trits()!=x{return Err("resident output radix code");}
+            x.resize(w,0);
+            if m.input_codes.encode(id)?.trits()!=x{return Err("resident input radix code");}
+        }
+        if m.output_codes.encode(vocab).is_ok()||m.input_codes.encode(vocab).is_ok(){
+            return Err("resident codebook extent");
+        }
+        let mut readout=m.readout.clone();readout.width=w;readout.arity=2;
+        for g in &mut readout.gates{
+            match g{
+                Gate::Input(i) if *i!=0=>return Err("resident readout input"),
+                Gate::Literal(f)=>{let mut v=f.trits();v.resize(w,0);*f=Field::from_trits(&v)?;},
+                Gate::Gather{map,..}=>{
+                    if map.len()!=d||map.iter().any(|&i|i>=d){return Err("resident readout gather");}
+                    map.resize(w,0);
+                },
+                _=>(),
+            }
+        }
+        let dummy=Program{width:w,arity:3,gates:vec![Gate::Input(0)],output:0,chart:Chart::BalancedResidue};
+        let port=Port{output:m.ports[0].output.clone(),history:m.ports[0].history.clone()};
+        let device=DevicePorts::lower(w,&[port,Port{output:readout,history:dummy}])?;
+        let history=Field::constant(w,0)?.as_words().to_vec();
+        let prompt=prompt.iter().map(|&id|Ok(m.input_codes.encode(id)?.as_words().to_vec()))
+            .collect::<Result<Vec<_>,&'static str>>()?;
+        Ok(Self{device,history,prompt,orientation:r,digits:d,vocab,steps})
+    }
+    pub fn json(&self)->String{
+        let d=&self.device;
+        let gates=d.gates.iter().map(|g|[g.op,g.a,g.b,g.c,g.d,g.dst]).collect::<Vec<_>>();
+        format!("{{\"schema\":\"x369.generation.v1\",\"width\":{},\"digits\":{},\"vocab\":{},\"steps\":{},\"orientation\":{},\"descriptors\":{:?},\"gates\":{:?},\"gather\":{:?},\"literals\":{:?},\"history\":{:?},\"prompt\":{:?}}}",
+            d.width,self.digits,self.vocab,self.steps,self.orientation,d.descriptors,gates,d.gather,d.literals,self.history,self.prompt)
+    }
+    /// Separate CPU parity receipt, never used as input to the dispatch.
+    pub fn oracle(m:&crate::x369_task::TaskModel,prompt:&[u32],steps:usize)->Result<String,&'static str>{
+        if prompt.is_empty()||steps==0||prompt.len()+steps-1>64||m.ports.len()!=1{return Err("generation oracle shape");}
+        let mut h=vec![Field::constant(m.ports[0].output.width,0)?];
+        for &id in &prompt[..prompt.len()-1]{h=m.predict(id,&h)?.next_history;}
+        let mut input=*prompt.last().unwrap();let mut rows=vec![[0u32,0u32];steps];
+        for row in &mut rows{
+            let p=m.predict(input,&h)?;
+            if let Some(id)=p.token{*row=[id,1];input=id;h=p.next_history;}
+            else{*row=[0,2];break;}
+        }
+        Ok(format!("{{\"outputs\":[{:?}],\"histories\":[{:?}]}}",rows,h[0].as_words()))
+    }
+}
