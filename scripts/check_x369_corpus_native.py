@@ -94,6 +94,17 @@ def parallel(binary):
         q=subprocess.run([str(binary),"parallel-eval",str(wrong),identity,str(final),"0",*limits],
             capture_output=True,timeout=10)
         assert q.returncode!=0,"wrong computational width checkpoint admitted"
+        # V2 retains the same one-step contextual learning capability,
+        # but is not allowed to restore an identically shaped V1 bank.
+        moved=d/"transported.tokens"
+        moved.write_text("X369PARALLEL2 2 66 2\n"+row(-1,0)+row(1,1))
+        q=subprocess.run([str(binary),"parallel-eval",str(moved),identity,str(final),"0",*limits],
+            capture_output=True,timeout=10)
+        assert q.returncode!=0,"wrong history topology checkpoint admitted"
+        tr=call("parallel-train",moved,identity,d/"transported",2,*limits,"-")
+        m=d/"transported"/tr[-1]["checkpoint"]
+        e=call("parallel-eval",moved,identity,m,0,*limits)[0]
+        assert e["exact"]==2 and e["invalid"]==0
         print("parallel field training / resume / intervention / width identity PASS")
 if __name__=="__main__":
     binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary)
