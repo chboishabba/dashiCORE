@@ -79,6 +79,7 @@ pub struct RankedCompletion{
     pub counts:Vec<u64>,
     pub continuation_states:usize,
     pub charged_work:usize,
+    pub distinct_fibres:usize,
 }
 #[derive(Clone,Debug)]
 pub struct BlockSection{
@@ -165,18 +166,37 @@ impl BlockSection{
         let mut work=0usize;
         charge(&mut work,d*9*self.length,max_work)?;
         let chart=self.chart();
+        // Shared inverse images, not repeated traversal of each root.
+        charge(&mut work,d*12*self.length,max_work)?;
+        let mut support=vec![vec![[0u32;3];self.length];d];
+        for i in 0..d{for r in 0..9{for (t,&v) in chart[i][r].iter().enumerate(){
+            support[i][t][v as usize]|=1<<r;
+        }}}
         let mut sections=Vec::new();let mut counts=Vec::new();let mut states=0;
+        // Identical original root masks are literally the same pulled
+        // fibre. Cache only after full parity, and validate all anchors.
+        let mut cache=BTreeMap::<Vec<u32>,(u64,Option<Vec<u32>>)>::new();
         for (b,anchors) in self.anchors.iter().enumerate(){
-            // Pull anchor predicates through the same original traces.
-            // Device readback remains exhaustively checked before gluing.
+            let key=&masks[b*d..(b+1)*d];
             for i in 0..d{
-                charge(&mut work,9*self.length,max_work)?;
+                charge(&mut work,self.length,max_work)?;
                 let scale=3u32.pow(i as u32);
-                let expected=(0..9).filter(|&r|chart[i][r].iter().zip(anchors)
-                    .all(|(&v,a)|a.map_or(true,|x|x/scale%3==v))).fold(0u32,|m,r|m|(1<<r));
-                if masks[b*d+i]!=expected{return Err("device root-mask parity");}
+                let mut expected=511u32;
+                for (t,a) in anchors.iter().enumerate(){
+                    if let Some(x)=a{expected&=support[i][t][(x/scale%3) as usize];}
+                }
+                if key[i]!=expected{return Err("device root-mask parity");}
             }
-            let mut fibre=self.fibre(&chart,&masks[b*d..(b+1)*d],&mut work,max_work)?;
+            charge(&mut work,d+self.length,max_work)?;
+            if let Some((n,row))=cache.get(key){
+                if let Some(row)=row{
+                    if row.iter().zip(anchors).any(|(&x,a)|a.map_or(false,|v|v!=x)){
+                        return Err("cached section lost anchor");
+                    }
+                }
+                counts.push(*n);sections.push(row.clone());continue;
+            }
+            let mut fibre=self.fibre(&chart,key,&mut work,max_work)?;
             let n=fibre.count(0,fibre.initial,&mut work,max_work)?;
             counts.push(n);
             if n==0{sections.push(None);}
@@ -195,8 +215,10 @@ impl BlockSection{
                 sections.push(Some(out));
             }
             states+=fibre.memo.len();
+            charge(&mut work,d+self.length,max_work)?;
+            cache.insert(key.to_vec(),(n,sections.last().unwrap().clone()));
         }
-        Ok(RankedCompletion{sections,counts,continuation_states:states,charged_work:work})
+        Ok(RankedCompletion{sections,counts,continuation_states:states,charged_work:work,distinct_fibres:cache.len()})
     }
     pub fn complete(&self,masks:&[u32],max_work:usize)
         ->Result<Vec<Option<Vec<u32>>>,&'static str>{
@@ -252,6 +274,11 @@ mod tests{
         let z=p.complete_ranked(&p.reference(),1_000_000).unwrap();
         assert_eq!(z.counts,vec![2048u64*2048]);
         assert!(z.continuation_states<64);
+        let q=BlockSection::new(2048,vec![40;7],vec![vec![None;64];128]).unwrap();
+        let y=q.complete_ranked(&q.reference(),1_000_000).unwrap();
+        assert_eq!(y.distinct_fibres,1);
+        assert_eq!(y.continuation_states,z.continuation_states);
+        assert_eq!(y.counts,vec![2048u64*2048;128]);
     }
 
 }
