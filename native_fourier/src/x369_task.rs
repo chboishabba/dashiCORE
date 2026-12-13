@@ -267,6 +267,27 @@ impl TaskArchitecture{
             route_features:self.route_features.clone(),readout_features:self.readout_features.clone(),
             input_codes:self.input_codes.clone(),output_codes:self.output_codes.clone()})
     }
+    /// Retain both the original task family and its proposed canonical
+    /// sharing. Explicit structural anchors are never merge candidates.
+    /// Returning a candidate does not promote unseen-domain equivalence.
+    pub fn discover_shared_tokens(&self,episodes:&[TokenEpisode],per_trial:Budget,
+        attach_work:usize,max_trials:usize)->Result<Option<(TaskAcquisition,
+        crate::x369_constituent::Discovery,TaskModel)>,&'static str>{
+        let a=self.unroll_tokens(episodes)?;
+        let Some(d)=crate::x369_constituent::discover_learned_prefix(
+            &a.junction,a.learned_blocks,per_trial,attach_work,max_trials)? else{return Ok(None);};
+        let expanded=d.fabric.expand(&d.solution)?;
+        let m=self.lower_tokens(&a,&expanded)?;
+        for ep in episodes{
+            let mut h=ep.initial.clone();
+            for &(input,target) in &ep.tokens{
+                let step=m.step(input,&h)?;
+                if step.token!=target{return Err("canonical task lowering mismatch");}
+                h=step.next_history;
+            }
+        }
+        Ok(Some((a,d,m)))
+    }
     pub fn fit_tokens(&self,episodes:&[TokenEpisode],b:Budget)->Result<Option<(TaskAcquisition,Solution,TaskModel)>,&'static str>{
         let a=self.unroll_tokens(episodes)?;
         let Some(s)=a.junction.solve(b)? else{return Ok(None);};
