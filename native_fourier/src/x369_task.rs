@@ -493,4 +493,19 @@ mod tests{
         assert_eq!(generated.len(),4);assert!(generated.iter().all(|&x|x<3));
     }
 
+    #[test]
+    fn actual_2048_token_address_width_has_local_credit_separators(){
+        use crate::x369_junction_learning::{Budget,CreditBank};
+        let a=corpus_architecture(2048).unwrap();
+        assert_eq!(a.network.width,7);
+        let ep=a.corpus_episode(&[41,1937,104]).unwrap();
+        let q=a.unroll_tokens_with_penalty(std::slice::from_ref(&ep),Some(1)).unwrap();
+        let mut bank=CreditBank::new(&q.junction,q.learned_blocks).unwrap();
+        let s=bank.observe(&q.junction,q.learned_blocks,Budget{
+            cells:4000000,work:200000000,scope:12}).unwrap().unwrap();
+        assert!(s.work.peak_scope<=12);
+        let m=a.lower_member(&s.coefficients,s.optimum,s.work).unwrap();
+        assert_eq!(m.evaluate_tokens(&[ep]).unwrap().trit_loss,s.optimum.loss);
+    }
+
 }
