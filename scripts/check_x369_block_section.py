@@ -91,12 +91,12 @@ def main(binary,art):
         subprocess.run([str(binary),"parallel-block-repair-plan",str(src),"9"*64,str(cp),
             str(initial),str(witness),str(sparse),str(plan),*limits],check=True,timeout=45)
         packet=json.loads((plan/"dispatch.json").read_text())
-        oracle=json.loads((plan/"oracle.json").read_text())
+        repair_expected=json.loads((plan/"oracle.json").read_text())
         _,_,steps=validate_repair_packet(packet)
         assert steps[0][2]==(1,12,5,1)
-        assert oracle["outputs"]==[repair_emulate(packet)]
-        assert oracle["outputs"][0][0][:8]==[1,0,1,oracle["outputs"][0][0][3]]*2
-        assert oracle["native_triples_checked"]>=9
+        assert repair_expected["outputs"]==[repair_emulate(packet)]
+        assert repair_expected["outputs"][0][0][:8]==[1,0,1,repair_expected["outputs"][0][0][3]]*2
+        assert repair_expected["native_triples_checked"]>=9
         for mutate in ("root","duplicate","rounds"):
             bad=copy.deepcopy(packet)
             if mutate=="root":bad["data"][9]=9**7
