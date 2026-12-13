@@ -169,14 +169,22 @@ pub struct Discovery{pub fabric:Fabric,pub solution:Solution,pub trials:usize,pu
 /// infeasible solves; resource refusal is never evidence of contradiction.
 pub fn discover(source:&Junction,per_trial:Budget,attach_work:usize,max_trials:usize)
     ->Result<Option<Discovery>,&'static str>{
-    if max_trials>100000{return Err("constituent trial limit");}
+    discover_learned_prefix(source,source.blocks.len(),per_trial,attach_work,max_trials)
+}
+/// Keep fixed structural/anchor owners outside candidate equivalence.
+/// Existing candidate-only greedy discovery is reused, not another
+/// factorization engine. A lower training loss/cost is not unseen-domain
+/// authority; the source Junction remains available for intervention.
+pub fn discover_learned_prefix(source:&Junction,learned:usize,per_trial:Budget,
+    attach_work:usize,max_trials:usize)->Result<Option<Discovery>,&'static str>{
+    if learned>source.blocks.len()||max_trials>100000{return Err("constituent trial limit");}
     let (mut fabric,_)=Fabric::independent(source,attach_work)?;
     let Some(mut solution)=fabric.junction.solve(per_trial)? else{return Ok(None);};
     let (mut trials,mut accepted)=(0usize,0usize);
     // Group by the complete declared input/basis signature before proposing
     // matches. Bound candidate construction, including unsuccessful scans.
     let mut groups=BTreeMap::<(usize,Vec<Vec<usize>>),Vec<usize>>::new();
-    for (i,b) in source.blocks.iter().enumerate(){
+    for (i,b) in source.blocks.iter().take(learned).enumerate(){
         groups.entry((b.arity,b.basis.clone())).or_default().push(i);
     }
     let mut proposals=Vec::new();
@@ -540,6 +548,23 @@ mod tests{
         let mut symmetric=training.clone();
         symmetric.labels=vec![hard(0,1),hard(1,1),hard(2,1),hard(3,1)];
         assert_eq!(discover_role_bindings(&symmetric,0,1,b,10000).unwrap().len(),2);
+    }
+
+    #[test]
+    fn anchored_operators_excluded_from_learned_ownership_discovery(){
+        let j=Junction{variables:2,blocks:vec![
+            Block{arity:1,basis:vec![vec![0]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1)],output:Atom::Var(0)}]},
+            Block{arity:1,basis:vec![vec![0]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1)],output:Atom::Var(1)}]},
+            Block{arity:1,basis:vec![vec![0]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1)],output:Atom::Const(1)}]}
+        ],labels:vec![hard(0,1),hard(1,1)]};
+        let b=Budget{cells:100000,work:10000000,scope:12};
+        let d=discover_learned_prefix(&j,2,b,10000,10).unwrap().unwrap();
+        assert_eq!(d.fabric.attachments[0].owner,d.fabric.attachments[1].owner);
+        assert_ne!(d.fabric.attachments[0].owner,d.fabric.attachments[2].owner);
+        assert!(discover_learned_prefix(&j,4,b,10000,10).is_err());
     }
 
 }
