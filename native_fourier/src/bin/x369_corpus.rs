@@ -400,9 +400,51 @@ fn block_refine(c:&ParallelCorpus,id:&str,checkpoint:&Path,initial:&Path,witness
     }
     Ok(())
 }
+fn block_repair_plan(c:&ParallelCorpus,id:&str,checkpoint:&Path,initial:&Path,witness:&Path,requests:&Path,out:&Path,b:Budget)->R<()>{
+    let (p,m,a)=block_plan(c,id,checkpoint,initial,b)?;
+    let old=block_input(witness,c.vocab)?.into_iter().map(|row|
+        row.into_iter().collect::<Option<Vec<_>>>().ok_or("repair witness missing token")
+    ).collect::<Result<Vec<_>,_>>()?;
+    let raw=read(requests,1<<20)?;let mut it=raw.split_whitespace();
+    if it.next()!=Some("X369REPAIR1"){return fail("repair request stream version");}
+    let n:usize=num(&mut it)?;let rounds:usize=num(&mut it)?;
+    if n!=p.anchors.len()||!(1..=64).contains(&n)||!(1..=8).contains(&rounds){
+        return fail("repair request extent");
+    }
+    let mut demand=Vec::new();
+    for _ in 0..n{
+        let mut row=Vec::new();
+        for _ in 0..rounds{
+            let pos:usize=num(&mut it)?;let token:u32=num(&mut it)?;row.push((pos,token));
+        }
+        demand.push(row);
+    }
+    if it.next().is_some(){return fail("extra repair request data");}
+    let plan=p.device_repair_plan(&old,&demand,b.work,b.cells)?;
+    // Check initial and all repaired original sections through actual
+    // restored native task. These values NEVER feed the device packet.
+    let mut checked=0usize;
+    for row in old.iter().chain(plan.sections.iter().flatten()){
+        for t in row.windows(3){
+            let h=m.predict(t[0],&a.reset_history()?)?.next_history;
+            if m.predict(t[1],&h)?.token!=Some(t[2]){return fail("repair device original task mismatch");}
+            checked+=1;
+        }
+    }
+    fs::create_dir(out)?;
+    fs::write(out.join("dispatch.json"),plan.packet)?;
+    fs::write(out.join("oracle.json"),format!("{{\"outputs\":[{:?}],\"histories\":[],\"native_triples_checked\":{},\"sections\":{:?}}}",plan.output,checked,plan.sections))?;
+    Ok(())
+}
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
+        Some("parallel-block-repair-plan") if args.len()==11=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            if !identity(&args[2]){return fail("repair corpus identity");}
+            block_repair_plan(&c,&args[2],Path::new(&args[3]),Path::new(&args[4]),Path::new(&args[5]),
+                Path::new(&args[6]),Path::new(&args[7]),budget(&args[8..11])?)
+        },
         Some("parallel-block-refine") if args.len()==10=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             if !identity(&args[2]){return fail("block corpus identity");}
