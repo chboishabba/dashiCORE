@@ -31,7 +31,7 @@ fn run(dir:&Path)->Result<(),Box<dyn std::error::Error>>{
         let decision=Decision{signs:vec![1;ids.len()],ids};
         let r=execute_selected(&x,&state,&ports,&decision)?;
         let y=Field::from_trits(&[(a-b+1).rem_euclid(3)-1,(b-a+1).rem_euclid(3)-1])?;
-        if r.unweighted.iter().any(|o|o!=&y){return Err("independent held-out comparison".into());}
+        if r.unweighted.iter().any(|o|o!=&y){return Err("independent held-out modular difference".into());}
         state=r.next_history;inputs.push(x);decisions.push(decision);
     }}
     let dispatch=DispatchPlan::prepare(&h,&ports,&inputs,&decisions)?;
@@ -46,7 +46,7 @@ fn run(dir:&Path)->Result<(),Box<dyn std::error::Error>>{
         let mut f=OpenOptions::new().write(true).create_new(true).open(dir.join(name))?;
         f.write_all(data.as_bytes())?;f.sync_all()?;
     }
-    println!("PASS learned comparison packet; independent input pairs 9; canonical coefficients 3; no device");
+    println!("PASS learned modular-difference packet; independent input pairs 9; canonical coefficients 3; no device");
     Ok(())
 }
 fn main(){
