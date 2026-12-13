@@ -1,0 +1,110 @@
+#version 450
+// Bounded device-resident monotone repair on the original seven root pairs.
+// One workgroup owns a block for ALL requests. 63 lanes construct the
+// fixed geometry once. Lane zero performs exact frontier contraction;
+// no cross-workgroup synchronization or atomic spinlocks.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Data { uint data[]; };
+layout(std430,binding=6) writeonly buffer Results { uint result[]; };
+layout(push_constant) uniform Params {uint blocks;uint out_words;uint block_length;uint groups;} p;
+const uint D=7u, CAP=64u;
+shared uvec2 obs[189]; // [digit*9+root][raw trit], bit per position
+shared uvec2 equal_mask[63],greater_mask[63];
+shared uvec2 keys[128];
+shared uint costs[128],counts[128],codes[128];
+uvec2 bit_at(uint t){return t<32u?uvec2(1u<<t,0u):uvec2(0u,1u<<(t-32u));}
+bool overlaps(uvec2 a,uvec2 b){return any(notEqual(a&b,uvec2(0u)));}
+uint digit_at(uint x,uint d){for(uint i=0u;i<d;i++)x/=3u;return x%3u;}
+uint root_at(uint x,uint d){for(uint i=0u;i<d;i++)x/=9u;return x%9u;}
+int bal(int x){return (x+13)%3-1;}
+void emit_row(uint at,uint status,uint cost,uint count,uint code){
+ result[at]=status;result[at+1u]=cost;result[at+2u]=count;result[at+3u]=code;
+}
+// Return 1 repaired, 2 empty, 3 frontier cap. Cost/count/code are
+// meaningful only on success. Merge exactly equal complete separator keys.
+uint contract_roots(uint mask[7],uint old_code,out uint best_cost,out uint best_count,out uint best_code){
+ uint src=0u,dst=CAP,n=1u;
+ keys[0]=uvec2(0xffffffffu);costs[0]=0u;counts[0]=1u;codes[0]=0u;
+ for(int di=6;di>=0;di--){
+  uint d=uint(di),next_n=0u,old_root=root_at(old_code,d);
+  for(uint a=0u;a<n;a++){
+   uint i=src+a;
+   for(uint r=0u;r<9u;r++){
+    if((mask[d]&(1u<<r))==0u)continue;
+    uint q=9u*d+r;
+    if(overlaps(keys[i],greater_mask[q]))continue;
+    uvec2 key=keys[i]&equal_mask[q];
+    uint cost=costs[i]+uint(r!=old_root),code=9u*codes[i]+r;
+    uint j=0u;
+    while(j<next_n){if(all(equal(keys[dst+j],key)))break;j++;}
+    if(j==next_n){
+     if(next_n==CAP)return 3u;
+     next_n++;
+     keys[dst+j]=key;costs[dst+j]=cost;counts[dst+j]=counts[i];codes[dst+j]=code;
+    }else if(cost<costs[dst+j]){
+     costs[dst+j]=cost;counts[dst+j]=counts[i];codes[dst+j]=code;
+    }else if(cost==costs[dst+j]){
+     counts[dst+j]+=counts[i];codes[dst+j]=min(codes[dst+j],code);
+    }
+   }
+  }
+  if(next_n==0u)return 2u;
+  n=next_n;uint swap=src;src=dst;dst=swap;
+ }
+ best_cost=8u;best_count=0u;best_code=0u;
+ for(uint a=0u;a<n;a++){
+  uint i=src+a;
+  if(costs[i]<best_cost){best_cost=costs[i];best_count=counts[i];best_code=codes[i];}
+  else if(costs[i]==best_cost){best_count+=counts[i];best_code=min(best_code,codes[i]);}
+ }
+ return 1u;
+}
+void main(){
+ uint lane=gl_LocalInvocationID.x,b=gl_WorkGroupID.x;
+ uint vocab=data[0],rounds=data[1];
+ if(lane<63u){
+  uint d=lane/9u,r=lane%9u,q=data[2u+d]/3u;
+  int v=int(q%3u)-1;q/=3u;int j=int(q%3u)-1;q/=3u;int k=int(q%3u)-1;
+  int x=int(r%3u)-1,z=int(r/3u)-1;
+  uint bound=digit_at(vocab-1u,d);
+  uvec2 o[3];o[0]=uvec2(0u);o[1]=uvec2(0u);o[2]=uvec2(0u);
+  uvec2 e=uvec2(0u),g=uvec2(0u);
+  for(uint t=0u;t<p.block_length;t++){
+   int value;
+   if(t==0u)value=x;
+   else if(t==1u)value=z;
+   else{value=bal(j+k*x+v*z);x=z;z=value;}
+   uint a=uint(value+1);uvec2 bit=bit_at(t);o[a]|=bit;
+   if(a==bound)e|=bit;else if(a>bound)g|=bit;
+  }
+  for(uint a=0u;a<3u;a++)obs[3u*lane+a]=o[a];
+  equal_mask[lane]=e;greater_mask[lane]=g;
+ }
+ barrier();
+ if(lane!=0u||b>=p.blocks)return;
+ uint base=9u+b*(8u+2u*rounds),code=data[base],mask[7];
+ for(uint d=0u;d<D;d++)mask[d]=data[base+1u+d];
+ bool stopped=false;
+ for(uint s=0u;s<rounds;s++){
+  uint at=b*p.out_words+4u*s;
+  if(stopped){emit_row(at,0u,0u,0u,code);continue;}
+  uint t=data[base+8u+2u*s],token=data[base+9u+2u*s];
+  uvec2 bit=bit_at(t);uint next_mask[7];bool unchanged=true,empty=false;
+  for(uint d=0u;d<D;d++){
+   uint pull=0u,a=digit_at(token,d);
+   for(uint r=0u;r<9u;r++)if(overlaps(obs[3u*(9u*d+r)+a],bit))pull|=1u<<r;
+   next_mask[d]=mask[d]&pull;
+   empty=empty||next_mask[d]==0u;
+   unchanged=unchanged&&((next_mask[d]&(1u<<root_at(code,d)))!=0u);
+  }
+  uint status=1u,cost=0u,count=1u,next_code=code;
+  if(empty)status=2u;
+  else if(!unchanged)status=contract_roots(next_mask,code,cost,count,next_code);
+  if(status==1u){
+   code=next_code;for(uint d=0u;d<D;d++)mask[d]=next_mask[d];
+   emit_row(at,status,cost,count,code);
+  }else{
+   emit_row(at,status,0u,0u,code);stopped=true;
+  }
+ }
+}
