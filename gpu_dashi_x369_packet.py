@@ -58,3 +58,29 @@ def validate_packet(p):
         np.asarray(gather or [0],dtype=np.uint32),
         literal_array if len(literals) else np.zeros((1,2),dtype=np.uint32))
     return bank,_pairs(p["history"],n*w,width),out
+
+def validate_credit_packet(p):
+    """Checked numeric histogram packet; no semantic inference on host."""
+    keys={"schema","vocab","width","digits","windows","transitions","counts"}
+    if not isinstance(p,dict) or set(p)!=keys or p["schema"]!="x369.credit-batch.v1":
+        raise ValueError("X369 credit packet schema")
+    vocab,width,digits,windows,transitions=_ints(
+        [p[k] for k in ("vocab","width","digits","windows","transitions")],5)
+    if (not 2<=vocab<=65536 or not 1<=digits<=11 or
+        not 3**(digits-1)<vocab<=3**digits or not digits+65<=width<=2048 or
+        2*width+digits+5>4096 or not 1<=windows<=1000000 or
+        not windows<=transitions<=2*windows):
+        raise ValueError("X369 credit packet carrier")
+    counts=_ints(p["counts"],digits*36,0,windows)
+    for i in range(digits):
+        k=i*36
+        if sum(counts[k:k+9])!=windows or sum(counts[k+9:k+36])!=transitions-windows:
+            raise ValueError("X369 credit histogram mass")
+    rows=39366
+    groups=(digits*rows+63)//64
+    # Keep the original eight binding ABI. Only bindings 0 and 6
+    # are read/written by the credit kernel. Others are inert dummies.
+    bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
+    h=np.zeros((1,2),dtype=np.uint32)
+    return bank,h,[(np.asarray(counts,dtype=np.uint32),
+        np.zeros(1,dtype=np.int32),(digits,rows,transitions,groups))]
