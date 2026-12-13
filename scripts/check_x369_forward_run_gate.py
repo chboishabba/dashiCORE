@@ -42,6 +42,7 @@ def main():
               ROOT/"scripts/check_x369_block_section.py",
               ROOT/"scripts/check_x369_ranked_block_reference.py",
               ROOT/"scripts/check_x369_collective_reference.py",
+              ROOT/"scripts/check_x369_device_repair_reference.py",
               ROOT/"tests/test_x369_packed_queue_policy.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
@@ -50,6 +51,7 @@ def main():
               ROOT/"gpu_shaders/x369_ternary_selected_ports.comp",
               ROOT/"gpu_shaders/x369_ternary_credit_batch.comp",
               ROOT/"gpu_shaders/x369_ternary_block_section.comp",
+              ROOT/"gpu_shaders/x369_ternary_block_repair.comp",
               ROOT/"check_dashi_native_build.py", Path(__file__).resolve()]
     hashes = {str(x.relative_to(ROOT)):digest(x) for x in owners}
     receipt = dict(schema="x369.host-preflight.v1", status="INCOMPLETE",
@@ -98,6 +100,7 @@ def main():
     step("generation-packet-functional",[sys.executable,ROOT/"scripts/check_x369_generation_packet.py",out/"generation-control"])
     step("ranked-block-reference",[sys.executable,ROOT/"scripts/check_x369_ranked_block_reference.py"])
     step("collective-repair-reference",[sys.executable,ROOT/"scripts/check_x369_collective_reference.py"])
+    step("device-repair-reference",[sys.executable,ROOT/"scripts/check_x369_device_repair_reference.py"])
     step("packed-queue-policy",[sys.executable,"-m","unittest","discover","-s",ROOT/"tests","-p","test_x369_packed_queue_policy.py"])
     step("block-section-functional",[sys.executable,ROOT/"scripts/check_x369_block_section.py",binary,out/"generation-control"])
     receipt["corpus_binary_sha256"]=digest(binary)
@@ -158,6 +161,17 @@ def main():
         receipt["status"]="FAILED_BLOCK_SHADER_IDENTITY";save();return 4
     receipt["block_spv_sha256"]=digest(out/"x369_block_section.spv")
     receipt["block_shader_receipt_sha256"]=digest(out/"block-shader-receipt.json")
+    step("repair-shader-build",[sys.executable,"-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;"
+        "d=Path(sys.argv[1]);code,receipt=build('x369_ternary_block_repair','u32',cache=d/'shader-cache');"
+        "(d/'x369_block_repair.spv').write_bytes(code);"
+        "(d/'repair-shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",out,ROOT])
+    step("repair-shader-validation",["spirv-val","--target-env","vulkan1.0",out/"x369_block_repair.spv"])
+    repair=json.loads((out/"repair-shader-receipt.json").read_text())
+    if repair.get("binary_sha256")!=digest(out/"x369_block_repair.spv"):
+        receipt["status"]="FAILED_REPAIR_SHADER_IDENTITY";save();return 4
+    receipt["repair_spv_sha256"]=digest(out/"x369_block_repair.spv")
+    receipt["repair_shader_receipt_sha256"]=digest(out/"repair-shader-receipt.json")
     if any(digest(ROOT/x)!=h for x,h in hashes.items()):
         receipt["status"]="SOURCE_CHANGED"
         save()
