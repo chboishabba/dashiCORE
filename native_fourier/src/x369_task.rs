@@ -407,6 +407,103 @@ pub fn corpus_architecture(vocab:u32)->Result<TaskArchitecture,&'static str>{
         readout,readout_features:vec![(0..width).map(|site|Binding::History{expert:0,site}).collect()],
         input_codes:codes.clone(),output_codes:codes})
 }
+/// Source-independent support carrier. The projected sign alone is
+/// insufficient: both, neither and missing must remain distinguishable.
+/// The fourth flag is source authentication, not truth or learned weight.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct SupportAxis{
+    pub present:bool,pub positive:bool,pub negative:bool,pub authenticated:bool,
+}
+impl SupportAxis{
+    pub fn trits(self)->Result<[i8;5],&'static str>{
+        if !self.present&&(self.positive||self.negative||self.authenticated){
+            return Err("missing support cannot have evidence or authentication");
+        }
+        Ok([self.positive as i8-self.negative as i8,self.present as i8,
+            self.positive as i8,self.negative as i8,self.authenticated as i8])
+    }
+    pub fn from_trits(v:[i8;5])->Result<Self,&'static str>{
+        if v[1..].iter().any(|&t|t!=0&&t!=1){return Err("support flag carrier");}
+        let s=Self{present:v[1]==1,positive:v[2]==1,negative:v[3]==1,authenticated:v[4]==1};
+        if s.trits()?!=v{return Err("support projection/residual mismatch");}
+        Ok(s)
+    }
+}
+pub const SUPPORT_AXES:usize=13;
+pub const SUPPORT_TRITS:usize=5*SUPPORT_AXES;
+/// An explicit chart (a bounded candidate, not recovered semantic
+/// wiring). Addresses identify original lexical and support coordinates.
+/// Each computational site has a declared pair of operand indices.
+/// Output readout touches declared history sites, not lexical digits alone.
+#[derive(Clone,Debug)]
+pub struct ParallelChart{
+    pub lexical_width:usize,pub width:usize,
+    pub lexical_map:Vec<usize>,pub support_map:Vec<usize>,
+    pub readout_sites:Vec<usize>,
+}
+impl ParallelChart{
+    pub fn new(vocab:u32,width:usize)->Result<Self,&'static str>{
+        if !(2..=65536).contains(&vocab){return Err("parallel vocabulary");}
+        let mut d=1usize;let mut n=3u32;while n<vocab{d+=1;n*=3;}
+        if width<d+SUPPORT_TRITS||width>2048{return Err("parallel chart width");}
+        // Deterministic, declared initial candidate. Every support
+        // coordinate is addressable by a local synthesis. Not all sites
+        // are consumed by this initial readout; discovery may refine it.
+        Ok(Self{lexical_width:d,width,lexical_map:(0..width).map(|i|i%d).collect(),
+            support_map:(0..width).map(|i|d+i%SUPPORT_TRITS).collect(),
+            readout_sites:(0..d).collect()})
+    }
+    fn check(&self)->Result<(),&'static str>{
+        if self.lexical_width==0||self.lexical_width>11||self.width>2048||
+            self.width<self.lexical_width+SUPPORT_TRITS||
+            self.lexical_map.len()!=self.width||self.support_map.len()!=self.width||
+            self.readout_sites.len()!=self.lexical_width||
+            self.lexical_map.iter().any(|&i|i>=self.lexical_width)||
+            self.support_map.iter().any(|&i|i<self.lexical_width||i>=self.lexical_width+SUPPORT_TRITS)||
+            self.readout_sites.iter().any(|&i|i>=self.width){
+            return Err("parallel chart address");
+        }
+        Ok(())
+    }
+    pub fn frame(&self,a:&TaskArchitecture,token:u32,axes:&[SupportAxis;SUPPORT_AXES])
+        ->Result<Field,&'static str>{
+        self.check()?;
+        if a.network.width!=self.width||a.output_codes.width!=self.lexical_width{
+            return Err("parallel architecture/frame identity");
+        }
+        let mut x=a.input_codes.encode(token)?.trits();
+        if x.len()!=self.width{return Err("parallel input width");}
+        for (i,axis) in axes.iter().enumerate(){
+            let offset=self.lexical_width+5*i;
+            x[offset..offset+5].copy_from_slice(&axis.trits()?);
+        }
+        Field::from_trits(&x)
+    }
+    pub fn architecture(&self,vocab:u32)->Result<TaskArchitecture,&'static str>{
+        use crate::x369::Variable;
+        use crate::x369_junction_learning::Expert;
+        self.check()?;
+        let mut a=corpus_architecture(vocab)?;
+        if a.output_codes.width!=self.lexical_width{return Err("parallel lexical width");}
+        let entries=(0..vocab).map(|id|{
+            let mut x=a.input_codes.encode(id)?.trits();x.resize(self.width,0);
+            Ok((id,Field::from_trits(&x)?))
+        }).collect::<Result<Vec<_>,&'static str>>()?;
+        a.input_codes=TokenCodebook::new(entries)?;
+        // Cross-term support is not a pretrained coefficient.
+        // All four local coefficients are acquired by the same Junction.
+        let f=Basis{variables:vec![
+            Variable::Gather{input:0,map:self.lexical_map.clone()},
+            Variable::Gather{input:0,map:self.support_map.clone()}],
+            terms:vec![vec![],vec![0],vec![1],vec![0,1]]};
+        let t=Basis{variables:vec![Variable::Input(0),Variable::Input(2)],
+            terms:vec![vec![0],vec![1]]};
+        a.network=Network{width:self.width,experts:vec![Expert{f,t}]};
+        a.readout_features=vec![self.readout_sites.iter().map(|&site|Binding::History{expert:0,site}).collect()];
+        a.credit_shape()?;Ok(a)
+    }
+}
+
 impl TaskArchitecture{
     pub fn reset_history(&self)->Result<Vec<Field>,&'static str>{
         (0..self.network.experts.len()).map(|_|Field::constant(self.network.width,0)).collect()
@@ -576,6 +673,63 @@ mod tests{
         }
         assert!(a.input_codes.encode(2048).is_err());
         assert!(a.output_codes.decode(&Field::from_trits(&[1;7]).unwrap()).is_err());
+    }
+
+    #[test]
+    fn parallel_frame_keeps_missing_neutral_conflicting_and_authentication_distinct(){
+        let states=[
+            SupportAxis{present:false,positive:false,negative:false,authenticated:false},
+            SupportAxis{present:true,positive:false,negative:false,authenticated:true},
+            SupportAxis{present:true,positive:true,negative:false,authenticated:true},
+            SupportAxis{present:true,positive:false,negative:true,authenticated:true},
+            SupportAxis{present:true,positive:true,negative:true,authenticated:true}];
+        let chart=ParallelChart::new(2048,384).unwrap();
+        let a=chart.architecture(2048).unwrap();
+        assert_eq!(a.network.width,384);
+        assert_eq!(a.output_codes.width,7);
+        let mut seen=std::collections::BTreeSet::new();
+        for state in states{
+            let t=state.trits().unwrap();assert_eq!(SupportAxis::from_trits(t).unwrap(),state);
+            assert!(seen.insert(t));
+            let x=chart.frame(&a,41,&[state;SUPPORT_AXES]).unwrap().trits();
+            assert_eq!(&x[..7],a.output_codes.encode(41).unwrap().trits().as_slice());
+            assert_eq!(&x[7..12],&t);
+        }
+        assert!(SupportAxis::from_trits([0,0,1,1,0]).is_err());
+        assert!(SupportAxis::from_trits([1,1,0,0,1]).is_err());
+        // Actual forward widths are independent; a shape is not a
+        // certificate that multi-step acquisition fits the budget.
+        let q=a.credit_shape().unwrap();
+        let coeff=q.blocks.iter().map(|b|vec![1;b.basis.len()]).collect::<Vec<_>>();
+        let m=a.lower_member(&coeff,crate::x369_junction_learning::Score{loss:0,count:None},
+            crate::x369_junction_learning::Work::default()).unwrap();
+        let x=chart.frame(&a,41,&[states[2];SUPPORT_AXES]).unwrap();
+        assert_eq!(m.predict_field(&x,&a.reset_history().unwrap()).unwrap().readout.width(),7);
+    }
+
+    #[test]
+    fn actual_joint_field_learning_distinguishes_same_lexical_input(){
+        use crate::x369_junction_learning::{Expert,CreditBank};
+        let basis=|i|Basis{variables:vec![Variable::Input(i)],terms:vec![vec![0]]};
+        let input=TokenCodebook::new(vec![(10,f(&[0,0])),(11,f(&[1,0]))]).unwrap();
+        let output=TokenCodebook::new(vec![(10,f(&[-1])),(11,f(&[1]))]).unwrap();
+        let a=TaskArchitecture{network:Network{width:2,experts:vec![Expert{f:basis(0),t:basis(2)}]},
+            router:Basis{variables:vec![],terms:vec![vec![]]},
+            route_features:vec![vec![Binding::Constant(1)]],
+            readout:basis(0),readout_features:vec![vec![Binding::History{expert:0,site:1}]],
+            input_codes:input,output_codes:output};
+        let eps=[FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![(f(&[0,-1]),10)]},
+                 FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![(f(&[0,1]),11)]}];
+        let b=Budget{cells:1000000,work:100000000,scope:16};
+        let first=a.unroll_fields_with_penalty(&eps[..1],None).unwrap();
+        let mut bank=CreditBank::new(&first.junction,first.learned_blocks).unwrap();
+        bank.observe(&first.junction,first.learned_blocks,b).unwrap().unwrap();
+        let second=a.unroll_fields_with_penalty(&eps[1..],None).unwrap();
+        let s=bank.observe(&second.junction,second.learned_blocks,b).unwrap().unwrap();
+        let m=a.lower_member(&s.coefficients,s.optimum,s.work).unwrap();
+        assert_eq!(m.evaluate_fields(&eps).unwrap().exact,2);
+        assert_eq!(m.predict_field(&f(&[0,-1]),&a.reset_history().unwrap()).unwrap().token,Some(10));
+        assert_eq!(m.predict_field(&f(&[0,1]),&a.reset_history().unwrap()).unwrap().token,Some(11));
     }
 
 }
