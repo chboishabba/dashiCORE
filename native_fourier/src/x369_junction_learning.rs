@@ -3,7 +3,7 @@
 //! No coefficient product enumeration. Dense tables only on explicitly
 //! charged local trace scopes and induced separators; no universal clock.
 use crate::x369_conditional_learning::Affine;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap,BTreeSet};
 
 fn bal(x:i8)->i8{(x+1).rem_euclid(3)-1}
 fn trit(x:i8)->bool{(-1..=1).contains(&x)}
@@ -44,12 +44,12 @@ impl Work{
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Score{pub loss:u64,pub count:u128}
+pub struct Score{pub loss:u64,pub count:Option<u128>}
 impl Score{
-    fn one()->Self{Self{loss:0,count:1}}
+    fn one()->Self{Self{loss:0,count:Some(1)}}
     fn product(self,b:Self)->Result<Self,&'static str>{
         Ok(Self{loss:self.loss.checked_add(b.loss).ok_or("network loss overflow")?,
-            count:self.count.checked_mul(b.count).ok_or("network exact count overflow")?})
+            count:self.count.zip(b.count).and_then(|(a,b)|a.checked_mul(b))})
     }
 }
 #[derive(Clone)]
@@ -84,6 +84,8 @@ fn restrict_block(block:&Block,scope:&[usize],values:&[i8],work:&mut Work,b:Budg
 }
 #[derive(Debug)]
 pub struct Solution{
+    /// Count None means exact positive count exceeded u128; optimum loss
+    /// and witnessed member remain exact (no count is fabricated).
     pub optimum:Score,
     /// One deterministic optimal trace and its explicit zero-free-coordinate
     /// section. The count, not this section, represents all optimal fits.
@@ -131,7 +133,7 @@ impl Junction{
             for i in 0..len{
                 work.pay(1,b)?;
                 let a=restrict_block(block,&scope,&digits(i,scope.len()),&mut work,b)?;
-                rows.push(a.map(|a|Score{loss:0,count:3u128.pow(a.dimension() as u32)}));
+                rows.push(a.map(|a|Score{loss:0,count:Some(3u128.pow(a.dimension() as u32))}));
             }
             factors.push(Factor{scope,rows});
         }
@@ -142,7 +144,7 @@ impl Junction{
                 work.pay(1+l.terms.len(),b)?;
                 let v=digits(i,scope.len());
                 let y=l.terms.iter().fold(0,|s,(c,a)|bal(s+*c*a.read(&scope,&v)));
-                rows.push(if y==l.target{Some(Score::one())}else{l.penalty.map(|loss|Score{loss,count:1})});
+                rows.push(if y==l.target{Some(Score::one())}else{l.penalty.map(|loss|Score{loss,count:Some(1)})});
             }
             factors.push(Factor{scope,rows});
         }
@@ -179,7 +181,7 @@ impl Junction{
                     }
                     if let Some(q)=joint{
                         match &mut best{
-                            Some(p) if p.loss==q.loss=>p.count=p.count.checked_add(q.count).ok_or("network count overflow")?,
+                            Some(p) if p.loss==q.loss=>p.count=p.count.zip(q.count).and_then(|(a,b)|a.checked_add(b)),
                             Some(p) if p.loss<q.loss=>(),
                             _=>{best=Some(q);choice=a;}
                         }
@@ -273,10 +275,16 @@ impl Network{
             if j.variables+w>4096{return Err("network trace scope");}
             let v=(j.variables..j.variables+w).map(Atom::Var).collect();j.variables+=w;Ok(v)
         };
+        // Intern complete causal prefixes, not merely equal current outputs.
+        // An extended prefix acquires its transition only when a successor
+        // really needs it; endpoint-only prefixes never allocate unused h'.
+        struct Prefix{before:Vec<Vec<Atom>>,after:Option<Vec<Vec<Atom>>>,outputs:Vec<Option<Vec<Atom>>>}
+        let mut nodes=vec![Prefix{before:vec![vec![Atom::Const(0);w];n],
+            after:Some(vec![vec![Atom::Const(0);w];n]),outputs:vec![None;n]}];
+        let mut paths=BTreeMap::<(usize,Vec<i8>,Vec<usize>),usize>::new();
         for ep in episodes{
             if ep.steps.is_empty()||ep.steps.len()>4096||ep.labels.is_empty(){return Err("episode word/label scope");}
-            let mut h=vec![vec![Atom::Const(0);w];n];
-            let mut last_outputs=vec![None;n];
+            let mut parent=0;
             for (t,step) in ep.steps.iter().enumerate(){
                 if step.x.len()!=w||step.x.iter().any(|&x|!trit(x))||step.selected.is_empty()||
                     step.selected.iter().any(|&e|e>=n)||
@@ -285,28 +293,42 @@ impl Network{
                 }
                 let x=step.x.iter().copied().map(Atom::Const).collect::<Vec<_>>();
                 let last=t+1==ep.steps.len();
-                last_outputs.fill(None);
-                for &e in &step.selected{
-                    let ex=&self.experts[e];let y=fresh(&mut j)?;
-                    for i in 0..w{
-                        let k=self.block_id(e,false,i);
-                        j.blocks[k].equations.push(Equation{inputs:Self::atoms(&ex.f,&[&x,&h[e]],i),output:y[i]});
+                let key=(parent,step.x.clone(),step.selected.clone());
+                let node=if let Some(&node)=paths.get(&key){node}else{
+                    let h=nodes[parent].after.as_ref().ok_or("unpaid prefix transition")?.clone();
+                    let mut outputs=vec![None;n];
+                    for &e in &step.selected{
+                        let ex=&self.experts[e];let y=fresh(&mut j)?;
+                        for i in 0..w{
+                            let k=self.block_id(e,false,i);
+                            j.blocks[k].equations.push(Equation{inputs:Self::atoms(&ex.f,&[&x,&h[e]],i),output:y[i]});
+                        }
+                        outputs[e]=Some(y);
                     }
-                    if !last{
+                    let node=nodes.len();
+                    nodes.push(Prefix{before:h,after:None,outputs});
+                    paths.insert(key,node);node
+                };
+                if !last&&nodes[node].after.is_none(){
+                    let mut h=nodes[node].before.clone();
+                    for &e in &step.selected{
+                        let ex=&self.experts[e];
+                        let y=nodes[node].outputs[e].as_ref().ok_or("missing selected prefix output")?;
                         let z=fresh(&mut j)?;
                         for i in 0..w{
                             let k=self.block_id(e,true,i);
-                            j.blocks[k].equations.push(Equation{inputs:Self::atoms(&ex.t,&[&h[e],&x,&y],i),output:z[i]});
+                            j.blocks[k].equations.push(Equation{inputs:Self::atoms(&ex.t,&[&h[e],&x,y],i),output:z[i]});
                         }
                         h[e]=z;
                     }
-                    last_outputs[e]=Some(y);
+                    nodes[node].after=Some(h);
                 }
+                parent=node;
             }
             for l in &ep.labels{
                 let mut terms=Vec::new();
                 for &(c,e,i) in &l.terms{
-                    let y=last_outputs.get(e).and_then(|x|x.as_ref()).and_then(|x|x.get(i))
+                    let y=nodes[parent].outputs.get(e).and_then(|x|x.as_ref()).and_then(|x|x.get(i))
                         .ok_or("readout outside last selected outputs")?;
                     terms.push((c,*y));
                 }
@@ -420,7 +442,7 @@ mod tests{
             ep(vec![1,1],0,Some(3)),ep(vec![1,1],1,Some(1))];
         let j=n.unroll(&train).unwrap();let s=j.solve(B).unwrap().unwrap();
         // Six unconstrained coefficients: two unused F and four T.
-        assert_eq!(s.optimum,Score{loss:1,count:729});
+        assert_eq!(s.optimum,Score{loss:1,count:Some(729)});
         let ports=n.lower(&s).unwrap();let h=vec![Field::from_trits(&[0,0]).unwrap();2];
         for (x,y) in [(vec![0,1],1),(vec![1,0],-1),(vec![1,1],0)]{
             let r=execute_selected(&Field::from_trits(&x).unwrap(),&h,&ports,
@@ -448,4 +470,30 @@ mod tests{
         }
         assert_eq!(out.unwrap().trits()[1],1);
     }
+    #[test]
+    fn shared_prefix_is_lazily_extended_and_reused(){
+        let f=b(vec![Variable::Input(0),Variable::Input(1)],vec![vec![0],vec![1]]);
+        let t=b(vec![Variable::Input(2)],vec![vec![0]]);
+        let n=Network{width:1,experts:vec![Expert{f,t}]};
+        let first=Step{x:vec![1],selected:vec![0]};
+        let label=Readout{terms:vec![(1,0,0)],target:1,penalty:None};
+        let short=Episode{steps:vec![first.clone()],labels:vec![label.clone()]};
+        let long=Episode{steps:vec![first,Step{x:vec![0],selected:vec![0]}],labels:vec![label]};
+        let j=n.unroll(&[short.clone(),long.clone(),short,long]).unwrap();
+        assert_eq!(j.variables,3);assert_eq!(j.blocks[0].equations.len(),2);
+        assert_eq!(j.blocks[1].equations.len(),1);assert_eq!(j.labels.len(),4);
+        let s=j.solve(B).unwrap().unwrap();
+        assert_eq!(s.optimum,Score{loss:0,count:Some(2)});
+    }
+    #[test]
+    fn count_overflow_does_not_destroy_exact_loss_or_witness(){
+        let mut j=Junction{variables:0,blocks:Vec::new(),labels:Vec::new()};
+        for _ in 0..200{
+            j.blocks.push(Block{arity:0,basis:vec![vec![]],equations:Vec::new()});
+        }
+        let s=j.solve(B).unwrap().unwrap();
+        assert_eq!(s.optimum,Score{loss:0,count:None});
+        assert_eq!(s.coefficients.len(),200);
+    }
+
 }
