@@ -367,8 +367,8 @@ fn block_commit(p:&BlockSection,m:&TaskModel,a:&TaskArchitecture,table:&Path,b:B
         }
     }
     let rows=sections.iter().map(|r|r.as_ref().map_or("null".to_string(),|v|format!("{:?}",v))).collect::<Vec<_>>();
-    println!("{{\"completed_blocks\":{},\"empty_blocks\":{},\"completed_unknown_tokens\":{},\"native_triples_checked\":{},\"root_masks\":{:?},\"section_counts\":{:?},\"continuation_states\":{},\"glue_work\":{},\"sections\":[{}]}}",
-        completed,sections.len()-completed,unknown,checked,masks,ranked.counts,ranked.continuation_states,ranked.charged_work,rows.join(","));
+    println!("{{\"completed_blocks\":{},\"empty_blocks\":{},\"completed_unknown_tokens\":{},\"native_triples_checked\":{},\"root_masks\":{:?},\"section_counts\":{:?},\"continuation_states\":{},\"distinct_fibres\":{},\"glue_work\":{},\"sections\":[{}]}}",
+        completed,sections.len()-completed,unknown,checked,masks,ranked.counts,ranked.continuation_states,ranked.distinct_fibres,ranked.charged_work,rows.join(","));
     Ok(())
 }
 fn run()->R<()>{
