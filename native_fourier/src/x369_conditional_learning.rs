@@ -13,15 +13,15 @@ fn features(basis:&[Vec<usize>],input:&[i8])->Vec<i8>{
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct Affine{
+pub(crate) struct Affine{
     k:usize,
     // Canonical RREF with RHS as final entry; pivots normalized to +1.
     rows:Vec<(usize,Vec<i8>)>,
 }
 impl Affine{
-    fn new(k:usize)->Self{Self{k,rows:Vec::new()}}
-    fn dimension(&self)->usize{self.k-self.rows.len()}
-    fn restrict(&self,q:&[i8],target:i8)->Option<Self>{
+    pub(crate) fn new(k:usize)->Self{Self{k,rows:Vec::new()}}
+    pub(crate) fn dimension(&self)->usize{self.k-self.rows.len()}
+    pub(crate) fn restrict(&self,q:&[i8],target:i8)->Option<Self>{
         let mut a=q.to_vec();a.push(target);
         for (j,r) in &self.rows{
             let c=a[*j];if c!=0{
@@ -42,7 +42,7 @@ impl Affine{
         Some(Self{k:self.k,rows})
     }
     // Explicit free coordinates, not silent default completion.
-    fn member(&self,free:&[i8])->Result<Vec<i8>,&'static str>{
+    pub(crate) fn member(&self,free:&[i8])->Result<Vec<i8>,&'static str>{
         if free.len()!=self.dimension()||free.iter().any(|&x|!trit(x)){
             return Err("invalid affine free coordinates");
         }
