@@ -228,7 +228,7 @@ fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,res
         let ep=parallel_episode(&chart,&a,row)?;
         let q=a.unroll_fields_with_penalty(std::slice::from_ref(&ep),Some(1))?;
         let mut next=bank.clone();let now=std::time::Instant::now();
-        let s=next.observe(&q.junction,q.learned_blocks,b)?.ok_or("parallel training hard obstruction")?;
+        let s=next.observe_consumers(&q.junction,q.learned_blocks,b)?.ok_or("parallel training hard obstruction")?;
         let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
         let actual=m.evaluate_fields(&[ep])?;
         let prev=bank.score_member(&s.coefficients)?.ok_or("old hard evidence lost")?;
