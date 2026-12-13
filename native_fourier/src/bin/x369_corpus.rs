@@ -4,6 +4,7 @@
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
 use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS};
+use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
 
@@ -312,6 +313,26 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
+        Some("parallel-generation-plan") if args.len()>=10&&args.len()<=73=>{
+            // source identity checkpoint steps output cells work scope prompt...
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            if !identity(&args[2]){return fail("generation corpus identity");}
+            let steps:usize=args[4].parse()?;
+            if steps==0||steps>64{return fail("resident generation step limit");}
+            let b=budget(&args[6..9])?;
+            let prompt=args[9..].iter().map(|v|v.parse()).collect::<Result<Vec<u32>,_>>()?;
+            let arch=format!("parallel-panel-v2-w{}",c.width);
+            let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&arch,b)?;
+            batch_prefix(&c,bank.windows())?;
+            let a=ParallelChart::new(c.vocab,c.width)?.transported_architecture(c.vocab)?;
+            let m=model(&a,&bank,b)?;
+            let p=GenerationPlan::prepare(&m,c.vocab,&prompt,steps)?;
+            let oracle=GenerationPlan::oracle(&m,&prompt,steps)?;
+            let dir=Path::new(&args[5]);fs::create_dir(dir)?;
+            fs::write(dir.join("dispatch.json"),p.json())?;
+            fs::write(dir.join("oracle.json"),oracle)?;
+            Ok(())
+        },
         Some("parallel-credit-plan") if args.len()==3=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             println!("{}",batch_prefix(&c,args[2].parse()?)?.json());Ok(())
@@ -411,7 +432,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-commit (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-commit|parallel-generation-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
