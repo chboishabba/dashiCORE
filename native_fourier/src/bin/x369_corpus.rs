@@ -180,10 +180,10 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
  // causal alignment, and hashes are checked by the Leech owner.
  // No hidden lookup, floating score, or target-derived evidence.
 struct ParallelStep{token:u32,target:u32,axes:[SupportAxis;SUPPORT_AXES]}
-struct ParallelCorpus{vocab:u32,width:usize,rows:Vec<Vec<ParallelStep>>}
+struct ParallelCorpus{vocab:u32,width:usize,transported:bool,rows:Vec<Vec<ParallelStep>>}
 fn parallel_corpus(path:&Path)->R<ParallelCorpus>{
     let raw=read(path,64<<20)?;let mut it=raw.split_whitespace();
-    if it.next()!=Some("X369PARALLEL1"){return fail("parallel stream version");}
+    let transported=match it.next(){Some("X369PARALLEL1")=>false,Some("X369PARALLEL2")=>true,_=>return fail("parallel stream version")};
     let vocab:u32=num(&mut it)?;let width:usize=num(&mut it)?;let n:usize=num(&mut it)?;
     ParallelChart::new(vocab,width)?;
     if n==0||n>1_000_000{return fail("parallel stream shape");}
@@ -206,7 +206,7 @@ fn parallel_corpus(path:&Path)->R<ParallelCorpus>{
         rows.push(row);
     }
     if it.next().is_some(){return fail("extra parallel stream data");}
-    Ok(ParallelCorpus{vocab,width,rows})
+    Ok(ParallelCorpus{vocab,width,transported,rows})
 }
 fn parallel_episode(chart:&ParallelChart,a:&TaskArchitecture,row:&[ParallelStep])->R<FieldEpisode>{
     Ok(FieldEpisode{initial:a.reset_history()?,steps:row.iter().map(|s|
@@ -214,8 +214,9 @@ fn parallel_episode(chart:&ParallelChart,a:&TaskArchitecture,row:&[ParallelStep]
 }
 fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,resume:&str)->R<()>{
     if max_new==0||max_new>4096{return fail("training update budget");}
-    let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.architecture(c.vocab)?;
-    let arch=format!("parallel-panel-v1-w{}",c.width);
+    let chart=ParallelChart::new(c.vocab,c.width)?;
+    let a=if c.transported{chart.transported_architecture(c.vocab)?}else{chart.architecture(c.vocab)?};
+    let arch=format!("parallel-panel-v{}-w{}",if c.transported{2}else{1},c.width);
     let shape=a.credit_shape()?;
     let mut bank=if resume=="-"{CreditBank::new(&shape,shape.blocks.len())?}
         else{restore_arch(Path::new(resume),id,c.vocab,&arch,b)?};
@@ -245,8 +246,9 @@ fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,res
 }
 fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
     if base>=c.vocab{return fail("baseline address");}
-    let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.architecture(c.vocab)?;
-    let arch=format!("parallel-panel-v1-w{}",c.width);
+    let chart=ParallelChart::new(c.vocab,c.width)?;
+    let a=if c.transported{chart.transported_architecture(c.vocab)?}else{chart.architecture(c.vocab)?};
+    let arch=format!("parallel-panel-v{}-w{}",if c.transported{2}else{1},c.width);
     let bank=restore_arch(path,id,c.vocab,&arch,b)?;
     if bank.windows()==0{return fail("untrained checkpoint");}
     let m=model(&a,&bank,b)?;let now=std::time::Instant::now();let mut all=TokenMetrics::default();
