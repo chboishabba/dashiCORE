@@ -62,7 +62,7 @@ def validate_packet(p):
 def validate_credit_packet(p):
     """Checked numeric histogram packet; no semantic inference on host."""
     keys={"schema","vocab","width","digits","windows","transitions","counts"}
-    if not isinstance(p,dict) or set(p)!=keys or p["schema"]!="x369.credit-batch.v1":
+    if not isinstance(p,dict) or set(p)!=keys or p["schema"]!="x369.credit-batch.v2":
         raise ValueError("X369 credit packet schema")
     vocab,width,digits,windows,transitions=_ints(
         [p[k] for k in ("vocab","width","digits","windows","transitions")],5)
@@ -76,7 +76,7 @@ def validate_credit_packet(p):
         k=i*36
         if sum(counts[k:k+9])!=windows or sum(counts[k+9:k+36])!=transitions-windows:
             raise ValueError("X369 credit histogram mass")
-    rows=39366
+    rows=81
     groups=(digits*rows+63)//64
     # Keep the original eight binding ABI. Only bindings 0 and 6
     # are read/written by the credit kernel. Others are inert dummies.
