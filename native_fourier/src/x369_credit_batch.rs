@@ -107,8 +107,10 @@ impl BatchCredit{
         let chart=ParallelChart::new(self.vocab,self.width)?;
         let shape=chart.transported_architecture(self.vocab)?.credit_shape()?;
         let n:usize=shape.blocks.iter().map(|x|x.basis.len()).sum();
-        let ops=MEMBERS+2*self.digits*CLASSES+n;
-        let cells=2*CLASSES+self.digits*CLASSES+n;
+        // Conservative logical work charge: original chart classification,
+        // class parity, two root messages, and original witness materialization.
+        let ops=32*MEMBERS+64*self.digits*CLASSES+4*n;
+        let cells=4*CLASSES+self.digits*CLASSES+3*n;
         if ops>b.work||cells>b.cells||b.scope<10||n!=6*self.width+1+2*self.digits{
             return Err("quotient contraction budget/shape");
         }
@@ -136,7 +138,7 @@ impl BatchCredit{
                     flat[slot]=t;
                 }
             }
-            if flat[6*self.width]!=if route==0{-1}else{1}{return Err("route witness mismatch");}
+            if flat[6*self.width]!=(if route==0{-1}else{1}){return Err("route witness mismatch");}
             let free=n.checked_sub(1+9*self.digits).ok_or("quotient private scope")?;
             count=count.zip(3u128.checked_pow(free as u32)).and_then(|(a,b)|a.checked_mul(b));
             match &mut best{
@@ -242,6 +244,17 @@ mod tests{
             assert_eq!(bank.score_member(&coeff).unwrap(),Some(u64::from(table[j])));
             assert_eq!(batch.score_member(&coeff).unwrap(),Some(u64::from(table[j])));
         }
+        let compact=h.class_reference();
+        let compressed=h.quotient_bank(&compact,b).unwrap();
+        let s=h.quotient_optimum(&compact,b).unwrap();
+        let old=bank.optimum(b).unwrap().unwrap();
+        assert_eq!(s.optimum,old.optimum);
+        assert_eq!(compressed.score_member(&s.coefficients).unwrap(),Some(s.optimum.loss));
+        for j in 0..MEMBERS{assert_eq!(table[j],compact[BatchCredit::class(j)]);}
+        let mut counts=[[0usize;CLASSES];2];
+        for j in 0..MEMBERS{counts[j/19683][BatchCredit::class(j)]+=1;}
+        assert_eq!(counts[0],counts[1]);assert!(counts[0].iter().all(|&n|n>0));
+        let mut bad=compact;bad[0]^=1;assert!(h.quotient_optimum(&bad,b).is_err());
         let mut bad=table;bad[0]^=1;assert!(h.verified_bank(&bad,b).is_err());
     }
 }
