@@ -202,6 +202,61 @@ fn anchored_factor(block:&Block,eq:&Equation,coeff:&[i8],work:&mut Work,b:Budget
     }
     Ok(Factor{scope,rows})
 }
+// Exact reduced F3 polynomial in ORIGINAL coefficient addresses.
+// x^3=x as a function on trits. No scalar magnitude, new learned
+// owner or loss approximation. Intermediate monomials are budgeted.
+type CreditPolynomial=BTreeMap<Vec<usize>,i8>;
+fn polynomial_constant(t:i8)->CreditPolynomial{
+    if t==0{BTreeMap::new()}else{BTreeMap::from([(Vec::new(),t)])}
+}
+fn polynomial_variable(i:usize)->CreditPolynomial{BTreeMap::from([(vec![i],1)])}
+fn polynomial_add(out:&mut CreditPolynomial,key:Vec<usize>,v:i8,work:&mut Work,b:Budget)
+    ->Result<(),&'static str>{
+    work.pay(1+key.len(),b)?;
+    if v==0{return Ok(());}
+    let t=bal(out.get(&key).copied().unwrap_or(0)+v);
+    if t==0{out.remove(&key);}
+    else{
+        if !out.contains_key(&key){work.store(1,b)?;}
+        out.insert(key,t);
+    }
+    Ok(())
+}
+fn polynomial_mul(a:&CreditPolynomial,c:&CreditPolynomial,work:&mut Work,b:Budget)
+    ->Result<CreditPolynomial,&'static str>{
+    let mut out=CreditPolynomial::new();
+    for (x,&p) in a{for (y,&q) in c{
+        work.pay(1+x.len()+y.len(),b)?;
+        let mut m=x.clone();m.extend(y);m.sort_unstable();
+        let mut key=Vec::new();let mut i=0;
+        while i<m.len(){
+            let mut k=i+1;while k<m.len()&&m[k]==m[i]{k+=1;}
+            key.push(m[i]);if (k-i)%2==0{key.push(m[i]);}i=k;
+        }
+        polynomial_add(&mut out,key,bal(p*q),work,b)?;
+    }}
+    Ok(out)
+}
+fn polynomial_label_factor(p:&CreditPolynomial,l:&Label,work:&mut Work,b:Budget)
+    ->Result<Factor,&'static str>{
+    let scope=p.keys().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    work.check_scope(scope.len(),b)?;
+    let n=3usize.checked_pow(scope.len() as u32).ok_or("polynomial label scope overflow")?;
+    // Charge enumeration before allocating any table. A soft label has
+    // one row per assignment; hard labels retain only compatible rows.
+    let terms=p.iter().map(|(m,&c)|(m.iter().map(|i|scope.binary_search(i).unwrap()).collect::<Vec<_>>(),c))
+        .collect::<Vec<_>>();
+    let cost=1+scope.len()+terms.iter().map(|(m,_)|1+m.len()).sum::<usize>();
+    let mut rows=BTreeMap::new();
+    for i in 0..n{
+        work.pay(cost,b)?;
+        let key=digits(i,scope.len());
+        let y=terms.iter().fold(0i8,|s,(m,c)|bal(s+m.iter().fold(*c,|v,&k|bal(v*key[k]))));
+        let loss=if y==l.target{0}else if let Some(w)=l.penalty{w}else{continue;};
+        work.store(1,b)?;rows.insert(key,Score{loss,count:Some(1)});
+    }
+    Ok(Factor{scope,rows})
+}
 enum CoefficientChart{Trace,Separator(Vec<usize>),Anchored(Vec<i8>)}
 // Indexed natural join on common trace coordinates. Count once per
 // compatible pair; assignment uniqueness prevents duplicate products.
@@ -561,6 +616,68 @@ impl CreditBank{
         }
         Ok(Some(factors))
     }
+    /// Consumer-wise exact projection: each total causal trace has a
+    /// unique value for a fixed coefficient member, so substituting
+    /// its reduced polynomial in each consumer separately preserves
+    /// the complete retained loss relation. No cross-label trace join
+    /// is necessary. Zero-valued input monomials disappear BEFORE
+    /// enumerating coefficient rows. Resource refusals remain atomic.
+    fn project_consumers(&self,j:&Junction,learned:usize,work:&mut Work,b:Budget)
+        ->Result<Option<Vec<Factor>>,&'static str>{
+        self.check_window(j,learned)?;
+        let mut producers=vec![None;j.variables];
+        let mut fixed=vec![None;j.blocks.len()];
+        for (i,block) in j.blocks.iter().enumerate(){
+            if i>=learned{
+                fixed[i]=match anchored_coefficients(block,work,b)?{
+                    None=>return Ok(None),Some(Some(c))=>Some(c),
+                    Some(None)=>return Err("unidentified structural coefficient"),
+                };
+            }
+            for (k,e) in block.equations.iter().enumerate(){
+                if let Atom::Var(v)=e.output{producers[v]=Some((i,k));}
+            }
+        }
+        let mut trace=Vec::<CreditPolynomial>::with_capacity(j.variables);
+        for producer in producers{
+            let (i,k)=producer.ok_or("missing polynomial producer")?;
+            let block=&j.blocks[i];let eq=&block.equations[k];
+            let mut out=CreditPolynomial::new();
+            for (term,monomial) in block.basis.iter().enumerate(){
+                let mut p=if let Some(ref c)=fixed[i]{polynomial_constant(c[term])}
+                    else{polynomial_variable(self.slots[i][term])};
+                work.store(p.len(),b)?;
+                for &arg in monomial{
+                    let constant;
+                    let x=match eq.inputs[arg]{
+                        Atom::Const(t)=>{constant=polynomial_constant(t);&constant},
+                        Atom::Var(v)=>trace.get(v).ok_or("noncausal polynomial predecessor")?,
+                    };
+                    p=polynomial_mul(&p,x,work,b)?;
+                    if p.is_empty(){break;}
+                }
+                for (m,v) in p{polynomial_add(&mut out,m,v,work,b)?;}
+            }
+            trace.push(out);
+        }
+        let mut factors=Vec::new();
+        for l in &j.labels{
+            let mut p=CreditPolynomial::new();
+            for &(c,a) in &l.terms{
+                if c==0{continue;}
+                match a{
+                    Atom::Const(t)=>polynomial_add(&mut p,Vec::new(),bal(c*t),work,b)?,
+                    Atom::Var(v)=>for (m,&t) in &trace[v]{
+                        polynomial_add(&mut p,m.clone(),bal(c*t),work,b)?;
+                    }
+                }
+            }
+            let f=polynomial_label_factor(&p,l,work,b)?;
+            if f.rows.is_empty(){return Ok(None);}
+            factors.push(Self::simplify(f,work,b)?);
+        }
+        Ok(Some(factors))
+    }
     /// Remove an axis only when the complete three-point fibre has the
     /// same loss at every retained row. Do not sum a learned coordinate.
     fn simplify(mut f:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
@@ -678,9 +795,17 @@ impl CreditBank{
     /// optimum share one work/cell budget. A refusal leaves the previous
     /// credit bank (including all nonoptimal rows) unchanged.
     pub fn observe(&mut self,j:&Junction,learned:usize,b:Budget)->Result<Option<Solution>,&'static str>{
+        self.observe_inner(j,learned,b,false)
+    }
+    pub fn observe_consumers(&mut self,j:&Junction,learned:usize,b:Budget)->Result<Option<Solution>,&'static str>{
+        self.observe_inner(j,learned,b,true)
+    }
+    fn observe_inner(&mut self,j:&Junction,learned:usize,b:Budget,consumers:bool)->Result<Option<Solution>,&'static str>{
         let mut work=Work::default();
         work.store(self.rows(),b)?;work.pay(self.rows(),b)?;
-        let Some(fs)=self.project_window(j,learned,&mut work,b)? else{return Ok(None);};
+        let projected=if consumers{self.project_consumers(j,learned,&mut work,b)?}
+            else{self.project_window(j,learned,&mut work,b)?};
+        let Some(fs)=projected else{return Ok(None);};
         let mut next=self.clone();
         for f in fs{if !next.accumulate(f,&mut work,b)?{return Ok(None);}}
         let Some(s)=next.optimum_inner(&mut work,b)? else{return Ok(None);};
