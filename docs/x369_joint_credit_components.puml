@@ -4,9 +4,16 @@ skinparam componentStyle rectangle
 skinparam shadowing false
 left to right direction
 actor "Corpus / task owner" as Source
+actor "SLR native context owner" as SLR
+rectangle "Leech orchestration (no model arithmetic)" {
+  component "Reviewed prefix alignment\nExisting support readback" as Align
+  component "Cumulative campaign\nBounded checkpoints" as Campaign
+}
 rectangle "dashiCORE native Rust" {
   component "Token-code boundary\nOriginal token addresses" as Codes
+  component "Parallel packed frame\nLexical address + support residual" as Frame
   component "Task acquisition\nUnknown route, F, T, readout" as Task
+  component "Causal demand restriction\nKeep original free owners" as Demand
   component "Canonical constituent fabric\nSeparate contextual histories" as Fabric
   component "Junction contraction\nTrace / coefficient / anchored charts" as Solver
   component "Retained credit bank\nCoefficient loss factors; no old traces" as Credit
@@ -19,8 +26,15 @@ rectangle "Existing GPU ownership" {
   component "Resident selected F/T\nExplicit schedule today" as Resident
 }
 Source --> Codes : admitted original token windows
-Codes --> Task
-Task --> Fabric : candidate attachments
+SLR --> Align : native context bytes
+Source --> Align : reviewed causal prefix
+Align --> Frame : 13 addressed axes
+Codes --> Frame : independent lexical address
+Frame --> Task
+Task --> Demand : framed consumer labels
+Demand --> Solver : retained causal predecessors
+Campaign --> Run : train / dev milestones
+Task ..> Fabric : existing candidate API; loop not yet active
 Fabric --> Solver : compatible relations
 Task --> Solver : original independent family
 Solver --> Credit : project each reset window
@@ -28,7 +42,8 @@ Credit --> Solver : exact retained relation
 Credit --> Run : exclusive checkpoints
 Run --> Credit : restore without replay
 Solver --> Model : witnessed representative
-Run --> Model : evaluate / generate
+Run --> Model : evaluate / lexical generate
+Frame --> Model : explicit inference input
 Model ..> Resident : dynamic route/readout unpaid
 Preflight --> Lease : accepted host receipt required
 Lease --> Resident : bounded diagnostic only
@@ -36,5 +51,6 @@ note bottom of Solver
 All primitive learned values are trits.
 Counts, costs and addresses are metadata.
 Loss/count equality is not semantic transfer authority.
+Live semantic generation and autonomous sharing remain open.
 end note
 @enduml
