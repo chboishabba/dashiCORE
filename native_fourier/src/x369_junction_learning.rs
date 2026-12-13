@@ -228,6 +228,63 @@ fn join(a:Factor,c:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
     }
     Ok(Factor{scope,rows})
 }
+// Shared separator elimination. A strict subset of variables may be
+// eliminated, retaining the remaining coefficient relation unchanged.
+fn eliminate(mut factors:Vec<Factor>,mut todo:BTreeSet<usize>,work:&mut Work,b:Budget)
+    ->Result<Option<(Vec<Factor>,Vec<Choice>)>,&'static str>{
+    let mut choices=Vec::new();
+    while !todo.is_empty(){
+            let mut best=None;
+            // Min induced scope; charge planning scans as well as joins.
+            for &v in &todo{
+                work.pay(factors.len().max(1),b)?;
+                let s=union(factors.iter().filter(|f|f.scope.binary_search(&v).is_ok()).map(|f|f.scope.as_slice()));
+                if s.is_empty(){return Err("unbound trace variable");}
+                let key=(s.len(),v);
+                if best.as_ref().map_or(true,|(k,_)|key<*k){best=Some((key,s));}
+            }
+            let ((_,v),full)=best.ok_or("no network separator")?;todo.remove(&v);
+            let (mut bucket,rest):(Vec<_>,Vec<_>)=factors.into_iter().partition(|f|f.scope.binary_search(&v).is_ok());
+            factors=rest;
+            work.check_scope(full.len(),b)?;
+            bucket.sort_by_key(|f|f.rows.len());
+            let mut it=bucket.into_iter();
+            let mut joint=it.next().ok_or("empty separator bucket")?;
+            for other in it{joint=join(joint,other,work,b)?;if joint.rows.is_empty(){return Ok(None);}}
+            let pos=joint.scope.binary_search(&v).unwrap();
+            let scope=full.iter().copied().filter(|&i|i!=v).collect::<Vec<_>>();
+            let mut rows=BTreeMap::<Vec<i8>,Score>::new();let mut arg=BTreeMap::new();
+            for (mut key,q) in joint.rows{
+                work.pay(1,b)?;
+                let a=key.remove(pos);
+                match rows.get_mut(&key){
+                    Some(p) if p.loss==q.loss=>p.count=p.count.zip(q.count).and_then(|(a,b)|a.checked_add(b)),
+                    Some(p) if p.loss<q.loss=>(),
+                    Some(p)=>{*p=q;arg.insert(key,a);},
+                    None=>{work.store(1,b)?;rows.insert(key.clone(),q);arg.insert(key,a);}
+                }
+            }
+            if rows.is_empty(){return Ok(None);}
+            factors.push(Factor{scope:scope.clone(),rows});
+            choices.push(Choice{variable:v,scope,arg});
+        }
+
+    Ok(Some((factors,choices)))
+}
+fn label_factor(l:&Label,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
+    let scope=atoms_scope(l.terms.iter().map(|t|t.1));
+    work.check_scope(scope.len(),b)?;
+    let len=3usize.checked_pow(scope.len() as u32).ok_or("label scope overflow")?;
+    let mut rows=BTreeMap::new();
+    for i in 0..len{
+        work.pay(1+l.terms.len(),b)?;
+        let v=digits(i,scope.len());
+        let y=l.terms.iter().fold(0,|s,(c,a)|bal(s+*c*a.read(&scope,&v)));
+        if y==l.target{work.store(1,b)?;rows.insert(v,Score::one());}
+        else if let Some(loss)=l.penalty{work.store(1,b)?;rows.insert(v,Score{loss,count:Some(1)});}
+    }
+    Ok(Factor{scope,rows})
+}
 #[derive(Debug)]
 pub struct Solution{
     /// Count None means exact positive count exceeded u128; optimum loss
@@ -319,19 +376,9 @@ impl Junction{
             }
         }
         for l in &self.labels{
-            let scope=atoms_scope(l.terms.iter().map(|t|t.1));
-            work.check_scope(scope.len(),b)?;
-            let len=3usize.checked_pow(scope.len() as u32).ok_or("label scope overflow")?;
-            let mut rows=BTreeMap::new();
-            for i in 0..len{
-                work.pay(1+l.terms.len(),b)?;
-                let v=digits(i,scope.len());
-                let y=l.terms.iter().fold(0,|s,(c,a)|bal(s+*c*a.read(&scope,&v)));
-                if y==l.target{work.store(1,b)?;rows.insert(v,Score::one());}
-                else if let Some(loss)=l.penalty{work.store(1,b)?;rows.insert(v,Score{loss,count:Some(1)});}
-            }
-            if rows.is_empty(){return Ok(None);}
-            factors.push(Factor{scope,rows});
+            let f=label_factor(l,&mut work,b)?;
+            if f.rows.is_empty(){return Ok(None);}
+            factors.push(f);
         }
         // Separate independent incidence components before planning.
         // Otherwise repeatedly scanning all width-W factors dominates
@@ -361,43 +408,10 @@ impl Junction{
             }else{constant.push(f);}
         }
         let mut choices=Vec::new();
-        for (_, (mut todo,mut factors)) in components{
+        for (_, (todo,factors)) in components{
 
-        while !todo.is_empty(){
-            let mut best=None;
-            // Min induced scope; charge planning scans as well as joins.
-            for &v in &todo{
-                work.pay(factors.len().max(1),b)?;
-                let s=union(factors.iter().filter(|f|f.scope.binary_search(&v).is_ok()).map(|f|f.scope.as_slice()));
-                if s.is_empty(){return Err("unbound trace variable");}
-                let key=(s.len(),v);
-                if best.as_ref().map_or(true,|(k,_)|key<*k){best=Some((key,s));}
-            }
-            let ((_,v),full)=best.ok_or("no network separator")?;todo.remove(&v);
-            let (mut bucket,rest):(Vec<_>,Vec<_>)=factors.into_iter().partition(|f|f.scope.binary_search(&v).is_ok());
-            factors=rest;
-            work.check_scope(full.len(),b)?;
-            bucket.sort_by_key(|f|f.rows.len());
-            let mut it=bucket.into_iter();
-            let mut joint=it.next().ok_or("empty separator bucket")?;
-            for other in it{joint=join(joint,other,&mut work,b)?;if joint.rows.is_empty(){return Ok(None);}}
-            let pos=joint.scope.binary_search(&v).unwrap();
-            let scope=full.iter().copied().filter(|&i|i!=v).collect::<Vec<_>>();
-            let mut rows=BTreeMap::<Vec<i8>,Score>::new();let mut arg=BTreeMap::new();
-            for (mut key,q) in joint.rows{
-                work.pay(1,b)?;
-                let a=key.remove(pos);
-                match rows.get_mut(&key){
-                    Some(p) if p.loss==q.loss=>p.count=p.count.zip(q.count).and_then(|(a,b)|a.checked_add(b)),
-                    Some(p) if p.loss<q.loss=>(),
-                    Some(p)=>{*p=q;arg.insert(key,a);},
-                    None=>{work.store(1,b)?;rows.insert(key.clone(),q);arg.insert(key,a);}
-                }
-            }
-            if rows.is_empty(){return Ok(None);}
-            factors.push(Factor{scope:scope.clone(),rows});
-            choices.push(Choice{variable:v,scope,arg});
-        }
+        let Some((factors,local_choices))=eliminate(factors,todo,&mut work,b)? else{return Ok(None);};
+        choices.extend(local_choices);
             constant.extend(factors);
         }
         let mut score=Score::one();
