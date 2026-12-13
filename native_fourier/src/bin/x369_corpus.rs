@@ -5,6 +5,7 @@
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
 use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
+use dashi_native_fourier::x369_block_section::BlockSection;
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
 
@@ -310,9 +311,77 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
         verified_ns,start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
     Ok(())
 }
+// Block completion uses the learned RESET-window law, not the
+// original continuous-history AR recurrence. Every emitted triple is
+// independently replayed through the original task before acceptance.
+fn block_input(path:&Path,vocab:u32)->R<Vec<Vec<Option<u32>>>>{
+    let raw=read(path,8<<20)?;let mut it=raw.split_whitespace();
+    if it.next()!=Some("X369BLOCK1"){return fail("block stream version");}
+    let n:usize=num(&mut it)?;let l:usize=num(&mut it)?;
+    if !(1..=4096).contains(&n)||!(3..=64).contains(&l){return fail("block stream extent");}
+    let mut rows=Vec::new();
+    for _ in 0..n{
+        let mut row=Vec::new();
+        for _ in 0..l{
+            let x:i64=num(&mut it)?;
+            if x== -1{row.push(None);}
+            else if x>=0&&x<i64::from(vocab){row.push(Some(x as u32));}
+            else{return fail("block anchor address");}
+        }
+        rows.push(row);
+    }
+    if it.next().is_some(){return fail("extra block anchor data");}
+    Ok(rows)
+}
+fn block_plan(c:&ParallelCorpus,id:&str,checkpoint:&Path,anchors:&Path,b:Budget)
+    ->R<(BlockSection,TaskModel,TaskArchitecture)>{
+    let arch=format!("parallel-panel-v2-w{}",c.width);
+    let bank=restore_arch(checkpoint,id,c.vocab,&arch,b)?;
+    let h=batch_prefix(c,bank.windows())?;
+    let a=ParallelChart::new(c.vocab,c.width)?.transported_architecture(c.vocab)?;
+    let shape=a.credit_shape()?;bank.compatible_window(&shape,shape.blocks.len())?;
+    let s=bank.optimum(b)?.ok_or("block checkpoint empty")?;
+    if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("block checkpoint witness");}
+    let classes=h.member_classes(&s.coefficients)?;
+    let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
+    Ok((BlockSection::new(c.vocab,classes,block_input(anchors,c.vocab)?)?,m,a))
+}
+fn block_commit(p:&BlockSection,m:&TaskModel,a:&TaskArchitecture,table:&Path,b:Budget)->R<()>{
+    let n=p.anchors.len()*p.classes.len();
+    let mut raw=Vec::new();fs::File::open(table)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
+    if raw.len()!=4*n{return fail("block GPU root mask extent");}
+    let masks=raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
+    let sections=p.complete(&masks,b.work)?;
+    let mut completed=0usize;let mut unknown=0usize;let mut checked=0usize;
+    for (row,anchors) in sections.iter().zip(&p.anchors){
+        if let Some(row)=row{
+            completed+=1;unknown+=anchors.iter().filter(|v|v.is_none()).count();
+            for triplet in row.windows(3){
+                let h=a.reset_history()?;
+                let h=m.predict(triplet[0],&h)?.next_history;
+                let got=m.predict(triplet[1],&h)?.token;
+                if got!=Some(triplet[2]){return fail("block original reset law replay mismatch");}
+                checked+=1;
+            }
+        }
+    }
+    let rows=sections.iter().map(|r|r.as_ref().map_or("null".to_string(),|v|format!("{:?}",v))).collect::<Vec<_>>();
+    println!("{{\"completed_blocks\":{},\"empty_blocks\":{},\"completed_unknown_tokens\":{},\"native_triples_checked\":{},\"root_masks\":{:?},\"sections\":[{}]}}",
+        completed,sections.len()-completed,unknown,checked,masks,rows.join(","));
+    Ok(())
+}
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
+        Some("parallel-block-plan")|Some("parallel-block-commit") if args.len()==9=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            if !identity(&args[2]){return fail("block corpus identity");}
+            let b=budget(&args[6..9])?;
+            let (p,m,a)=block_plan(&c,&args[2],Path::new(&args[3]),Path::new(&args[4]),b)?;
+            if args[0]=="parallel-block-plan"{
+                fs::write(Path::new(&args[5]),p.json())?;Ok(())
+            }else{block_commit(&p,&m,&a,Path::new(&args[5]),b)}
+        },
         Some("parallel-generation-plan") if args.len()>=10&&args.len()<=73=>{
             // source identity checkpoint steps output cells work scope prompt...
             let c=parallel_corpus(Path::new(&args[1]))?;
@@ -432,7 +501,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-commit|parallel-generation-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
