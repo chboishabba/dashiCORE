@@ -1,0 +1,147 @@
+//! Host-only functional LILA runner. Native Rust acquisition and generation.
+//! Corpus bytes and tokenizer identity are verified by the existing Leech
+//! orchestration boundary; this binary accepts only its explicit token stream.
+//! No GPU device, float learner, historical checkpoint or expected GPU oracle.
+use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
+use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics};
+use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
+
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+const ARCH:&str="radix-local-v1";
+fn fail<T>(e:&'static str)->R<T>{Err(e.into())}
+fn read(path:&Path,max:usize)->R<String>{
+    let mut s=String::new();
+    fs::File::open(path)?.take((max+1) as u64).read_to_string(&mut s)?;
+    if s.len()>max{return fail("input byte budget");}Ok(s)
+}
+fn num<T:std::str::FromStr>(it:&mut std::str::SplitWhitespace<'_>)->R<T>{
+    it.next().ok_or("missing input number")?.parse().map_err(|_|"invalid input number".into())
+}
+fn identity(s:&str)->bool{s.len()==64&&s.bytes().all(|v|v.is_ascii_digit()||(b'a'..=b'f').contains(&v))}
+struct Corpus{vocab:u32,rows:Vec<Vec<u32>>}
+fn corpus(path:&Path)->R<Corpus>{
+    let raw=read(path,64<<20)?;let mut it=raw.split_whitespace();
+    if it.next()!=Some("X369TOKENS1"){return fail("token stream version");}
+    let vocab:u32=num(&mut it)?;let n:usize=num(&mut it)?;
+    if !(2..=65536).contains(&vocab)||n==0||n>1_000_000{return fail("token stream shape");}
+    let mut rows=Vec::new();
+    for _ in 0..n{
+        let k:usize=num(&mut it)?;if !(2..=65).contains(&k){return fail("bounded corpus episode");}
+        let r=(0..k).map(|_|num(&mut it)).collect::<R<Vec<u32>>>()?;
+        if r.iter().any(|&t|t>=vocab){return fail("token address outside original vocabulary");}
+        rows.push(r);
+    }
+    if it.next().is_some(){return fail("extra token stream data");}
+    Ok(Corpus{vocab,rows})
+}
+fn budget(a:&[String])->R<Budget>{
+    if a.len()!=3{return fail("budget needs cells work scope");}
+    let b=Budget{cells:a[0].parse()?,work:a[1].parse()?,scope:a[2].parse()?};
+    if b.cells==0||b.work==0||b.scope==0||b.cells>10_000_000||b.work>1_000_000_000||b.scope>24{
+        return fail("runner resource budget");
+    }
+    Ok(b)
+}
+fn restore(path:&Path,id:&str,vocab:u32,b:Budget)->R<CreditBank>{
+    let s=read(path,128<<20)?;let (head,body)=s.split_once('\n').ok_or("model header")?;
+    if head!=format!("X369MODEL1 {ARCH} {vocab} {id}"){return fail("checkpoint source/architecture identity");}
+    Ok(CreditBank::restore(body,b.cells,b.scope)?)
+}
+fn save(dir:&Path,id:&str,vocab:u32,bank:&CreditBank)->R<PathBuf>{
+    let dst=dir.join(format!("credit_{:08}.x369",bank.windows()));
+    let tmp=dir.join(format!(".credit_{:08}.pending",bank.windows()));
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    writeln!(f,"X369MODEL1 {ARCH} {vocab} {id}")?;
+    f.write_all(bank.snapshot().as_bytes())?;f.sync_all()?;drop(f);
+    // Exclusive publication on the same local filesystem. A crash before
+    // publication leaves a pending file, never a falsely valid checkpoint.
+    fs::hard_link(&tmp,&dst)?;fs::remove_file(&tmp)?;fs::File::open(dir)?.sync_all()?;
+    Ok(dst)
+}
+fn model(a:&TaskArchitecture,bank:&CreditBank,b:Budget)->R<TaskModel>{
+    let s=bank.optimum(b)?.ok_or("empty retained model family")?;
+    if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("retained optimum witness mismatch");}
+    Ok(a.lower_member(&s.coefficients,s.optimum,s.work)?)
+}
+fn print_metrics(m:TokenMetrics,baseline:u64,elapsed:u128){
+    println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"constant_baseline_exact\":{},\"elapsed_ns\":{}}}",
+        m.tokens,m.exact,m.invalid,m.trit_loss,baseline,elapsed);
+}
+fn run()->R<()>{
+    let args=std::env::args().skip(1).collect::<Vec<_>>();
+    match args.first().map(String::as_str){
+        Some("train") if args.len()==9=>{
+            // train tokens identity output max_new cells work scope resume-or-
+            let c=corpus(Path::new(&args[1]))?;let id=&args[2];if !identity(id){return fail("corpus identity");}
+            let dir=Path::new(&args[3]);let max_new:usize=args[4].parse()?;let b=budget(&args[5..8])?;
+            if max_new==0||max_new>4096{return fail("training update budget");}
+            let a=corpus_architecture(c.vocab)?;
+            let q=a.unroll_tokens_with_penalty(&[a.corpus_episode(&c.rows[0])?],Some(1))?;
+            let mut bank=if args[8]=="-"{CreditBank::new(&q.junction,q.learned_blocks)?}
+                else{restore(Path::new(&args[8]),id,c.vocab,b)?};
+            bank.compatible_window(&q.junction,q.learned_blocks)?;
+            if bank.windows()>c.rows.len(){return fail("checkpoint cursor outside training stream");}
+            fs::create_dir_all(dir)?;
+            let start=bank.windows();let end=start.saturating_add(max_new).min(c.rows.len());
+            for row in &c.rows[start..end]{
+                let ep=a.corpus_episode(row)?;
+                let q=a.unroll_tokens_with_penalty(std::slice::from_ref(&ep),Some(1))?;
+                let mut next=bank.clone();let now=std::time::Instant::now();
+                let s=next.observe(&q.junction,q.learned_blocks,b)?.ok_or("training hard obstruction")?;
+                let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
+                let actual=m.evaluate_tokens(&[ep])?;
+                let prev=bank.score_member(&s.coefficients)?.ok_or("old hard evidence lost")?;
+                if next.score_member(&s.coefficients)?!=Some(s.optimum.loss)||
+                    prev.checked_add(actual.trit_loss)!=Some(s.optimum.loss){
+                    return fail("native task replay disagrees with accumulated credit");
+                }
+                let dst=save(dir,id,c.vocab,&next)?;
+                bank=next;
+                println!("{{\"windows\":{},\"total_windows\":{},\"trit_loss\":{},\"retained_rows\":{},\"retained_factors\":{},\"work\":{},\"peak_scope\":{},\"elapsed_ns\":{},\"checkpoint\":\"{}\"}}",
+                    bank.windows(),c.rows.len(),s.optimum.loss,bank.rows(),bank.factors(),s.work.operations,
+                    s.work.peak_scope,now.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
+                std::io::stdout().flush()?;
+            }
+            Ok(())
+        },
+        Some("eval") if args.len()==8=>{
+            // eval tokens identity checkpoint majority_token cells work scope
+            let c=corpus(Path::new(&args[1]))?;if !identity(&args[2]){return fail("corpus identity");}
+            let base:u32=args[4].parse()?;if base>=c.vocab{return fail("baseline address");}
+            let b=budget(&args[5..8])?;
+            let a=corpus_architecture(c.vocab)?;let bank=restore(Path::new(&args[3]),&args[2],c.vocab,b)?;
+            if bank.windows()==0{return fail("untrained checkpoint");}
+            let episodes=c.rows.iter().map(|r|a.corpus_episode(r)).collect::<Result<Vec<TokenEpisode>,_>>()?;
+            let q=a.unroll_tokens_with_penalty(&episodes[..1],Some(1))?;
+            bank.compatible_window(&q.junction,q.learned_blocks)?;
+            let m=model(&a,&bank,b)?;let now=std::time::Instant::now();
+            let metrics=m.evaluate_tokens(&episodes)?;
+            let baseline=episodes.iter().flat_map(|e|e.tokens.iter()).filter(|(_,y)|*y==base).count() as u64;
+            print_metrics(metrics,baseline,now.elapsed().as_nanos());Ok(())
+        },
+        Some("generate") if args.len()>=9=>{
+            // generate identity vocab checkpoint steps cells work scope prompt...
+            if !identity(&args[1]){return fail("corpus identity");}
+            let vocab:u32=args[2].parse()?;let steps:usize=args[4].parse()?;
+            if steps==0||steps>4096||args.len()>4104{return fail("generation scope");}
+            let b=budget(&args[5..8])?;
+            let prompt=args[8..].iter().map(|v|v.parse()).collect::<Result<Vec<u32>,_>>()?;
+            let a=corpus_architecture(vocab)?;let bank=restore(Path::new(&args[3]),&args[1],vocab,b)?;
+            if bank.windows()==0{return fail("untrained checkpoint");}
+            let m=model(&a,&bank,b)?;let mut h=a.reset_history()?;
+            for &t in &prompt[..prompt.len()-1]{h=m.predict(t,&h)?.next_history;}
+            let mut t=*prompt.last().unwrap();let mut out=Vec::new();let mut refused=false;
+            let now=std::time::Instant::now();
+            for _ in 0..steps{
+                let p=m.predict(t,&h)?;let Some(id)=p.token else{refused=true;break;};
+                out.push(id);t=id;h=p.next_history;
+            }
+            // The prefix is retained even if the model later refuses to
+            // emit a token outside the vocabulary. No nearest-token repair.
+            println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
+            Ok(())
+        },
+        _=>fail("usage: x369_corpus train|eval|generate (see native receiver roadmap)"),
+    }
+}
+fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
