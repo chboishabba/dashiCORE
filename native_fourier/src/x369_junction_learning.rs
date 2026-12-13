@@ -615,6 +615,36 @@ impl CreditBank{
         self.check_window(j,learned)
     }
 
+    pub fn shape_junction(&self)->Junction{
+        Junction{variables:0,blocks:self.shapes.iter().map(|(arity,basis)|Block{
+            arity:*arity,basis:basis.clone(),equations:Vec::new()
+        }).collect(),labels:Vec::new()}
+    }
+    /// Candidate sharing is a restriction of retained evidence, never
+    /// destructive replacement of the independent training relation.
+    /// The original Fabric owner supplies the transported coefficient
+    /// equalities. Reconsider this candidate after any new evidence.
+    pub fn candidate_equalities(&self,equalities:&[((usize,usize),(usize,usize))],b:Budget)
+        ->Result<Option<Solution>,&'static str>{
+        let mut work=Work::default();
+        let Some(base)=self.optimum_inner(&mut work,b)? else{return Ok(None);};
+        work.store(self.rows(),b)?;work.pay(self.rows(),b)?;
+        let mut next=self.clone();
+        for &((a,i),(z,j)) in equalities{
+            work.pay(1,b)?;
+            let x=*self.slots.get(a).and_then(|v|v.get(i)).ok_or("credit equality source")?;
+            let y=*self.slots.get(z).and_then(|v|v.get(j)).ok_or("credit equality target")?;
+            if x==y{continue;}
+            work.check_scope(2,b)?;work.store(3,b)?;
+            let f=Factor{scope:vec![x.min(y),x.max(y)],
+                rows:(-1i8..=1).map(|t|(vec![t,t],Score::one())).collect()};
+            if !next.accumulate(f,&mut work,b)?{return Ok(None);}
+        }
+        let Some(s)=next.optimum_inner(&mut work,b)? else{return Ok(None);};
+        if s.optimum.loss<base.optimum.loss{return Err("candidate improved unrestricted evidence optimum");}
+        Ok(if s.optimum.loss==base.optimum.loss{Some(s)}else{None})
+    }
+
     /// Atomic update. Projection, accumulated rows and the final exact
     /// optimum share one work/cell budget. A refusal leaves the previous
     /// credit bank (including all nonoptimal rows) unchanged.
