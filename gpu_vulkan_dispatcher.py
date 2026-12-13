@@ -39,6 +39,9 @@ class VulkanDispatchConfig:
     memory_mode: str = "host_visible"  # "host_visible" (zero-copy) or "device_local" (staged, VRAM-resident)
     shader_float64: bool = False
     expected_pci_bdf: Optional[str] = None  # existing external lease identity
+    # None preserves the existing dispatcher default. Explicit policies
+    # reuse the independently exercised graphics/compute selector.
+    queue_policy: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -176,7 +179,7 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
         physical_device = physical_devices[cfg.device_index]
         if cfg.expected_pci_bdf is not None:
             verify_lease_physical_device(physical_device,cfg.expected_pci_bdf)
-        queue_family_index = _pick_compute_queue_family(physical_device, cfg.queue_family_index)
+        queue_family_index = _pick_compute_queue_family(physical_device, cfg.queue_family_index, cfg.queue_policy)
     except BaseException:
         vk.vkDestroyInstance(instance,None)
         raise
@@ -193,8 +196,33 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
     )
 
 
-def _pick_compute_queue_family(physical_device, preferred: Optional[int] = None) -> int:
+# Exact selector from dashiCORE 2fce981d, original pinned queue diagnostic.
+def select_compute_family(families, compute_bit, graphics_bit, preferred=None, policy="auto"):
+    """Pure selector; explicit requests never fall back."""
+    if policy not in ("auto", "dedicated_compute_required", "graphics_compute_required"):
+        raise ValueError("unknown queue policy")
+    def eligible(p):
+        count, flags = p
+        return count > 0 and bool(flags & compute_bit) and (
+            policy == "auto" or bool(flags & graphics_bit) == (policy == "graphics_compute_required"))
+    if preferred is not None:
+        if type(preferred) is not int or not 0 <= preferred < len(families) or not eligible(families[preferred]):
+            raise ValueError("requested queue family unavailable or incompatible")
+        return preferred
+    candidates = [i for i,p in enumerate(families) if eligible(p)]
+    if policy == "auto":
+        candidates.sort(key=lambda i: bool(families[i][1] & graphics_bit))
+    if not candidates:
+        raise RuntimeError("required compute queue topology unavailable")
+    return candidates[0]
+
+
+
+def _pick_compute_queue_family(physical_device, preferred: Optional[int] = None, policy: Optional[str] = None) -> int:
     queue_families = vk.vkGetPhysicalDeviceQueueFamilyProperties(physical_device)
+    if policy is not None:
+        return select_compute_family([(int(p.queueCount), int(p.queueFlags)) for p in queue_families],
+                                     vk.VK_QUEUE_COMPUTE_BIT, vk.VK_QUEUE_GRAPHICS_BIT, preferred, policy)
     if preferred is not None:
         props = queue_families[preferred]
         if props.queueFlags & vk.VK_QUEUE_COMPUTE_BIT:
