@@ -439,6 +439,240 @@ impl Junction{
     }
 }
 
+/// Persistent exact credit for reset, deterministically unrolled windows.
+/// Only coefficient coordinates survive a window. Unlike keeping the old
+/// optimum, retain every feasible coefficient assignment and its loss,
+/// including currently suboptimal assignments that future credit can favor.
+/// Fixed structural anchors remain outside the learned carrier.
+#[derive(Clone)]
+pub struct CreditBank{
+    shapes:Vec<(usize,Vec<Vec<usize>>)>,
+    slots:Vec<Vec<usize>>,
+    factors:BTreeMap<Vec<usize>,Factor>,
+    windows:usize,
+}
+impl CreditBank{
+    pub fn new(j:&Junction,learned:usize)->Result<Self,&'static str>{
+        j.validate()?;
+        if learned==0||learned>j.blocks.len(){return Err("credit owner count");}
+        let shapes=j.blocks[..learned].iter().map(|b|(b.arity,b.basis.clone())).collect();
+        Self::from_shapes(shapes)
+    }
+    fn from_shapes(shapes:Vec<(usize,Vec<Vec<usize>>)>) -> Result<Self,&'static str>{
+        if shapes.is_empty()||shapes.len()>4096{return Err("credit owner count");}
+        let mut slots=Vec::new();let mut n=0usize;
+        for (arity,basis) in &shapes{
+            if *arity>64||basis.is_empty()||basis.len()>64{return Err("credit basis shape");}
+            let mut seen=BTreeSet::new();
+            for t in basis{
+                if t.len()>128||t.iter().any(|&i|i>=*arity)||t.windows(2).any(|w|w[0]>w[1])||
+                    t.windows(3).any(|w|w[0]==w[2])||!seen.insert(t){return Err("credit basis");}
+            }
+            let end=n.checked_add(basis.len()).ok_or("credit coordinate overflow")?;
+            if end>65536{return Err("credit coordinate budget");}
+            slots.push((n..end).collect());n=end;
+        }
+        Ok(Self{shapes,slots,factors:BTreeMap::new(),windows:0})
+    }
+    pub fn windows(&self)->usize{self.windows}
+    pub fn rows(&self)->usize{self.factors.values().map(|f|f.rows.len()).sum()}
+    pub fn factors(&self)->usize{self.factors.len()}
+    fn coordinates(&self)->usize{self.slots.last().and_then(|v|v.last()).map_or(0,|x|x+1)}
+    fn check_window(&self,j:&Junction,learned:usize)->Result<(),&'static str>{
+        j.validate()?;
+        if learned!=self.shapes.len()||learned>j.blocks.len(){return Err("credit owner identity");}
+        for (b,(arity,basis)) in j.blocks[..learned].iter().zip(&self.shapes){
+            if b.arity!=*arity||&b.basis!=basis{return Err("credit basis identity");}
+        }
+        // The projected multiplicity is a model count only because
+        // every original assignment has exactly one causal extension.
+        let mut defined=vec![false;j.variables];
+        for (i,b) in j.blocks.iter().enumerate(){
+            for e in &b.equations{
+                match e.output{
+                    Atom::Const(_) if i>=learned&&e.inputs.iter().all(|a|matches!(a,Atom::Const(_)))=>(),
+                    Atom::Var(v) if !defined[v]&&e.inputs.iter().all(|a|match a{Atom::Const(_)=>true,Atom::Var(u)=>*u<v})=>defined[v]=true,
+                    _=>return Err("credit window is not a deterministic causal extension"),
+                }
+            }
+        }
+        if defined.iter().any(|v|!*v){return Err("credit window missing producer");}
+        Ok(())
+    }
+    fn project_window(&self,j:&Junction,learned:usize,work:&mut Work,b:Budget)
+        ->Result<Option<Vec<Factor>>,&'static str>{
+        self.check_window(j,learned)?;
+        let n=self.coordinates();
+        let shift=|a:Atom|match a{Atom::Const(_)=>a,Atom::Var(v)=>Atom::Var(n+v)};
+        let mut factors=Vec::new();
+        for (i,block) in j.blocks.iter().enumerate(){
+            let fixed=if i>=learned{
+                match anchored_coefficients(block,work,b)?{
+                    Some(Some(c))=>Some(c),None=>return Ok(None),
+                    Some(None)=>return Err("unidentified structural coefficient"),
+                }
+            }else{None};
+            for eq in &block.equations{
+                let e=Equation{inputs:eq.inputs.iter().copied().map(shift).collect(),output:shift(eq.output)};
+                let f=if let Some(ref c)=fixed{anchored_factor(block,&e,c,work,b)?}
+                    else{coefficient_factor(block,&e,&self.slots[i],work,b)?};
+                if f.rows.is_empty(){return Ok(None);}
+                factors.push(f);
+            }
+        }
+        for l in &j.labels{
+            let l=Label{terms:l.terms.iter().map(|(c,a)|(*c,shift(*a))).collect(),target:l.target,penalty:l.penalty};
+            let f=label_factor(&l,work,b)?;
+            if f.rows.is_empty(){return Ok(None);}factors.push(f);
+        }
+        let todo=(n..n+j.variables).collect::<BTreeSet<_>>();
+        let Some((factors,_))=eliminate(factors,todo,work,b)? else{return Ok(None);};
+        if factors.iter().any(|f|f.scope.iter().any(|&i|i>=n)||
+            f.rows.values().any(|s|s.count!=Some(1))){
+            return Err("credit projection lacks unique local trace certificate");
+        }
+        Ok(Some(factors))
+    }
+    /// Remove an axis only when the complete three-point fibre has the
+    /// same loss at every retained row. Do not sum a learned coordinate.
+    fn simplify(mut f:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
+        let mut i=f.scope.len();
+        while i>0{
+            i-=1;
+            let mut groups=BTreeMap::<Vec<i8>,(Score,usize,bool)>::new();
+            for (key,&s) in &f.rows{
+                work.pay(1,b)?;
+                let mut k=key.clone();k.remove(i);
+                let e=groups.entry(k).or_insert((s,0,true));
+                e.1+=1;e.2 &= e.0==s;
+            }
+            if groups.values().all(|(_,n,e)|*n==3&&*e){
+                work.store(groups.len(),b)?;
+                f.scope.remove(i);
+                f.rows=groups.into_iter().map(|(k,(s,_,_))|(k,s)).collect();
+            }
+        }
+        Ok(f)
+    }
+    fn accumulate(&mut self,mut f:Factor,work:&mut Work,b:Budget)->Result<bool,&'static str>{
+        loop{
+            f=Self::simplify(f,work,b)?;
+            if f.rows.is_empty(){return Ok(false);}
+            if let Some(old)=self.factors.remove(&f.scope){
+                f=join(old,f,work,b)?;
+            }else{self.factors.insert(f.scope.clone(),f);return Ok(true);}
+        }
+    }
+    fn optimum_inner(&self,work:&mut Work,b:Budget)->Result<Option<Solution>,&'static str>{
+        let n=self.coordinates();let mut factors=Vec::new();
+        for f in self.factors.values(){
+            work.check_scope(f.scope.len(),b)?;work.store(f.rows.len(),b)?;work.pay(f.rows.len(),b)?;
+            factors.push(f.clone());
+        }
+        // Coefficients absent from all evidence are still free trits;
+        // they contribute exactly one factor of three when eliminated.
+        let covered=factors.iter().flat_map(|f|f.scope.iter().copied()).collect::<BTreeSet<_>>();
+        for i in 0..n{
+            if !covered.contains(&i){
+                work.store(3,b)?;work.pay(3,b)?;
+                factors.push(Factor{scope:vec![i],rows:(-1i8..=1).map(|t|(vec![t],Score::one())).collect()});
+            }
+        }
+        let Some((factors,choices))=eliminate(factors,(0..n).collect(),work,b)? else{return Ok(None);};
+        let mut score=Score::one();
+        for f in factors{
+            if !f.scope.is_empty(){return Err("credit uneliminated coefficient");}
+            let Some(&s)=f.rows.get(&Vec::new()) else{return Ok(None);};
+            score=score.product(s)?;
+        }
+        let all=(0..n).collect::<Vec<_>>();let mut values=vec![0;n];
+        for c in choices.into_iter().rev(){
+            values[c.variable]=*c.arg.get(&project(&c.scope,&all,&values)).ok_or("credit traceback")?;
+        }
+        let coefficients=self.slots.iter().map(|v|v.iter().map(|&i|values[i]).collect()).collect();
+        Ok(Some(Solution{optimum:score,trace:Vec::new(),coefficients,work:*work}))
+    }
+    pub fn optimum(&self,b:Budget)->Result<Option<Solution>,&'static str>{
+        self.optimum_inner(&mut Work::default(),b)
+    }
+    /// Atomic update. Projection, accumulated rows and the final exact
+    /// optimum share one work/cell budget. A refusal leaves the previous
+    /// credit bank (including all nonoptimal rows) unchanged.
+    pub fn observe(&mut self,j:&Junction,learned:usize,b:Budget)->Result<Option<Solution>,&'static str>{
+        let mut work=Work::default();
+        work.store(self.rows(),b)?;work.pay(self.rows(),b)?;
+        let Some(fs)=self.project_window(j,learned,&mut work,b)? else{return Ok(None);};
+        let mut next=self.clone();
+        for f in fs{if !next.accumulate(f,&mut work,b)?{return Ok(None);}}
+        let Some(s)=next.optimum_inner(&mut work,b)? else{return Ok(None);};
+        next.windows=next.windows.checked_add(1).ok_or("credit window counter overflow")?;
+        *self=next;Ok(Some(s))
+    }
+    /// Text interchange of exact coefficient factors, not latent traces
+    /// or one chosen optimum. All learned coordinates remain trits.
+    /// Outer caller binds source/corpus/architecture and hashes bytes.
+    pub fn snapshot(&self)->String{
+        use std::fmt::Write;
+        let mut s=format!("X369CREDIT1 {} {} {}\n",self.windows,self.shapes.len(),self.factors.len());
+        for (arity,basis) in &self.shapes{
+            write!(s,"{} {}",arity,basis.len()).unwrap();
+            for t in basis{write!(s," {}",t.len()).unwrap();for v in t{write!(s," {}",v).unwrap();}}
+            s.push('\n');
+        }
+        for f in self.factors.values(){
+            write!(s,"{} {}",f.scope.len(),f.rows.len()).unwrap();
+            for i in &f.scope{write!(s," {}",i).unwrap();}s.push('\n');
+            for (key,q) in &f.rows{
+                write!(s,"{}",q.loss).unwrap();
+                for t in key{write!(s," {}",t).unwrap();}s.push('\n');
+            }
+        }
+        s
+    }
+    pub fn restore(raw:&str,max_rows:usize,max_scope:usize)->Result<Self,&'static str>{
+        if raw.len()>128*1024*1024{return Err("credit snapshot byte budget");}
+        let mut it=raw.split_whitespace();
+        fn number<T:std::str::FromStr>(it:&mut std::str::SplitWhitespace<'_>)->Result<T,&'static str>{
+            it.next().ok_or("truncated credit snapshot")?.parse().map_err(|_|"invalid credit snapshot number")
+        }
+        if it.next()!=Some("X369CREDIT1"){return Err("credit snapshot version");}
+        let windows=number(&mut it)?;let owners:usize=number(&mut it)?;let nf:usize=number(&mut it)?;
+        if owners==0||owners>4096||nf>max_rows{return Err("credit snapshot owner/factor budget");}
+        let mut shapes=Vec::new();
+        for _ in 0..owners{
+            let arity:usize=number(&mut it)?;let k:usize=number(&mut it)?;
+            if arity>64||k==0||k>64{return Err("credit snapshot shape");}
+            let mut basis=Vec::new();
+            for _ in 0..k{
+                let m:usize=number(&mut it)?;if m>128{return Err("credit snapshot monomial");}
+                basis.push((0..m).map(|_|number(&mut it)).collect::<Result<Vec<usize>,_>>()?);
+            }
+            shapes.push((arity,basis));
+        }
+        let mut out=Self::from_shapes(shapes)?;out.windows=windows;let mut rows_total=0usize;
+        for _ in 0..nf{
+            let k:usize=number(&mut it)?;let m:usize=number(&mut it)?;
+            rows_total=rows_total.checked_add(m).ok_or("credit snapshot rows overflow")?;
+            if k>max_scope||k>out.coordinates()||m==0||rows_total>max_rows{return Err("credit snapshot row budget");}
+            let scope=(0..k).map(|_|number(&mut it)).collect::<Result<Vec<usize>,_>>()?;
+            if scope.iter().any(|&i|i>=out.coordinates())||scope.windows(2).any(|w|w[0]>=w[1]){
+                return Err("credit snapshot scope");
+            }
+            let mut rows=BTreeMap::new();
+            for _ in 0..m{
+                let loss=number(&mut it)?;
+                let key=(0..k).map(|_|number(&mut it)).collect::<Result<Vec<i8>,_>>()?;
+                if key.iter().any(|&t|!trit(t))||rows.insert(key,Score{loss,count:Some(1)}).is_some(){
+                    return Err("credit snapshot row");
+                }
+            }
+            if out.factors.insert(scope.clone(),Factor{scope,rows}).is_some(){return Err("credit snapshot duplicate scope");}
+        }
+        if it.next().is_some()||out.snapshot()!=raw{return Err("noncanonical credit snapshot");}
+        Ok(out)
+    }
+}
+
 // Source-shaped synchronous unroll. Each selected expert owns a width-W
 // F/T program, with arbitrary within-field gathers, same canonical port
 // order as execute_selected. Cross-expert credit is through the declared
@@ -829,6 +1063,31 @@ mod tests{
         let mut bad=j.clone();bad.blocks[0].equations.push(Equation{
             inputs:vec![Atom::Const(1),Atom::Const(1)],output:Atom::Const(-1)});
         assert!(bad.solve(B).unwrap().is_none());
+    }
+
+    #[test]
+    fn persistent_credit_retains_nonoptimal_models_and_resumes_without_traces(){
+        let window=|target,weight|Junction{variables:1,blocks:vec![Block{
+            arity:1,basis:vec![vec![0]],equations:vec![Equation{inputs:vec![Atom::Const(1)],output:Atom::Var(0)}]
+        }],labels:vec![Label{terms:vec![(1,Atom::Var(0))],target,penalty:weight}]};
+        let a=window(1,Some(1));let mut bank=CreditBank::new(&a,1).unwrap();
+        let s=bank.observe(&a,1,B).unwrap().unwrap();
+        assert_eq!(s.coefficients,vec![vec![1]]);assert_eq!(s.optimum.loss,0);
+        let checkpoint=bank.snapshot();let mut loaded=CreditBank::restore(&checkpoint,100,12).unwrap();
+        let z=window(-1,Some(3));
+        let b=loaded.observe(&z,1,B).unwrap().unwrap();
+        assert_eq!(b.coefficients,vec![vec![-1]]);assert_eq!(b.optimum,Score{loss:1,count:Some(1)});
+        assert_eq!(bank.observe(&z,1,B).unwrap().unwrap().optimum,b.optimum);
+        assert_eq!(bank.snapshot(),loaded.snapshot());
+        let before=bank.snapshot();
+        assert!(bank.observe(&a,1,Budget{work:1,..B}).is_err());
+        assert_eq!(bank.snapshot(),before);
+        // Hard constraints are not relaxed to accept a new window.
+        assert!(bank.observe(&window(0,None),1,B).unwrap().is_some());
+        let before=bank.snapshot();
+        assert!(bank.observe(&window(1,None),1,B).unwrap().is_none());
+        assert_eq!(bank.snapshot(),before);
+        assert!(CreditBank::restore(&(before+"extra"),100,12).is_err());
     }
 
 }
