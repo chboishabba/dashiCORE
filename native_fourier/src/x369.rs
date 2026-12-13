@@ -580,6 +580,66 @@ mod static_and_device_tests {
 }
 
 
+/// Native chart transport for the existing reduced F3 polynomial/369
+/// correspondence (PolySignArbitraryBase369RelationalResidual).
+/// Table order (-1,0,+1)^2, coefficient order x^i y^j (3*i+j).
+/// All arithmetic on learned coordinates uses the original packed Field.
+pub fn binary_coefficients(table:&[Field])->Result<Vec<Field>,&'static str>{
+    if table.len()!=9||table.iter().any(|f|f.width()!=table[0].width()){
+        return Err("binary synthesis table shape");
+    }
+    let w=table[0].width();
+    // Coefficients of delta_a(x)=1-(x-a)^2, a=-1,0,+1.
+    let delta=[[0i8,1,-1],[1,0,-1],[0,-1,-1]];
+    let mut out=vec![Field::constant(w,0)?;9];
+    for a in 0..3{for b in 0..3{for i in 0..3{for j in 0..3{
+        let c=delta[a][i]*delta[b][j];
+        if c!=0{
+            let t=if c==1{table[3*a+b].clone()}else{table[3*a+b].neg()};
+            out[3*i+j]=out[3*i+j].add(&t)?;
+        }
+    }}}}
+    Ok(out)
+}
+pub fn binary_table(coefficients:&[Field])->Result<Vec<Field>,&'static str>{
+    if coefficients.len()!=9||coefficients.iter().any(|f|f.width()!=coefficients[0].width()){
+        return Err("binary synthesis coefficient shape");
+    }
+    let w=coefficients[0].width();
+    let mut out=Vec::new();
+    for a in -1i8..=1{for b in -1i8..=1{
+        let x=[1,a,a*a];let y=[1,b,b*b];let mut f=Field::constant(w,0)?;
+        for i in 0..3{for j in 0..3{
+            let c=x[i]*y[j];
+            if c!=0{f=f.add(&if c==1{coefficients[3*i+j].clone()}else{coefficients[3*i+j].neg()})?;}
+        }}
+        out.push(f);
+    }}
+    Ok(out)
+}
+#[cfg(test)]
+mod binary_chart_acceptance{
+    use super::*;
+    #[test]
+    fn all_binary_functions_and_distinct_consumers(){
+        let n=3usize.pow(9);
+        let tables=(0..9).map(|j|Field::from_trits(&(0..n).map(|i|
+            ((i/3usize.pow(j))%3) as i8-1).collect::<Vec<_>>()).unwrap()).collect::<Vec<_>>();
+        assert_eq!(binary_table(&binary_coefficients(&tables).unwrap()).unwrap(),tables);
+        let ordered=(-1i8..=1).flat_map(|a|(-1i8..=1).map(move |b|(a-b).signum())).collect::<Vec<_>>();
+        let modular=(-1i8..=1).flat_map(|a|(-1i8..=1).map(move |b|(a-b+1).rem_euclid(3)-1)).collect::<Vec<_>>();
+        assert_ne!(ordered,modular);
+        let table=ordered.iter().map(|&v|Field::from_trits(&[v]).unwrap()).collect::<Vec<_>>();
+        let c=binary_coefficients(&table).unwrap();
+        assert_eq!(binary_table(&c).unwrap(),table);
+        let p=Program::compile_table(1,2,&[Variable::Input(0),Variable::Input(1)],&table,Chart::BalancedResidue,64).unwrap();
+        for a in -1i8..=1{for b in -1i8..=1{
+            let x=Field::from_trits(&[a]).unwrap();let y=Field::from_trits(&[b]).unwrap();
+            assert_eq!(p.run(&[&x,&y]).unwrap().trits(),vec![(a-b).signum()]);
+        }}
+    }
+}
+
 /// Existing finite ternary operator compiler, lowered to field-valued
 /// selectors. Each literal is a different trit at every original site.
 /// Table order is semantic (-1,0,+1) per declared variable.
