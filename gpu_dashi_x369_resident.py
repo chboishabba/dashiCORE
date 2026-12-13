@@ -20,12 +20,14 @@ class ResidentX369(ResidentFourier):
     history retained on device across all steps; optional diagnostic H copies.
     The existing owner performs the ONE submit/retire and poison handling.
     """
-    def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20):
+    def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None):
         bank,h,steps=validate_packet(packet)
         if type(diagnostic) is not bool or type(workspace_limit) is not int or not 0<workspace_limit<=256<<20:
             raise ValueError("X369 resident resource policy")
         handles.validate_owner()
         code,self.shader_receipt=build("x369_ternary_selected_ports","u32")
+        if expected_shader_sha256 is not None and self.shader_receipt.get("binary_sha256")!=expected_shader_sha256:
+            raise ValueError("runtime X369 shader differs from host preflight")
         self.h=handles;self.d=handles.device
         self._cleanup=[];self._pending=False;self._poisoned=False;self._closed=False
         self._batch=False;self._borrowers=0;self._device_user=None;self._device_owners=[]
