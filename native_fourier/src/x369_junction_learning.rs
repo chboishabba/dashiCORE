@@ -230,6 +230,41 @@ fn join(a:Factor,c:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
 }
 // Shared separator elimination. A strict subset of variables may be
 // eliminated, retaining the remaining coefficient relation unchanged.
+type Components=BTreeMap<usize,(BTreeSet<usize>,Vec<Factor>)>;
+fn incidence_components(factors:Vec<Factor>,variables:usize,work:&mut Work,b:Budget)
+    ->Result<(Components,Vec<Factor>,usize),&'static str>{
+// Shared incidence partition for trace and retained-coefficient contraction.
+        // Otherwise repeatedly scanning all width-W factors dominates
+        // even when every physical neuron has a tiny local separator.
+        fn root(p:&mut [usize],mut i:usize)->usize{
+            while p[i]!=i{let j=p[i];p[i]=p[j];i=p[i];}i
+        }
+        let mut parent=(0..variables).collect::<Vec<_>>();
+        let mut covered=vec![false;variables];
+        for f in &factors{
+            work.pay(1+f.scope.len(),b)?;
+            if let Some(&a)=f.scope.first(){
+                for &v in &f.scope{
+                    if v>=variables{return Err("factor coordinate outside owner");}
+                    covered[v]=true;
+                    let x=root(&mut parent,a);let y=root(&mut parent,v);
+                    if x!=y{parent[y]=x;}
+                }
+            }
+        }
+        let free=covered.iter().filter(|&&v|!v).count();
+        let mut components=BTreeMap::<usize,(BTreeSet<usize>,Vec<Factor>)>::new();
+        let mut constant=Vec::new();
+        for f in factors{
+            if let Some(&a)=f.scope.first(){
+                let entry=components.entry(root(&mut parent,a)).or_default();
+                entry.0.extend(f.scope.iter().copied());entry.1.push(f);
+            }else{constant.push(f);}
+        }
+
+    Ok((components,constant,free))
+}
+
 fn eliminate(mut factors:Vec<Factor>,mut todo:BTreeSet<usize>,work:&mut Work,b:Budget,retain_choices:bool)
     ->Result<Option<(Vec<Factor>,Vec<Choice>)>,&'static str>{
     let mut choices=Vec::new();
@@ -380,33 +415,8 @@ impl Junction{
             if f.rows.is_empty(){return Ok(None);}
             factors.push(f);
         }
-        // Separate independent incidence components before planning.
-        // Otherwise repeatedly scanning all width-W factors dominates
-        // even when every physical neuron has a tiny local separator.
-        fn root(p:&mut [usize],mut i:usize)->usize{
-            while p[i]!=i{let j=p[i];p[i]=p[j];i=p[i];}i
-        }
-        let mut parent=(0..total_variables).collect::<Vec<_>>();
-        let mut covered=vec![false;total_variables];
-        for f in &factors{
-            work.pay(1+f.scope.len(),b)?;
-            if let Some(&a)=f.scope.first(){
-                for &v in &f.scope{
-                    covered[v]=true;
-                    let x=root(&mut parent,a);let y=root(&mut parent,v);
-                    if x!=y{parent[y]=x;}
-                }
-            }
-        }
-        if covered.iter().any(|&v|!v){return Err("unbound trace variable");}
-        let mut components=BTreeMap::<usize,(BTreeSet<usize>,Vec<Factor>)>::new();
-        let mut constant=Vec::new();
-        for f in factors{
-            if let Some(&a)=f.scope.first(){
-                let entry=components.entry(root(&mut parent,a)).or_default();
-                entry.0.extend(f.scope.iter().copied());entry.1.push(f);
-            }else{constant.push(f);}
-        }
+        let (components,mut constant,free)=incidence_components(factors,total_variables,&mut work,b)?;
+        if free!=0{return Err("unbound trace variable");}
         let mut choices=Vec::new();
         for (_, (todo,factors)) in components{
 
@@ -587,23 +597,24 @@ impl CreditBank{
             work.check_scope(f.scope.len(),b)?;work.store(f.rows.len(),b)?;work.pay(f.rows.len(),b)?;
             factors.push(f.clone());
         }
-        // Coefficients absent from all evidence are still free trits;
-        // they contribute exactly one factor of three when eliminated.
-        let covered=factors.iter().flat_map(|f|f.scope.iter().copied()).collect::<BTreeSet<_>>();
-        for i in 0..n{
-            if !covered.contains(&i){
-                work.store(3,b)?;work.pay(3,b)?;
-                factors.push(Factor{scope:vec![i],rows:(-1i8..=1).map(|t|(vec![t],Score::one())).collect()});
-            }
+        // Exact virtual free fibres: do not materialize unary factors
+        // or scan their separators. A free trit multiplies cardinality
+        // by three but never alters evidence loss. Preserve the previous
+        // deterministic -1 representative for unobserved coordinates.
+        work.pay(n,b)?;
+        let (components,mut constant,free)=incidence_components(factors,n,work,b)?;
+        let mut choices=Vec::new();
+        for (_, (todo,fs)) in components{
+            let Some((fs,cs))=eliminate(fs,todo,work,b,true)? else{return Ok(None);};
+            constant.extend(fs);choices.extend(cs);
         }
-        let Some((factors,choices))=eliminate(factors,(0..n).collect(),work,b,true)? else{return Ok(None);};
-        let mut score=Score::one();
-        for f in factors{
+        let mut score=Score{loss:0,count:3u128.checked_pow(free as u32)};
+        for f in constant{
             if !f.scope.is_empty(){return Err("credit uneliminated coefficient");}
             let Some(&s)=f.rows.get(&Vec::new()) else{return Ok(None);};
             score=score.product(s)?;
         }
-        let all=(0..n).collect::<Vec<_>>();let mut values=vec![0;n];
+        let all=(0..n).collect::<Vec<_>>();let mut values=vec![-1;n];
         for c in choices.into_iter().rev(){
             values[c.variable]=*c.arg.get(&project(&c.scope,&all,&values)).ok_or("credit traceback")?;
         }
@@ -1173,6 +1184,21 @@ mod tests{
         assert_eq!(s.optimum,Score{loss:0,count:Some(2)});
         assert_eq!(s.work.peak_scope,3);
         assert_eq!(bank.rows(),2*sites);
+    }
+
+    #[test]
+    fn free_wide_owner_fibres_do_not_allocate_separator_rows(){
+        let j=Junction{variables:0,blocks:(0..384).map(|_|Block{
+            arity:2,basis:vec![vec![],vec![0],vec![1],vec![0,0],vec![0,1],vec![1,1]],
+            equations:Vec::new()}).collect(),labels:vec![]};
+        let bank=CreditBank::new(&j,j.blocks.len()).unwrap();
+        let s=bank.optimum(Budget{cells:10,work:10000,scope:1}).unwrap().unwrap();
+        assert_eq!(s.optimum,Score{loss:0,count:None});
+        assert_eq!(s.coefficients,vec![vec![-1;6];384]);
+        assert_eq!(bank.score_member(&s.coefficients).unwrap(),Some(0));
+        assert_eq!(s.work.cells,0);
+        let one=CreditBank::new(&Junction{variables:0,blocks:j.blocks[..1].to_vec(),labels:vec![]},1).unwrap();
+        assert_eq!(one.optimum(B).unwrap().unwrap().optimum.count,Some(729));
     }
 
 }
