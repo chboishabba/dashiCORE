@@ -2,6 +2,7 @@
 No device execution: the supervised path checks real masks after readback.
 """
 import json
+from itertools import product
 from pathlib import Path
 import subprocess
 import sys
@@ -50,14 +51,17 @@ def main(binary,art):
     expected[0]^=np.uint32(1);table.write_bytes(expected.tobytes())
     assert call("parallel-block-commit",table,False).returncode!=0
     # All 81 local laws, every root and every possible anchor at positions 0..4.
-    cases=[]
     for q in range(81):
+        _,v,j,k=[q//3**i%3-1 for i in range(4)]
+        # Exhaustive global assignments are independent of root traversal.
+        valid=[x for x in product(range(3),repeat=5) if all(
+            x[i+2]==(j+k*(x[i]-1)+v*(x[i+1]-1)+1)%3 for i in range(3))]
+        assert len(valid)==9
         for pos in range(5):
             for a in range(1,4):
-                row=[0]*5;row[pos]=a;cases.append((q,row))
-    for q,row in cases:
-        z=dict(schema="x369.block-section.v1",vocab=3,digits=1,blocks=1,length=5,data=[q,*row])
-        mask=oracle(z)[0]
-        assert 0<=mask<=511
+                row=[0]*5;row[pos]=a
+                z=dict(schema="x369.block-section.v1",vocab=3,digits=1,blocks=1,length=5,data=[q,*row])
+                expected=sum(1<<(x[0]+3*x[1]) for x in valid if x[pos]==a-1)
+                assert int(oracle(z)[0])==expected
     print("native learned block root masks, vocabulary/anchor replay and corrupt mask refusal PASS")
 if __name__=="__main__":main(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve())
