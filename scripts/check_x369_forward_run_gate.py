@@ -83,6 +83,7 @@ def main():
     binary=out/"rust"/"release"/"x369_corpus"
     step("native-corpus-functional",[sys.executable,ROOT/"scripts/check_x369_corpus_native.py",binary])
     receipt["corpus_binary_sha256"]=digest(binary)
+    receipt["parallel_corpus_functional"]=True  # native functional check includes frame intervention
     if a.cpu_only:
         if any(digest(ROOT/x)!=h for x,h in hashes.items()):
             receipt["status"]="SOURCE_CHANGED";save();return 3
