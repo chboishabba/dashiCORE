@@ -205,6 +205,45 @@ pub fn discover(source:&Junction,per_trial:Budget,attach_work:usize,max_trials:u
     Ok(Some(Discovery{fabric,solution,trials,accepted,reserved_work,reserved_cells}))
 }
 
+/// Consumer-specific intervention gate. The supplied Junction includes
+/// the unlabelled query/intervention equations on the SAME coefficient
+/// owners and the original training labels. Query terms are never
+/// training targets. For deterministic extensions, adding query equations
+/// does not remove any training model. Caller must establish that premise;
+/// generic cyclic Junctions need not satisfy it.
+/// Returns an exact mask of the possible consumer trits among ALL
+/// training-loss minimizers (bit0=-1, bit1=0, bit2=+1).
+pub fn consumer_mask(j:&Junction,terms:&[(i8,Atom)],b:Budget)
+    ->Result<Option<(u64,u8)>,&'static str>{
+    let part=Budget{cells:b.cells/4,work:b.work/4,scope:b.scope};
+    let Some(base)=j.solve(part)? else{return Ok(None);};
+    let mut mask=0u8;
+    for y in -1i8..=1{
+        let mut q=j.clone();
+        q.labels.push(Label{terms:terms.to_vec(),target:y,penalty:None});
+        if let Some(s)=q.solve(part)?{
+            if s.optimum.loss<base.optimum.loss{return Err("consumer restriction improved optimum");}
+            if s.optimum.loss==base.optimum.loss{mask|=1u8<<((y+1) as u32);}
+        }
+    }
+    if mask==0{return Err("non-total trit consumer partition");}
+    Ok(Some((base.optimum.loss,mask)))
+}
+
+/// Distinguish refusal, unresolved credit and a forced wrong observation.
+/// Do not amend the training family here: repair is an explicit acquisition.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ConsumerCheck{Empty,Forced,Obstruction{possible:u8},Unresolved{possible:u8}}
+pub fn check_consumer(j:&Junction,terms:&[(i8,Atom)],expected:i8,b:Budget)
+    ->Result<ConsumerCheck,&'static str>{
+    if !(-1..=1).contains(&expected){return Err("invalid expected consumer trit");}
+    let Some((_,mask))=consumer_mask(j,terms,b)? else{return Ok(ConsumerCheck::Empty);};
+    let bit=1u8<<((expected+1) as u32);
+    Ok(if mask==bit{ConsumerCheck::Forced}
+        else if mask&bit==0{ConsumerCheck::Obstruction{possible:mask}}
+        else{ConsumerCheck::Unresolved{possible:mask}})
+}
+
 /// On this finite retained optimal family, test a requested internal seam.
 /// A matching witness is not automatically a theorem: demand every
 /// minimizer agree, not just one selected representative.
@@ -364,6 +403,26 @@ mod tests{
             let y=Field::from_trits(&[(a-b+1).rem_euclid(3)-1,(b-a+1).rem_euclid(3)-1]).unwrap();
             assert_eq!(r.unweighted,vec![y.clone(),y]);
         }}
+    }
+
+    #[test]
+    fn consumer_intervention_distinguishes_ambiguity_and_wrong_geometry(){
+        // Training only at a=+1,b=0 and a=0,b=+1. Query at a=-1,b=+1.
+        // These two labels identify modular difference in the affine family,
+        // but this is a false equivalence for ordered comparison.
+        let j=Junction{variables:3,blocks:vec![Block{arity:2,basis:vec![vec![0],vec![1]],
+            equations:vec![
+                Equation{inputs:vec![Atom::Const(1),Atom::Const(0)],output:Atom::Var(0)},
+                Equation{inputs:vec![Atom::Const(0),Atom::Const(1)],output:Atom::Var(1)},
+                Equation{inputs:vec![Atom::Const(-1),Atom::Const(1)],output:Atom::Var(2)}
+            ]}],labels:vec![hard(0,1),hard(1,-1)]};
+        let b=Budget{cells:100000,work:10000000,scope:12};
+        let query=[(1,Atom::Var(2))];
+        assert_eq!(check_consumer(&j,&query,1,b).unwrap(),ConsumerCheck::Forced);
+        assert_eq!(check_consumer(&j,&query,-1,b).unwrap(),ConsumerCheck::Obstruction{possible:4});
+        let mut partial=j.clone();partial.labels.pop();
+        assert_eq!(check_consumer(&partial,&query,-1,b).unwrap(),ConsumerCheck::Unresolved{possible:7});
+        assert!(check_consumer(&j,&query,1,Budget{cells:1,..b}).is_err());
     }
 
 }
