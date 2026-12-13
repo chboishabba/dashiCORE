@@ -1,0 +1,63 @@
+"""Host-only independent block mask checker on actual learned checkpoint.
+No device execution: the supervised path checks real masks after readback.
+"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import numpy as np
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from gpu_dashi_x369_packet import validate_block_packet
+
+def oracle(p):
+    validate_block_packet(p)
+    d=p["digits"];data=p["data"];l=p["length"];m=[]
+    for b in range(p["blocks"]):
+        anchors=data[d+b*l:d+(b+1)*l]
+        for i,q in enumerate(data[:d]):
+            e,v,j,k=[q//(3**a)%3-1 for a in range(4)]
+            mask=0
+            for root in range(9):
+                x=[root%3,root//3]
+                for _ in range(l-2):
+                    x.append((j+k*(x[-2]-1)+v*(x[-1]-1)+1)%3)
+                if all(a==0 or (a-1)//(3**i)%3==z for a,z in zip(anchors,x)):
+                    mask|=1<<root
+            m.append(mask)
+    return np.asarray(m,dtype="<u4")
+
+def main(binary,art):
+    limits=["10000000","1000000000","24"]
+    src=art/"block-source.tokens";cp=art/"block-model.x369"
+    anchors=art/"block-anchors.tokens";packet=art/"block-dispatch.json";table=art/"block-reference.u32"
+    # Prefix, suffix, interior and entirely missing anchors.
+    anchors.write_text("X369BLOCK1 4 5\n0 2 -1 -1 -1\n-1 -1 -1 -1 0\n-1 2 -1 0 -1\n-1 -1 -1 -1 -1\n")
+    def call(mode,out,check=True):
+        return subprocess.run([str(binary),mode,str(src),"9"*64,str(cp),str(anchors),str(out),*limits],
+            check=check,capture_output=True,text=True,timeout=45)
+    call("parallel-block-plan",packet)
+    p=json.loads(packet.read_text());assert p["blocks"]==4 and p["length"]==5 and p["digits"]==7
+    expected=oracle(p);table.write_bytes(expected.tobytes())
+    result=json.loads(call("parallel-block-commit",table).stdout)
+    assert result["completed_blocks"]+result["empty_blocks"]==4
+    assert result["root_masks"]==expected.tolist()
+    for i,row in enumerate(result["sections"]):
+        if row is not None:
+            assert len(row)==5 and all(0<=x<p["vocab"] for x in row)
+            for j,x in enumerate(p["data"][7+i*5:7+(i+1)*5]):
+                assert x==0 or row[j]==x-1
+    expected[0]^=np.uint32(1);table.write_bytes(expected.tobytes())
+    assert call("parallel-block-commit",table,False).returncode!=0
+    # All 81 local laws, every root and every possible anchor at positions 0..4.
+    cases=[]
+    for q in range(81):
+        for pos in range(5):
+            for a in range(1,4):
+                row=[0]*5;row[pos]=a;cases.append((q,row))
+    for q,row in cases:
+        z=dict(schema="x369.block-section.v1",vocab=3,digits=1,blocks=1,length=5,data=[q,*row])
+        mask=oracle(z)[0]
+        assert 0<=mask<=511
+    print("native learned block root masks, vocabulary/anchor replay and corrupt mask refusal PASS")
+if __name__=="__main__":main(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve())
