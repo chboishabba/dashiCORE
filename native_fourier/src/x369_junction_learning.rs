@@ -123,6 +123,45 @@ fn local_factor(block:&Block,work:&mut Work,b:Budget)->Result<Factor,&'static st
     }
     Ok(Factor{scope,rows})
 }
+// Bidi chart: retain the actual coefficient coordinates as separators
+// when a block's complete trace scope is larger than the coefficient +
+// single-application scope. Each equation is a local deterministic factor.
+// No duplication of a coefficient owner across applications, and no
+// 3^(all contextual trace coordinates) factor. The existing trace-side
+// affine chart is still cheaper for many short or high-rank blocks.
+fn coefficient_factor(block:&Block,eq:&Equation,coeff:&[usize],work:&mut Work,b:Budget)
+    ->Result<Factor,&'static str>{
+    let local=atoms_scope(eq.inputs.iter().copied().chain(std::iter::once(eq.output)));
+    let scope=union([local.as_slice(),coeff].into_iter());
+    work.check_scope(scope.len(),b)?;
+    let mut rows=BTreeMap::new();
+    // Enumerate only local inputs and coefficient separator, not the output.
+    // If the output is already an input (cyclic equation), test it instead.
+    let inputs=atoms_scope(eq.inputs.iter().copied());
+    let free=union([inputs.as_slice(),coeff].into_iter());
+    let n=3usize.checked_pow(free.len() as u32).ok_or("coefficient separator overflow")?;
+    let terms_work=1+block.basis.iter().map(|t|1+t.len()).sum::<usize>();
+    for i in 0..n{
+        work.pay(terms_work+scope.len(),b)?;
+        let v=digits(i,free.len());
+        let xs=eq.inputs.iter().map(|a|a.read(&free,&v)).collect::<Vec<_>>();
+        let y=block.basis.iter().zip(coeff).fold(0i8,|s,(t,&j)|{
+            let q=t.iter().fold(1i8,|p,&k|bal(p*xs[k]));
+            bal(s+q*v[free.binary_search(&j).unwrap()])
+        });
+        match eq.output{
+            Atom::Const(t) if t!=y=>continue,
+            Atom::Var(j) if free.binary_search(&j).is_ok() && Atom::Var(j).read(&free,&v)!=y=>continue,
+            _=>(),
+        }
+        let key=scope.iter().map(|j|match free.binary_search(j){
+            Ok(k)=>v[k],Err(_)=>y
+        }).collect::<Vec<_>>();
+        work.store(1,b)?;
+        if rows.insert(key,Score::one()).is_some(){return Err("duplicate coefficient factor");}
+    }
+    Ok(Factor{scope,rows})
+}
 // Indexed natural join on common trace coordinates. Count once per
 // compatible pair; assignment uniqueness prevents duplicate products.
 fn join(a:Factor,c:Factor,work:&mut Work,b:Budget)->Result<Factor,&'static str>{
@@ -190,12 +229,41 @@ impl Junction{
     /// assignment has exactly one trace, hence counts are model counts.
     /// Generic Junctions not meeting that premise count trace/parameter pairs.
     pub fn solve(&self,b:Budget)->Result<Option<Solution>,&'static str>{
+        self.solve_chart(b,true)
+    }
+    /// Original trace-only chart for differential acceptance. The hybrid
+    /// path selects a chart from scope dimensions, never from held-out labels.
+    pub fn solve_trace_reference(&self,b:Budget)->Result<Option<Solution>,&'static str>{
+        self.solve_chart(b,false)
+    }
+    fn solve_chart(&self,b:Budget,hybrid:bool)->Result<Option<Solution>,&'static str>{
         self.validate()?;
         let mut work=Work::default();let mut factors=Vec::new();
+        let mut total_variables=self.variables;
+        let mut coefficient_slots=Vec::with_capacity(self.blocks.len());
         for block in &self.blocks{
-            let f=local_factor(block,&mut work,b)?;
-            if f.rows.is_empty(){return Ok(None);}
-            factors.push(f);
+            let trace=block_scope(block).len();
+            let local=block.equations.iter().map(|e|atoms_scope(e.inputs.iter().copied()
+                .chain(std::iter::once(e.output))).len()).max().unwrap_or(0);
+            let k=block.basis.len();
+            work.pay(1+block.equations.iter().map(|e|1+e.inputs.len()).sum::<usize>(),b)?;
+            if hybrid && !block.equations.is_empty() && k+local<trace{
+                let end=total_variables.checked_add(k).ok_or("coefficient address overflow")?;
+                if end>65536{return Err("hybrid separator address budget");}
+                let coeff=(total_variables..end).collect::<Vec<_>>();
+                total_variables=end;
+                for e in &block.equations{
+                    let f=coefficient_factor(block,e,&coeff,&mut work,b)?;
+                    if f.rows.is_empty(){return Ok(None);}
+                    factors.push(f);
+                }
+                coefficient_slots.push(Some(coeff));
+            }else{
+                let f=local_factor(block,&mut work,b)?;
+                if f.rows.is_empty(){return Ok(None);}
+                factors.push(f);
+                coefficient_slots.push(None);
+            }
         }
         for l in &self.labels{
             let scope=atoms_scope(l.terms.iter().map(|t|t.1));
@@ -218,8 +286,8 @@ impl Junction{
         fn root(p:&mut [usize],mut i:usize)->usize{
             while p[i]!=i{let j=p[i];p[i]=p[j];i=p[i];}i
         }
-        let mut parent=(0..self.variables).collect::<Vec<_>>();
-        let mut covered=vec![false;self.variables];
+        let mut parent=(0..total_variables).collect::<Vec<_>>();
+        let mut covered=vec![false;total_variables];
         for f in &factors{
             work.pay(1+f.scope.len(),b)?;
             if let Some(&a)=f.scope.first(){
@@ -284,15 +352,20 @@ impl Junction{
             if !f.scope.is_empty(){return Err("uneliminated trace");}
             let Some(&q)=f.rows.get(&Vec::new()) else{return Ok(None);};score=score.product(q)?;
         }
-        let all=(0..self.variables).collect::<Vec<_>>();let mut trace=vec![0;self.variables];
+        let all=(0..total_variables).collect::<Vec<_>>();let mut trace=vec![0;total_variables];
         for c in choices.into_iter().rev(){
             trace[c.variable]=*c.arg.get(&project(&c.scope,&all,&trace)).ok_or("invalid separator traceback")?;
         }
         let mut coefficients=Vec::new();
-        for block in &self.blocks{
-            let a=restrict_block(block,&all,&trace,&mut work,b)?.ok_or("invalid network traceback")?;
-            coefficients.push(a.member(&vec![0;a.dimension()])?);
+        for (block,slots) in self.blocks.iter().zip(coefficient_slots){
+            if let Some(slots)=slots{
+                coefficients.push(slots.iter().map(|&i|trace[i]).collect());
+            }else{
+                let a=restrict_block(block,&all,&trace,&mut work,b)?.ok_or("invalid network traceback")?;
+                coefficients.push(a.member(&vec![0;a.dimension()])?);
+            }
         }
+        trace.truncate(self.variables);
         Ok(Some(Solution{optimum:score,trace,coefficients,work}))
     }
 }
@@ -645,6 +718,34 @@ mod tests{
         let r=execute_selected(&Field::from_trits(&vec![1;w]).unwrap(),
             &[Field::from_trits(&vec![0;w]).unwrap()],&p,&Decision{ids:vec![0],signs:vec![1]}).unwrap();
         assert_eq!(r.unweighted[0].trits(),y);
+    }
+
+    #[test]
+    fn coefficient_chart_shared_contexts_without_trace_product(){
+        let n=96usize;
+        let j=Junction{variables:n,blocks:vec![Block{arity:1,basis:vec![vec![],vec![0]],
+            equations:(0..n).map(|i|Equation{inputs:vec![Atom::Const((i%3) as i8-1)],
+                output:Atom::Var(i)}).collect()}],
+            labels:(0..n).map(|i|Label{terms:vec![(1,Atom::Var(i))],
+                target:bal(1-((i%3) as i8-1)),penalty:None}).collect()};
+        let s=j.solve(B).unwrap().unwrap();
+        assert_eq!(s.optimum,Score{loss:0,count:Some(1)});
+        assert_eq!(s.coefficients,vec![vec![1,-1]]);
+        assert_eq!(s.work.peak_scope,3);
+        assert!(j.solve_trace_reference(B).is_err());
+        let mut short=j.clone();
+        short.variables=6;short.blocks[0].equations.truncate(6);short.labels.truncate(6);
+        short.labels[5].target=0;short.labels[5].penalty=Some(2);
+        assert_eq!(short.solve(B).unwrap().unwrap().optimum,
+                   short.solve_trace_reference(B).unwrap().unwrap().optimum);
+        // Constant output and cyclic application have no invented output
+        // multiplicity. One coefficient and one trace variable are related.
+        let cycle=Junction{variables:5,blocks:vec![Block{arity:1,basis:vec![vec![0]],
+            equations:(0..5).map(|i|Equation{inputs:vec![Atom::Var(i)],output:Atom::Var(i)}).collect()}],
+            labels:vec![]};
+        assert_eq!(cycle.solve(B).unwrap().unwrap().optimum,Score{loss:0,count:Some(245)});
+        assert_eq!(cycle.solve(B).unwrap().unwrap().optimum,
+                   cycle.solve_trace_reference(B).unwrap().unwrap().optimum);
     }
 
 }
