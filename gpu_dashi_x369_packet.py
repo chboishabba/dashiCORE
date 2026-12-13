@@ -84,3 +84,41 @@ def validate_credit_packet(p):
     h=np.zeros((1,2),dtype=np.uint32)
     return bank,h,[(np.asarray(counts,dtype=np.uint32),
         np.zeros(1,dtype=np.int32),(digits,rows,transitions,groups))]
+
+def validate_generation_packet(p):
+    """Validate actual packed programs and bounded resident feedback.
+    The dummy second port carries the padded readout program; only the
+    original first history is allocated by the generation owner.
+    """
+    keys={"schema","width","digits","vocab","steps","orientation","descriptors",
+          "gates","gather","literals","history","prompt"}
+    if not isinstance(p,dict) or set(p)!=keys or p["schema"]!="x369.generation.v1":
+        raise ValueError("X369 generation packet schema")
+    width,digits,vocab,count=_ints([p[k] for k in ("width","digits","vocab","steps")],4)
+    orientation=_ints([p["orientation"]],1,-1,1)[0]
+    prompts=p["prompt"]
+    if (not 1<=width<=2048 or not 1<=digits<=min(11,width) or
+        not 2<=vocab<=65536 or not 3**(digits-1)<vocab<=3**digits or
+        not 1<=count<=64 or orientation==0 or not isinstance(prompts,list) or
+        not 1<=len(prompts)<=65-count):
+        raise ValueError("X369 generation extent")
+    w=(width+31)//32
+    h=_pairs(p["history"],w,width)
+    if np.any(h):raise ValueError("X369 generation initial history must reset")
+    words=[]
+    for row in prompts:
+        a=_pairs(row,w,width)
+        if np.any(a[1:]) or int(a[0,0])>>digits:
+            raise ValueError("X369 generation input outside lexical carrier")
+        s,q=map(int,a[0])
+        ident=sum((1 if not s&(1<<i) else 2 if q&(1<<i) else 0)*3**i
+                  for i in range(digits))
+        if ident>=vocab:raise ValueError("X369 generation prompt codeword")
+        words.append(a)
+    surrogate=dict(schema="x369.dispatch.v1",
+        **{k:p[k] for k in ("descriptors","gates","gather","literals")},
+        history=p["history"]+p["history"],
+        steps=[dict(input=prompts[0],decision=[0,0,orientation],push=[width,w,2,1])])
+    bank,_,_=validate_packet(surrogate)
+    d=np.asarray([0,orientation,digits,vocab,len(prompts),count],dtype=np.int32)
+    return bank,h,[(np.concatenate(words,axis=0),d,(width,w,2,1))]
