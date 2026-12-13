@@ -2,6 +2,7 @@
 No device execution: the supervised path checks real masks after readback.
 """
 import json
+import copy
 from itertools import product
 from pathlib import Path
 import subprocess
@@ -9,7 +10,8 @@ import sys
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from gpu_dashi_x369_packet import validate_block_packet
+from gpu_dashi_x369_packet import validate_block_packet,validate_repair_packet
+from check_x369_device_repair_reference import emulate as repair_emulate
 from check_x369_ranked_block_reference import setup
 
 def oracle(p):
@@ -48,8 +50,8 @@ def main(binary,art):
     # The actual native receiver currently publishes rank zero.
     assert result["distinct_fibres"]<=p["blocks"]
     for i,row in enumerate(result["sections"]):
-        anchors=[a-1 if a else None for a in p["data"][7+i*5:7+(i+1)*5]]
-        masks,count,initial,unrank,rank,reconstruct=setup(p["vocab"],p["data"][:7],anchors)
+        anchor_values=[a-1 if a else None for a in p["data"][7+i*5:7+(i+1)*5]]
+        masks,count,initial,unrank,rank,reconstruct=setup(p["vocab"],p["data"][:7],anchor_values)
         n=count(0,initial)
         assert result["section_counts"][i]==n
         assert (row is None)==(n==0)
@@ -84,10 +86,30 @@ def main(binary,art):
         receipts=[json.loads(s) for s in q.stdout.splitlines()]
         assert len(receipts)==2 and all(z["status"]=="REPAIRED" and z["section"]==row and
             z["minimum_changes"]==0 and z["minimizing_sections"]==1 for z in receipts)
+        sparse=art/"repair-sparse.tokens";plan=art/"repair-device-plan"
+        sparse.write_text("X369REPAIR1 1 3\n0 "+str(row[0])+" 4 "+str(row[4])+" 2 "+str((row[2]+1)%2048)+"\n")
+        subprocess.run([str(binary),"parallel-block-repair-plan",str(src),"9"*64,str(cp),
+            str(initial),str(witness),str(sparse),str(plan),*limits],check=True,timeout=45)
+        packet=json.loads((plan/"dispatch.json").read_text())
+        oracle=json.loads((plan/"oracle.json").read_text())
+        _,_,steps=validate_repair_packet(packet)
+        assert steps[0][2]==(1,12,5,1)
+        assert oracle["outputs"]==[repair_emulate(packet)]
+        assert oracle["outputs"][0][0][:8]==[1,0,1,oracle["outputs"][0][0][3]]*2
+        assert oracle["native_triples_checked"]>=9
+        for mutate in ("root","duplicate","rounds"):
+            bad=copy.deepcopy(packet)
+            if mutate=="root":bad["data"][9]=9**7
+            elif mutate=="duplicate":bad["data"][19]=bad["data"][17]
+            else:bad["rounds"]=9
+            try:validate_repair_packet(bad)
+            except ValueError:pass
+            else:raise AssertionError("invalid sparse repair packet accepted")
         break
     else:raise AssertionError("missing original completion fixture")
     expected[0]^=np.uint32(1);table.write_bytes(expected.tobytes())
-    assert call("parallel-block-commit",table,False).returncode!=0
+    corrupt=call("parallel-block-commit",table,False)
+    assert corrupt.returncode!=0 and "device root-mask parity" in corrupt.stderr
     # All 81 local laws, every root and every possible anchor at positions 0..4.
     for q in range(81):
         _,v,j,k=[q//3**i%3-1 for i in range(4)]
