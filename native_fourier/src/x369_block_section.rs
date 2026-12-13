@@ -418,6 +418,132 @@ impl BlockSection{
     }
 
 }
+/// The GPU ABI is deliberately limited to the actual seven-digit lexical
+/// chart. Counts and original root addresses fit u32 (9^7 < 2^32).
+/// A frontier cap is a REFUSAL, never an emptiness certificate.
+const REPAIR_FRONTIER:usize=64;
+#[derive(Clone,Copy)]
+struct PrefixRepair{cost:u32,count:u32,code:u32}
+fn merge_prefix(old:&mut PrefixRepair,new:PrefixRepair)->Result<(),&'static str>{
+    if new.cost<old.cost{*old=new;}
+    else if new.cost==old.cost{
+        old.count=old.count.checked_add(new.count).ok_or("device repair count overflow")?;
+        old.code=old.code.min(new.code);
+    }
+    Ok(())
+}
+impl RetainedBlock{
+    fn root_code(&self)->u32{
+        (0..self.chart.classes.len()).map(|i|{
+            let s=3u32.pow(i as u32);
+            (self.current[0]/s%3+3*(self.current[1]/s%3))*9u32.pow(i as u32)
+        }).sum()
+    }
+    /// Independent host mirror of the bounded forward device frontier.
+    /// The existing backward min-plus owner separately checks accepted
+    /// results. Same complete separator, different contraction direction.
+    fn forward_device(&self,masks:&[u32],work:&mut usize,max:usize)
+        ->Result<(u32,PrefixRepair),&'static str>{
+        let old=self.root_code();let d=self.chart.classes.len();
+        let refused=PrefixRepair{cost:0,count:0,code:old};
+        if masks.iter().any(|&m|m==0){return Ok((2,refused));}
+        if (0..d).all(|i|masks[i]&(1<<(old/9u32.pow(i as u32)%9))!=0){
+            return Ok((1,PrefixRepair{cost:0,count:1,code:old}));
+        }
+        let mut front=BTreeMap::from([(u64::MAX,PrefixRepair{cost:0,count:1,code:0})]);
+        for (at,moves) in self.factors.iter().enumerate(){
+            let i=d-1-at;let original=old/9u32.pow(i as u32)%9;
+            let mut next=BTreeMap::new();
+            for (&key,&s) in &front{for m in moves{
+                charge(work,REPAIR_FRONTIER+1,max)?;
+                if masks[i]&(1<<m.root)==0||key&m.greater!=0{continue;}
+                let k=key&m.equal;
+                let v=PrefixRepair{cost:s.cost+u32::from(m.root as u32!=original),
+                    count:s.count,code:s.code*9+m.root as u32};
+                if let Some(t)=next.get_mut(&k){merge_prefix(t,v)?;}
+                else{
+                    if next.len()==REPAIR_FRONTIER{return Ok((3,refused));}
+                    next.insert(k,v);
+                }
+            }}
+            if next.is_empty(){return Ok((2,refused));}
+            front=next;
+        }
+        let mut best=PrefixRepair{cost:8,count:0,code:0};
+        for v in front.into_values(){merge_prefix(&mut best,v)?;}
+        Ok((1,best))
+    }
+}
+pub struct DeviceRepairPlan{
+    pub packet:String,
+    pub output:Vec<Vec<u32>>,
+    pub sections:Vec<Vec<Vec<u32>>>,
+}
+impl BlockSection{
+    /// Build a bounded multi-block transaction from actual retained
+    /// witnesses. One sparse new anchor per request. The full original
+    /// masks and root address are supplied ONCE, never the old full block
+    /// on subsequent requests. Every accepted result is checked against
+    /// the independent native backward receiver before exporting oracle.
+    pub fn device_repair_plan(&self,witnesses:&[Vec<u32>],requests:&[Vec<(usize,u32)>],
+        max_work:usize,max_states:usize)->Result<DeviceRepairPlan,&'static str>{
+        let n=self.anchors.len();let l=self.length;
+        if self.vocab!=2048||self.classes.len()!=7||n>64||witnesses.len()!=n||
+            requests.len()!=n||requests.is_empty()||max_states<REPAIR_FRONTIER{
+            return Err("device repair chart/budget");
+        }
+        let rounds=requests[0].len();
+        if !(1..=8).contains(&rounds)||requests.iter().any(|r|r.len()!=rounds){
+            return Err("device repair round extent");
+        }
+        let mut work=0;
+        let mut data=vec![self.vocab,rounds as u32];
+        data.extend(self.classes.iter().map(|&q|q as u32));
+        let mut output=Vec::new();let mut sections=Vec::new();
+        for b in 0..n{
+            charge(&mut work,32*7*l,max_work)?;
+            let mut state=RetainedBlock::new(BlockSection::new(self.vocab,self.classes.clone(),
+                vec![self.anchors[b].clone()])?,witnesses[b].clone(),max_work)?;
+            data.push(state.root_code());data.extend_from_slice(state.masks());
+            let mut used=self.anchors[b].clone();
+            for &(pos,token) in &requests[b]{
+                if pos>=l||token>=self.vocab||used[pos].is_some(){
+                    return Err("device repair requires distinct new anchor positions");
+                }
+                used[pos]=Some(token);data.extend([pos as u32,token]);
+            }
+            let mut rows=Vec::new();let mut accepted=Vec::new();let mut stopped=false;
+            let mut anchors=self.anchors[b].clone();
+            for &(pos,token) in &requests[b]{
+                let old=state.root_code();
+                if stopped{rows.extend([0,0,0,old]);continue;}
+                charge(&mut work,7*9,max_work)?;
+                let masks=(0..7).map(|i|state.masks[i]&state.equations[i][pos]
+                    .preimage(token/3u32.pow(i as u32)%3)).collect::<Vec<_>>();
+                let (status,score)=state.forward_device(&masks,&mut work,max_work)?;
+                if status!=3{
+                    let mut next=anchors.clone();next[pos]=Some(token);
+                    let result=state.refine(&next,max_work-work,max_states)?;
+                    match (status,result){
+                        (1,Some(z))=>{
+                            charge(&mut work,z.charged_work,max_work)?;
+                            if z.minimum_changes as u32!=score.cost||z.minimizing_sections!=u64::from(score.count)
+                                ||state.root_code()!=score.code{return Err("device/native repair parity");}
+                            anchors=next;accepted.push(z.section);
+                        },
+                        (2,None)=>(),
+                        _=>return Err("device/native repair feasibility mismatch"),
+                    }
+                }
+                if status!=1{stopped=true;}
+                rows.extend([status,score.cost,score.count,score.code]);
+            }
+            output.push(rows);sections.push(accepted);
+        }
+        let packet=format!("{{\"schema\":\"x369.block-repair.v1\",\"vocab\":2048,\"digits\":7,\"blocks\":{},\"length\":{},\"rounds\":{},\"data\":{:?}}}",n,l,rounds,data);
+        Ok(DeviceRepairPlan{packet,output,sections})
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -491,6 +617,18 @@ mod tests{
         assert!(state.refine(&bad,10000,1000).unwrap().is_none());
         assert_eq!(state.current(),old);assert_eq!(state.masks(),masks);
         assert!(state.refine(&vec![None;5],10000,1000).is_err());
+    }
+
+    #[test]fn x369_device_repair_original_transaction(){
+        let p=BlockSection::new(2048,vec![40;7],vec![vec![None;5];2]).unwrap();
+        let old=vec![vec![0,0,1093,1093,1093];2];
+        let q=p.device_repair_plan(&old,&[vec![(0,2047),(2,1093),(3,0)],
+            vec![(0,0),(1,0),(4,1093)]],20_000_000,1000).unwrap();
+        assert_eq!(q.output[0][0],1);assert_eq!(q.output[0][4],1);
+        assert_eq!(q.output[0][8],2);assert_eq!(q.output[0][11],q.output[0][7]);
+        assert_eq!(q.output[1],vec![1,0,1,0,1,0,1,0,1,0,1,0]);
+        assert_eq!(q.sections[0].len(),2);assert_eq!(q.sections[1].len(),3);
+        assert!(p.device_repair_plan(&old,&[vec![(0,0),(0,1)],vec![(1,0),(2,1093)]],20_000_000,1000).is_err());
     }
 
 }
