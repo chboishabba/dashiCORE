@@ -37,11 +37,13 @@ def main():
               ROOT/"scripts/check_x369_corpus_native.py",
               ROOT/"scripts/check_x369_parallel_reference.py",
               ROOT/"scripts/check_x369_consumer_projection_reference.py",
+              ROOT/"scripts/check_x369_credit_batch.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
               ROOT/"gpu_vulkan_dispatcher.py",
               ROOT/"gpu_shaders/x369_ternary_selected_ports.comp",
+              ROOT/"gpu_shaders/x369_ternary_credit_batch.comp",
               ROOT/"check_dashi_native_build.py", Path(__file__).resolve()]
     hashes = {str(x.relative_to(ROOT)):digest(x) for x in owners}
     receipt = dict(schema="x369.host-preflight.v1", status="INCOMPLETE",
@@ -86,6 +88,7 @@ def main():
     step("consumer-projection-reference",[sys.executable,ROOT/"scripts/check_x369_consumer_projection_reference.py"])
     binary=out/"rust"/"release"/"x369_corpus"
     step("native-corpus-functional",[sys.executable,ROOT/"scripts/check_x369_corpus_native.py",binary])
+    step("credit-batch-functional",[sys.executable,ROOT/"scripts/check_x369_credit_batch.py",binary])
     receipt["corpus_binary_sha256"]=digest(binary)
     receipt["parallel_corpus_functional"]=True  # native functional check includes frame intervention
     if a.cpu_only:
@@ -111,6 +114,17 @@ def main():
     if shader.get("binary_sha256")!=digest(spv):
         receipt["status"]="FAILED_SHADER_IDENTITY";save();return 4
     receipt["shader_receipt_sha256"]=digest(out/"shader-receipt.json")
+    step("credit-shader-build",[sys.executable,"-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;"
+        "d=Path(sys.argv[1]);code,receipt=build('x369_ternary_credit_batch','u32',cache=d/'shader-cache');"
+        "(d/'x369_credit_batch.spv').write_bytes(code);"
+        "(d/'credit-shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",out,ROOT])
+    step("credit-shader-validation",["spirv-val","--target-env","vulkan1.0",out/"x369_credit_batch.spv"])
+    credit=json.loads((out/"credit-shader-receipt.json").read_text())
+    if credit.get("binary_sha256")!=digest(out/"x369_credit_batch.spv"):
+        receipt["status"]="FAILED_CREDIT_SHADER_IDENTITY";save();return 4
+    receipt["credit_spv_sha256"]=digest(out/"x369_credit_batch.spv")
+    receipt["credit_shader_receipt_sha256"]=digest(out/"credit-shader-receipt.json")
     if any(digest(ROOT/x)!=h for x,h in hashes.items()):
         receipt["status"]="SOURCE_CHANGED"
         save()
