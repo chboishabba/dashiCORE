@@ -4,12 +4,13 @@
 //! Integer histograms are evidence metadata, not neuronal values.
 //! GPU computes the complete local tables; Rust checks their identity
 //! against a reference and attaches them to the original CreditBank.
-use crate::x369_junction_learning::{Budget,CreditBank};
+use crate::x369_junction_learning::{Budget,CreditBank,Score,Solution,Work};
 use crate::x369_task::ParallelChart;
 use std::collections::BTreeMap;
 
 pub const MEMBERS:usize=2*19683;
 pub const BINS:usize=36;
+pub const CLASSES:usize=81;
 fn bal(x:i32)->i32{(x+1).rem_euclid(3)-1}
 #[derive(Clone,Debug)]
 pub struct BatchCredit{
@@ -62,11 +63,107 @@ impl BatchCredit{
         }}}
         loss
     }
+    /// Observable chart (E,V,J,K) with first output E+V*x and
+    /// second J+K*x+V*z. Projection is many-to-one; the original
+    /// member remains the witness, never an arbitrary inverse.
+    pub fn class(row:usize)->usize{
+        let [r,a,b,t,u,aa,bb,uu,e,f]=Self::member(row).map(i32::from);
+        let E=bal(e+f*r*u*a);let V=bal(f*u*b);
+        let J=bal(E+f*t*r*uu*aa);let K=bal(f*t*uu*bb);
+        [E,V,J,K].into_iter().enumerate().map(|(i,x)|(x+1) as usize*3usize.pow(i as u32)).sum()
+    }
+    pub fn class_loss(&self,digit:usize,mut q:usize)->u32{
+        let mut c=[0i32;4];
+        for x in &mut c{*x=(q%3) as i32-1;q/=3;}
+        let [e,v,j,k]=c;let base=digit*BINS;let mut hits=0;
+        for x in 0..3{
+            let y=(bal(e+v*(x as i32-1))+1) as usize;
+            hits+=self.counts[base+3*x+y];
+            for z in 0..3{
+                let y=(bal(j+k*(x as i32-1)+v*(z as i32-1))+1) as usize;
+                hits+=self.counts[base+9+9*x+3*z+y];
+            }
+        }
+        self.transitions as u32-hits
+    }
+    pub fn class_reference(&self)->Vec<u32>{
+        (0..self.digits).flat_map(|i|(0..CLASSES).map(move |q|self.class_loss(i,q))).collect()
+    }
+    /// Check every returned observable loss, then pull back exactly.
+    /// The independently tested class map is unchanged across digits.
+    pub fn verify_classes(&self,losses:&[u32])->Result<(),&'static str>{
+        if losses.len()!=self.digits*CLASSES{return Err("GPU quotient table extent");}
+        for i in 0..self.digits{for q in 0..CLASSES{
+            if losses[i*CLASSES+q]!=self.class_loss(i,q){return Err("GPU quotient loss parity");}
+        }}
+        Ok(())
+    }
+    /// Exact star contraction on the shared route. Each private digit
+    /// fibre is disjoint once the root is fixed. Retain class multiplicity
+    /// and an ORIGINAL member for every inhabited class and orientation.
+    /// This is min-sum transport, not a probabilistic diffusion claim.
+    pub fn quotient_optimum(&self,losses:&[u32],b:Budget)->Result<Solution,&'static str>{
+        self.verify_classes(losses)?;
+        let chart=ParallelChart::new(self.vocab,self.width)?;
+        let shape=chart.transported_architecture(self.vocab)?.credit_shape()?;
+        let n:usize=shape.blocks.iter().map(|x|x.basis.len()).sum();
+        let ops=MEMBERS+2*self.digits*CLASSES+n;
+        let cells=2*CLASSES+self.digits*CLASSES+n;
+        if ops>b.work||cells>b.cells||b.scope<10||n!=6*self.width+1+2*self.digits{
+            return Err("quotient contraction budget/shape");
+        }
+        let mut fibres=[[(0u128,0usize);CLASSES];2];
+        for row in 0..MEMBERS{
+            let entry=&mut fibres[row/19683][Self::class(row)];
+            if entry.0==0{entry.1=row;}
+            entry.0+=1;
+        }
+        let mut best=None::<(u64,Option<u128>,Vec<i8>)>;
+        for (route,classes) in fibres.iter().enumerate(){
+            let mut flat=vec![-1;n];let mut loss=0u64;let mut count=Some(1u128);
+            for i in 0..self.digits{
+                let row=&losses[i*CLASSES..(i+1)*CLASSES];
+                let min=(0..CLASSES).filter(|&q|classes[q].0!=0).map(|q|row[q]).min().ok_or("empty route fibre")?;
+                let mut chosen=None;let mut mult=0u128;
+                for q in 0..CLASSES{
+                    if row[q]==min&&classes[q].0!=0{
+                        mult+=classes[q].0;
+                        if chosen.is_none(){chosen=Some(classes[q].1);}
+                    }
+                }
+                loss+=u64::from(min);count=count.and_then(|x|x.checked_mul(mult));
+                for (slot,t) in self.scope(i).into_iter().zip(Self::member(chosen.ok_or("empty optimal fibre")?)){
+                    flat[slot]=t;
+                }
+            }
+            if flat[6*self.width]!=if route==0{-1}else{1}{return Err("route witness mismatch");}
+            let free=n.checked_sub(1+9*self.digits).ok_or("quotient private scope")?;
+            count=count.zip(3u128.checked_pow(free as u32)).and_then(|(a,b)|a.checked_mul(b));
+            match &mut best{
+                None=>best=Some((loss,count,flat)),
+                Some((old,m,values)) if loss<*old=>{*old=loss;*m=count;*values=flat;},
+                Some((old,m,_)) if loss==*old=>{*m=m.zip(count).and_then(|(a,b)|a.checked_add(b));},
+                _=>(),
+            }
+        }
+        let (loss,count,flat)=best.ok_or("empty root")?;
+        let mut pos=0;
+        let coefficients=shape.blocks.iter().map(|x|{let c=flat[pos..pos+x.basis.len()].to_vec();pos+=x.basis.len();c}).collect();
+        Ok(Solution{optimum:Score{loss,count},trace:Vec::new(),coefficients,
+            work:Work{cells,operations:ops,peak_scope:10}})
+    }
+    pub fn quotient_bank(&self,losses:&[u32],b:Budget)->Result<CreditBank,&'static str>{
+        self.verify_classes(losses)?;
+        if self.digits*MEMBERS>b.cells{return Err("quotient expansion budget");}
+        let classes=(0..MEMBERS).map(Self::class).collect::<Vec<_>>();
+        let full=(0..self.digits).flat_map(|i|classes.iter().map(move |&q|losses[i*CLASSES+q])).collect::<Vec<_>>();
+        self.bank_from_verified_losses(&full,b)
+    }
     pub fn reference(&self)->Vec<u32>{
         (0..self.digits).flat_map(|i|(0..MEMBERS).map(move |j|self.loss(i,j))).collect()
     }
     pub fn json(&self)->String{
-        format!("{{\"schema\":\"x369.credit-batch.v1\",\"vocab\":{},\"width\":{},\"digits\":{},\"windows\":{},\"transitions\":{},\"counts\":{:?}}}",
+        format!("{{\"schema\":\"x369.credit-batch.v2\",\"vocab\":{},\"width\":{},\"digits\":{},\"windows\":{},\"transitions\":{},\"counts\":{:?}}}",
             self.vocab,self.width,self.digits,self.windows,self.transitions,self.counts)
     }
     /// Exact original slot addresses for a,b,t,u,A,B,U,e,f and route.
@@ -85,6 +182,9 @@ impl BatchCredit{
         for i in 0..self.digits{for j in 0..MEMBERS{
             if losses[i*MEMBERS+j]!=self.loss(i,j){return Err("GPU consumer loss table parity");}
         }}
+        self.bank_from_verified_losses(losses,b)
+    }
+    fn bank_from_verified_losses(&self,losses:&[u32],b:Budget)->Result<CreditBank,&'static str>{
         let chart=ParallelChart::new(self.vocab,self.width)?;
         let a=chart.transported_architecture(self.vocab)?;let shape=a.credit_shape()?;
         let w=self.width;let d=self.digits;
