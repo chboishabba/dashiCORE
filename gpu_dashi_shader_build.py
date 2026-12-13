@@ -20,7 +20,7 @@ INTEGER=frozenset((
     "fibre_edit","fibre_edit_both","fibre_join","fibre_project","geometric_eisenstein",
     "ntt_dual","ntt_fold","ntt_spectral_cut","ntt_tiled","ntt_two_forward","packed_eisenstein",
     "packed_tensor_first","rank20_eisenstein","refine_field_project","refine_finish",
-    "refine_tensor_project","spectral_delta","spectral_successor","swar_phase","swar_phase_reduce","x369_ternary_selected_ports"))
+    "refine_tensor_project","spectral_delta","spectral_successor","swar_phase","swar_phase_reduce","x369_ternary_selected_ports","x369_ternary_credit_batch"))
 TARGET="vulkan1.0"
 
 def sha(b):return hashlib.sha256(b).hexdigest()
@@ -43,7 +43,7 @@ def tool(name):
 
 def source(kind):
     if kind not in FP|INTEGER:raise ValueError("unknown native shader")
-    name=kind+".comp" if kind=="x369_ternary_selected_ports" else "dashi_fft_"+kind+".comp"
+    name=kind+".comp" if kind.startswith("x369_ternary_") else "dashi_fft_"+kind+".comp"
     path=ROOT/"gpu_shaders"/name
     raw=path.read_bytes()
     alternate=ROOT/"spv"/"comp"/path.name
