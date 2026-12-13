@@ -67,10 +67,29 @@ impl BatchCredit{
     /// second J+K*x+V*z. Projection is many-to-one; the original
     /// member remains the witness, never an arbitrary inverse.
     pub fn class(row:usize)->usize{
-        let [r,a,b,t,u,aa,bb,uu,e,f]=Self::member(row).map(i32::from);
+        Self::observable_class(Self::member(row))
+    }
+    fn observable_class(c:[i8;10])->usize{
+        let [r,a,b,t,u,aa,bb,uu,e,f]=c.map(i32::from);
         let E=bal(e+f*r*u*a);let V=bal(f*u*b);
         let J=bal(E+f*t*r*uu*aa);let K=bal(f*t*uu*bb);
         [E,V,J,K].into_iter().enumerate().map(|(i,x)|(x+1) as usize*3usize.pow(i as u32)).sum()
+    }
+    /// Pull actual selected original coefficients into the observable
+    /// reset-window chart. The original member is not overwritten.
+    pub fn member_classes(&self,coefficients:&[Vec<i8>])->Result<Vec<usize>,&'static str>{
+        let w=self.width;let d=self.digits;
+        if coefficients.len()!=2*w+1+d||
+            coefficients[..w].iter().any(|c|c.len()!=4)||
+            coefficients[w..2*w].iter().any(|c|c.len()!=2)||
+            coefficients[2*w].len()!=1||
+            coefficients[2*w+1..].iter().any(|c|c.len()!=2)||
+            coefficients.iter().flatten().any(|t|!(-1..=1).contains(t)){
+            return Err("observable member shape");
+        }
+        let values=coefficients.iter().flatten().copied().collect::<Vec<_>>();
+        if values[6*w]==0{return Err("observable root route empty");}
+        Ok((0..d).map(|i|Self::observable_class(self.scope(i).map(|j|values[j]))).collect())
     }
     pub fn class_loss(&self,digit:usize,mut q:usize)->u32{
         let mut c=[0i32;4];
