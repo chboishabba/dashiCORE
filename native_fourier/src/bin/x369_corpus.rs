@@ -5,7 +5,7 @@
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
 use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
-use dashi_native_fourier::x369_block_section::BlockSection;
+use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
 
@@ -371,9 +371,44 @@ fn block_commit(p:&BlockSection,m:&TaskModel,a:&TaskArchitecture,table:&Path,b:B
         completed,sections.len()-completed,unknown,checked,masks,ranked.counts,ranked.continuation_states,ranked.distinct_fibres,ranked.charged_work,rows.join(","));
     Ok(())
 }
+// Replay a sequence of monotone anchor requests on one retained original
+// block. This is a host reference for persistent GPU refinement, not a
+// new physical admission path. All snapshots use the SAME actual model.
+fn block_refine(c:&ParallelCorpus,id:&str,checkpoint:&Path,initial:&Path,witness:&Path,requests:&Path,b:Budget)->R<()>{
+    let (p,m,a)=block_plan(c,id,checkpoint,initial,b)?;
+    let mut old=block_input(witness,c.vocab)?;
+    if old.len()!=1{return fail("single retained block witness required");}
+    let old=old.pop().unwrap().into_iter().collect::<Option<Vec<_>>>().ok_or("retained witness contains missing position")?;
+    let mut state=RetainedBlock::new(p,old,b.work)?;
+    let mut remaining=b.work;
+    // Charge initial affine construction conservatively before processing.
+    let setup=16*state.current().len()*ParallelChart::new(c.vocab,c.width)?.lexical_width;
+    remaining=remaining.checked_sub(setup).ok_or("block repair work budget")?;
+    for (i,anchors) in block_input(requests,c.vocab)?.iter().enumerate(){
+        let Some(z)=state.refine(anchors,remaining,b.cells)? else{
+            println!("{{\"request\":{},\"status\":\"EMPTY\",\"retained_section\":{:?}}}",i,state.current());
+            return Ok(());
+        };
+        remaining=remaining.checked_sub(z.charged_work).ok_or("block repair work budget")?;
+        // Original native witness validation, not just quotient replay.
+        for t in z.section.windows(3){
+            let h=m.predict(t[0],&a.reset_history()?)?.next_history;
+            if m.predict(t[1],&h)?.token!=Some(t[2]){return fail("block repair original task mismatch");}
+        }
+        println!("{{\"request\":{},\"status\":\"REPAIRED\",\"minimum_changes\":{},\"minimizing_sections\":{},\"changed_digits\":{:?},\"new_anchors\":{},\"charged_work\":{},\"continuation_states\":{},\"root_masks\":{:?},\"section\":{:?}}}",
+            i,z.minimum_changes,z.minimizing_sections,z.changed_digits,z.new_anchors,z.charged_work,z.continuation_states,state.masks(),z.section);
+    }
+    Ok(())
+}
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
+        Some("parallel-block-refine") if args.len()==10=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            if !identity(&args[2]){return fail("block corpus identity");}
+            block_refine(&c,&args[2],Path::new(&args[3]),Path::new(&args[4]),Path::new(&args[5]),
+                Path::new(&args[6]),budget(&args[7..10])?)
+        },
         Some("parallel-block-plan")|Some("parallel-block-commit") if args.len()==9=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             if !identity(&args[2]){return fail("block corpus identity");}
