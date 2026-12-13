@@ -107,5 +107,39 @@ def context_check():
     assert fits>0
     print('same-token two-support contexts',2,'original coefficient members',models,'exact fitting members',fits)
 
+
+def feedback_check():
+    # Actual radix-local F/T/readout formula once output feeds input.
+    checks=0
+    for r in (-1,1):
+        for a,b,c,d,e,f in product(T,repeat=6):
+            A=bal(c+d*b*f);B=bal(r*d*a+d*b*e)
+            for h in T:
+                g=lambda h:bal(A*h+B)
+                x=bal(e+f*h);v=bal(a+b*r*x)
+                assert bal(r*bal(c*r*h+d*v))==g(h)
+                p=g(h);q=p
+                for _ in range(6):q=g(q)
+                assert p==q
+                checks+=1
+    assert checks==4374
+    print("scalar feedback checks",checks)
+
+def transport_check():
+    from math import gcd
+    for w,d in [(66,1),(72,7),(192,7),(384,7)]:
+        h=[1]+[0]*(w-1);orig=h[:];p=w//gcd(w,d)
+        for k in range(1,p+1):
+            h=[h[(i+d)%w] for i in range(w)]
+            assert (h==orig)==(k==p)
+        print("pulse period",w,d,p)
+    for n in [1,2,4,8,10,16,32,55]:
+        w,d=384,7
+        sites={(i+k*d)%w for i in range(d) for k in range(n)}
+        support={(i%13,(i//13)%5) for i in sites}
+        assert len(sites)==min(w,d*n)
+        assert len(support)==min(65,d*n)
+        print("history reach",n,len(sites),len(support))
+
 if __name__=='__main__':
-    support_check();graph_check();panel_check();context_check()
+    support_check();graph_check();panel_check();context_check();feedback_check();transport_check()
