@@ -558,6 +558,16 @@ impl ParallelChart{
         a.readout_features=vec![self.readout_sites.iter().map(|&site|Binding::History{expert:0,site}).collect()];
         a.credit_shape()?;Ok(a)
     }
+    /// Version 2: use a sparse transported history operand in the same
+    /// two-coefficient T basis. This is a declared comparison chart,
+    /// not autonomous discovery. Each step reaches another lexical-width
+    /// band of support sites, without a dense all-site recurrence.
+    pub fn transported_architecture(&self,vocab:u32)->Result<TaskArchitecture,&'static str>{
+        let mut a=self.architecture(vocab)?;
+        let map=(0..self.width).map(|i|(i+self.lexical_width)%self.width).collect();
+        a.network.experts[0].t.variables[0]=crate::x369::Variable::Gather{input:0,map};
+        a.credit_shape()?;Ok(a)
+    }
 }
 
 impl TaskArchitecture{
@@ -824,6 +834,38 @@ mod tests{
         let model=a.lower_member(&s.coefficients,s.optimum,s.work).unwrap();
         assert_eq!(s.optimum.loss,0);
         assert_eq!(model.evaluate_fields(&[one]).unwrap().exact,1);
+    }
+
+    #[test]
+    fn transported_history_has_longer_actual_native_orbit_than_diagonal_control(){
+        let chart=ParallelChart::new(3,66).unwrap();
+        let a=chart.transported_architecture(3).unwrap();
+        let q=a.credit_shape().unwrap();
+        let mut coeff=q.blocks.iter().map(|b|vec![0;b.basis.len()]).collect::<Vec<_>>();
+        for b in &mut coeff[66..132]{b[0]=1;}
+        coeff[132][0]=1; // nonzero route
+        coeff[133][1]=1; // readout = h[0]
+        let m=a.lower_member(&coeff,crate::x369_junction_learning::Score{loss:0,count:None},
+            crate::x369_junction_learning::Work::default()).unwrap();
+        let mut initial=vec![0;66];initial[0]=1;
+        let initial=f(&initial);let mut history=vec![initial.clone()];
+        let mut token=2;let mut outputs=Vec::new();
+        for _ in 0..66{
+            let p=m.step(token,&history).unwrap();token=p.token;history=p.next_history;
+            outputs.push(token);
+        }
+        assert_eq!(history[0],initial);
+        assert_eq!(outputs.iter().filter(|&&t|t==2).count(),1);
+        assert_eq!(outputs[65],2);
+        assert!(outputs[..65].iter().all(|&t|t==1));
+        let axes=[SupportAxis{present:false,positive:false,negative:false,authenticated:false};SUPPORT_AXES];
+        let ep=FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![
+            (chart.frame(&a,0,&axes).unwrap(),0),(chart.frame(&a,0,&axes).unwrap(),0)]};
+        let expanded=a.unroll_fields_with_penalty(&[ep],Some(1)).unwrap();
+        // The second output demands the first-step neighboring history.
+        // More sites become observable without allocating a dense matrix.
+        assert!(expanded.junction.blocks[1].equations.len()>0);
+        assert!(expanded.junction.variables>18);
     }
 
 }
