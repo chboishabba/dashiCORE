@@ -52,6 +52,13 @@ def run(binary):
         assert len(g["generated"])==5 and not g["invalid_readout_stop"]
         assert all(0<=i<3 for i in g["generated"])
         assert final.read_bytes()==before
+        audit=call("audit",tokens,held,identity,final,*limits)[0]
+        assert audit["training_windows"]==4 and audit["training_transitions"]==4
+        assert audit["evaluation"]["tokens"]==2 and audit["unseen_windows"]["tokens"]==2
+        assert audit["evaluation"]["native_exact"]==h["exact"]
+        assert audit["train"]["repair_exact"]>=audit["train"]["native_exact"]
+        assert final.read_bytes()==before
+
         q=subprocess.run([str(binary),"eval",str(tokens),"2"*64,str(final),"2",*limits],
             capture_output=True,timeout=10)
         assert q.returncode!=0,"wrong training identity accepted"
