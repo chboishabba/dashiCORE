@@ -503,7 +503,21 @@ impl CreditBank{
         ->Result<Option<Vec<Factor>>,&'static str>{
         self.check_window(j,learned)?;
         let n=self.coordinates();
-        let shift=|a:Atom|match a{Atom::Const(_)=>a,Atom::Var(v)=>Atom::Var(n+v)};
+        // An application of the single constant monomial is exactly its
+        // coefficient. Make that original owner the separator directly.
+        // Eliminating a copied route trace would otherwise join every
+        // lexical site touching the route into one enormous factor.
+        let mut aliases=vec![None;j.variables];
+        for (i,block) in j.blocks[..learned].iter().enumerate(){
+            if block.basis.len()==1&&block.basis[0].is_empty(){
+                for eq in &block.equations{
+                    if let Atom::Var(v)=eq.output{aliases[v]=Some(self.slots[i][0]);}
+                }
+            }
+        }
+        let shift=|a:Atom|match a{
+            Atom::Const(_)=>a,Atom::Var(v)=>Atom::Var(aliases[v].unwrap_or(n+v))
+        };
         let mut factors=Vec::new();
         for (i,block) in j.blocks.iter().enumerate(){
             let fixed=if i>=learned{
@@ -513,6 +527,10 @@ impl CreditBank{
                 }
             }else{None};
             for eq in &block.equations{
+                if i<learned&&matches!(eq.output,Atom::Var(v) if aliases[v].is_some()){continue;}
+                // Complete constant anchors were already checked during
+                // coefficient recovery; no trace factor is needed.
+                if fixed.is_some()&&matches!(eq.output,Atom::Const(_)){continue;}
                 let e=Equation{inputs:eq.inputs.iter().copied().map(shift).collect(),output:shift(eq.output)};
                 let f=if let Some(ref c)=fixed{anchored_factor(block,&e,c,work,b)?}
                     else{coefficient_factor(block,&e,&self.slots[i],work,b)?};
@@ -525,7 +543,7 @@ impl CreditBank{
             let f=label_factor(&l,work,b)?;
             if f.rows.is_empty(){return Ok(None);}factors.push(f);
         }
-        let todo=(n..n+j.variables).collect::<BTreeSet<_>>();
+        let todo=(0..j.variables).filter(|&v|aliases[v].is_none()).map(|v|n+v).collect::<BTreeSet<_>>();
         let Some((factors,_))=eliminate(factors,todo,work,b,false)? else{return Ok(None);};
         if factors.iter().any(|f|f.scope.iter().any(|&i|i>=n)||
             f.rows.values().any(|s|s.count!=Some(1))){
@@ -1138,6 +1156,23 @@ mod tests{
         assert!(bank.observe(&window(1,None),1,B).unwrap().is_none());
         assert_eq!(bank.snapshot(),before);
         assert!(CreditBank::restore(&(before+"extra"),100,12).is_err());
+    }
+
+    #[test]
+    fn constant_route_is_coefficient_boundary_not_shared_trace_product(){
+        let sites=96usize;
+        let mut j=Junction{variables:sites+1,blocks:vec![Block{arity:0,basis:vec![vec![]],
+            equations:vec![Equation{inputs:vec![],output:Atom::Var(0)}]}],labels:vec![]};
+        for i in 0..sites{
+            j.blocks.push(Block{arity:1,basis:vec![vec![0]],
+                equations:vec![Equation{inputs:vec![Atom::Var(0)],output:Atom::Var(i+1)}]});
+            j.labels.push(Label{terms:vec![(1,Atom::Var(i+1))],target:1,penalty:None});
+        }
+        let mut bank=CreditBank::new(&j,j.blocks.len()).unwrap();
+        let s=bank.observe(&j,j.blocks.len(),Budget{scope:3,..B}).unwrap().unwrap();
+        assert_eq!(s.optimum,Score{loss:0,count:Some(2)});
+        assert_eq!(s.work.peak_scope,3);
+        assert_eq!(bank.rows(),2*sites);
     }
 
 }
