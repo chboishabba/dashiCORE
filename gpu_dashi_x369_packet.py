@@ -138,3 +138,30 @@ def validate_block_packet(p):
     h=np.zeros((1,2),dtype=np.uint32)
     return bank,h,[(np.asarray(data,dtype=np.uint32),np.zeros(1,dtype=np.int32),
         (blocks,digits,length,digits*((blocks+63)//64)))]
+
+def validate_repair_packet(p):
+    """Bounded multi-request repair ABI. No Vulkan or oracle inputs."""
+    keys={"schema","vocab","digits","blocks","length","rounds","data"}
+    if not isinstance(p,dict) or set(p)!=keys or p["schema"]!="x369.block-repair.v1":
+        raise ValueError("X369 repair packet schema")
+    vocab,digits,blocks,length,rounds=_ints([p[k] for k in ("vocab","digits","blocks","length","rounds")],5)
+    if vocab!=2048 or digits!=7 or not 1<=blocks<=64 or not 3<=length<=64 or not 1<=rounds<=min(8,length):
+        raise ValueError("X369 repair extent")
+    stride=8+2*rounds
+    data=_ints(p["data"],9+blocks*stride,0,9**7-1)
+    if data[:2]!=[vocab,rounds] or any(q>80 for q in data[2:9]):
+        raise ValueError("X369 repair geometry")
+    for b in range(blocks):
+        base=9+b*stride;code=data[base];masks=data[base+1:base+8]
+        if any(not 1<=m<=511 or not (m & (1<<(code//9**i%9))) for i,m in enumerate(masks)):
+            raise ValueError("X369 repair original root support")
+        seen=set()
+        for i in range(rounds):
+            pos,token=data[base+8+2*i:base+10+2*i]
+            if pos>=length or token>=vocab or pos in seen:
+                raise ValueError("X369 repair sparse demand")
+            seen.add(pos)
+    bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
+    h=np.zeros((1,2),dtype=np.uint32)
+    return bank,h,[(np.asarray(data,dtype=np.uint32),np.zeros(1,dtype=np.int32),
+        (blocks,4*rounds,length,blocks))]
