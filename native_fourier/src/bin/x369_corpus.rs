@@ -70,6 +70,110 @@ fn print_metrics(m:TokenMetrics,baseline:u64,elapsed:u128){
     println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"constant_baseline_exact\":{},\"elapsed_ns\":{}}}",
         m.tokens,m.exact,m.invalid,m.trit_loss,baseline,elapsed);
 }
+// Matched-prefix controls and a bounded consumer-relative lexical repair.
+// Token IDs are external codebook addresses. Counts are evidence metadata;
+// the proposed emitted value is the original packed ternary codeword.
+// Never use evaluation labels to select an address or a repair.
+use std::collections::{BTreeMap,BTreeSet};
+type Context=(Option<u32>,u32);
+#[derive(Default)]
+struct Evidence{counts:BTreeMap<u32,u64>,base_hits:u64,n:u64}
+impl Evidence{
+    fn add(&mut self,y:u32,base:Option<u32>){
+        *self.counts.entry(y).or_default()+=1;
+        self.base_hits+=u64::from(base==Some(y));self.n+=1;
+    }
+    fn mode(&self)->Option<(u32,u64)>{
+        self.counts.iter().map(|(&id,&n)|(id,n))
+            .max_by_key(|&(id,n)|(n,std::cmp::Reverse(id)))
+    }
+    fn repair(&self)->Option<u32>{
+        // Predetermined minimum support and strict empirical gain over
+        // the accepted model on this exact training context.
+        let (id,n)=self.mode()?;
+        if self.n>=2&&n>self.base_hits{Some(id)}else{None}
+    }
+}
+#[derive(Default)]
+struct AuditMetrics{
+    tokens:u64,native:u64,majority:u64,bigram:u64,context:u64,repair:u64,
+    repaired:u64,seen_context:u64,invalid:u64
+}
+impl AuditMetrics{
+    fn add(&mut self,y:u32,base:Option<u32>,majority:u32,bigram:u32,context:u32,
+        repair:Option<u32>,seen:bool){
+        self.tokens+=1;self.native+=u64::from(base==Some(y));
+        self.majority+=u64::from(majority==y);self.bigram+=u64::from(bigram==y);
+        self.context+=u64::from(context==y);
+        self.repair+=u64::from(repair.or(base)==Some(y));
+        self.repaired+=u64::from(repair.is_some());self.seen_context+=u64::from(seen);
+        self.invalid+=u64::from(base.is_none());
+    }
+    fn json(&self)->String{
+        format!("{{\"tokens\":{},\"native_exact\":{},\"prefix_majority_exact\":{},\"bigram_exact\":{},\"two_token_backoff_exact\":{},\"repair_exact\":{},\"repair_applied\":{},\"seen_context\":{},\"native_invalid\":{}}}",
+            self.tokens,self.native,self.majority,self.bigram,self.context,self.repair,self.repaired,self.seen_context,self.invalid)
+    }
+}
+fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budget)->R<()>{
+    if train.vocab!=eval.vocab||bank.windows()==0||bank.windows()>train.rows.len(){
+        return fail("audit training prefix identity or vocabulary");
+    }
+    let m=model(a,bank,b)?;
+    let prefix=&train.rows[..bank.windows()];
+    let mut global=Evidence::default();
+    let mut bi=BTreeMap::<u32,Evidence>::new();
+    let mut contexts=BTreeMap::<Context,Evidence>::new();
+    let mut seen_windows=BTreeSet::new();
+    for row in prefix{
+        seen_windows.insert(row.as_slice());let mut h=a.reset_history()?;
+        for (i,pair) in row.windows(2).enumerate(){
+            let (x,y)=(pair[0],pair[1]);let p=m.predict(x,&h)?;
+            let key=(if i==0{None}else{Some(row[i-1])},x);
+            global.add(y,p.token);bi.entry(x).or_default().add(y,p.token);
+            contexts.entry(key).or_default().add(y,p.token);h=p.next_history;
+        }
+    }
+    let (majority,_)=global.mode().ok_or("empty training transitions")?;
+    let repair=contexts.iter().filter_map(|(&k,e)|e.repair().map(|id|(k,id)))
+        .collect::<BTreeMap<_,_>>();
+    // Every proposed output must resolve through the original codebook.
+    for &id in repair.values(){a.output_codes.encode(id)?;}
+    let mut total=AuditMetrics::default();let mut novel=AuditMetrics::default();
+    let mut unseen_context=AuditMetrics::default();let mut train_metrics=AuditMetrics::default();
+    let evaluate=|rows:&[Vec<u32>],total:&mut AuditMetrics,
+        mut novel:Option<&mut AuditMetrics>,mut unseen:Option<&mut AuditMetrics>|
+        ->R<usize>{
+        let mut overlap=0usize;
+        for row in rows{
+            let known=seen_windows.contains(row.as_slice());
+            overlap+=usize::from(known);let mut h=a.reset_history()?;
+            for (i,pair) in row.windows(2).enumerate(){
+                let (x,y)=(pair[0],pair[1]);let p=m.predict(x,&h)?;
+                let key=(if i==0{None}else{Some(row[i-1])},x);
+                let bigram=bi.get(&x).and_then(Evidence::mode).map_or(majority,|v|v.0);
+                let ctx=contexts.get(&key);
+                let contextual=ctx.and_then(Evidence::mode).map_or(bigram,|v|v.0);
+                let r=repair.get(&key).copied();
+                total.add(y,p.token,majority,bigram,contextual,r,ctx.is_some());
+                if !known{if let Some(ref mut z)=novel{
+                    z.add(y,p.token,majority,bigram,contextual,r,ctx.is_some());
+                }}
+                if ctx.is_none(){if let Some(ref mut z)=unseen{
+                    z.add(y,p.token,majority,bigram,contextual,r,false);
+                }}
+                h=p.next_history;
+            }
+        }
+        Ok(overlap)
+    };
+    evaluate(prefix,&mut train_metrics,None,None)?;
+    if train_metrics.repair<train_metrics.native{return fail("context repair reduced training exact score");}
+    let eval_overlap=evaluate(&eval.rows,&mut total,Some(&mut novel),Some(&mut unseen_context))?;
+    println!("{{\"training_windows\":{},\"training_transitions\":{},\"evaluation_windows\":{},\"exact_prefix_window_overlap\":{},\"repair_contexts\":{},\"prefix_majority_address\":{},\"train\":{},\"evaluation\":{},\"unseen_windows\":{},\"unseen_contexts\":{}}}",
+        prefix.len(),global.n,eval.rows.len(),eval_overlap,repair.len(),majority,
+        train_metrics.json(),total.json(),novel.json(),unseen_context.json());
+    Ok(())
+}
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
@@ -122,6 +226,15 @@ fn run()->R<()>{
             let baseline=episodes.iter().flat_map(|e|e.tokens.iter()).filter(|(_,y)|*y==base).count() as u64;
             print_metrics(metrics,baseline,now.elapsed().as_nanos());Ok(())
         },
+        Some("audit") if args.len()==8=>{
+            // audit train.tokens eval.tokens identity checkpoint cells work scope
+            let train=corpus(Path::new(&args[1]))?;let eval=corpus(Path::new(&args[2]))?;
+            if !identity(&args[3]){return fail("corpus identity");}
+            let b=budget(&args[5..8])?;
+            let a=corpus_architecture(train.vocab)?;
+            let bank=restore(Path::new(&args[4]),&args[3],train.vocab,b)?;
+            audit(&train,&eval,&bank,&a,b)
+        },
         Some("generate") if args.len()>=9=>{
             // generate identity vocab checkpoint steps cells work scope prompt...
             if !identity(&args[1]){return fail("corpus identity");}
@@ -144,7 +257,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
