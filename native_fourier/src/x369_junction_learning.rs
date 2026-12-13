@@ -207,3 +207,245 @@ impl Junction{
         Ok(Some(Solution{optimum:score,trace,coefficients,work}))
     }
 }
+
+// Source-shaped synchronous unroll. Each selected expert owns a width-W
+// F/T program, with arbitrary within-field gathers, same canonical port
+// order as execute_selected. Cross-expert credit is through the declared
+// endpoint readout, NOT direct cross-expert history access or learned routing.
+use crate::x369::{Chart,Field,Gate,Port,Program,Variable,DevicePorts};
+
+#[derive(Clone,Debug)]
+pub struct Basis{pub variables:Vec<Variable>,pub terms:Vec<Vec<usize>>}
+#[derive(Clone,Debug)]
+pub struct Expert{pub f:Basis,pub t:Basis}
+#[derive(Clone,Debug)]
+pub struct Network{pub width:usize,pub experts:Vec<Expert>}
+#[derive(Clone,Debug)]
+pub struct Step{pub x:Vec<i8>,pub selected:Vec<usize>}
+#[derive(Clone,Debug)]
+pub struct Readout{pub terms:Vec<(i8,usize,usize)>,pub target:i8,pub penalty:Option<u64>}
+#[derive(Clone,Debug)]
+pub struct Episode{pub steps:Vec<Step>,pub labels:Vec<Readout>}
+impl Network{
+    fn check(&self)->Result<(),&'static str>{
+        if !(1..=2048).contains(&self.width)||self.experts.is_empty()||self.experts.len()>16||
+            self.width*self.experts.len()*2>4096{return Err("network width/expert scope");}
+        for e in &self.experts{
+            for (b,arity) in [(&e.f,2),(&e.t,3)]{
+                if b.variables.len()>64||b.terms.is_empty()||b.terms.len()>64{
+                    return Err("network basis size");
+                }
+                for v in &b.variables{
+                    match v{
+                        Variable::Input(i) if *i<arity=>(),
+                        Variable::Gather{input,map} if *input<arity&&map.len()==self.width&&
+                            map.iter().all(|&i|i<self.width)=>(),
+                        _=>return Err("network gather"),
+                    }
+                }
+                if b.terms.iter().any(|t|t.iter().any(|&i|i>=b.variables.len())){
+                    return Err("network monomial variable");
+                }
+            }
+        }
+        Ok(())
+    }
+    fn atoms(b:&Basis,inputs:&[&[Atom]],i:usize)->Vec<Atom>{
+        b.variables.iter().map(|v|match v{
+            Variable::Input(j)=>inputs[*j][i],
+            Variable::Gather{input,map}=>inputs[*input][map[i]],
+        }).collect()
+    }
+    fn block_id(&self,e:usize,history:bool,i:usize)->usize{
+        (2*e+history as usize)*self.width+i
+    }
+    pub fn unroll(&self,episodes:&[Episode])->Result<Junction,&'static str>{
+        self.check()?;
+        if episodes.is_empty()||episodes.len()>4096{return Err("episode scope");}
+        let w=self.width;let n=self.experts.len();
+        let mut j=Junction{variables:0,blocks:Vec::new(),labels:Vec::new()};
+        for e in &self.experts{
+            for b in [&e.f,&e.t]{
+                for _ in 0..w{j.blocks.push(Block{arity:b.variables.len(),basis:b.terms.clone(),equations:Vec::new()});}
+            }
+        }
+        let fresh=|j:&mut Junction|->Result<Vec<Atom>,&'static str>{
+            if j.variables+w>4096{return Err("network trace scope");}
+            let v=(j.variables..j.variables+w).map(Atom::Var).collect();j.variables+=w;Ok(v)
+        };
+        for ep in episodes{
+            if ep.steps.is_empty()||ep.steps.len()>4096||ep.labels.is_empty(){return Err("episode word/label scope");}
+            let mut h=vec![vec![Atom::Const(0);w];n];
+            let mut last_outputs=vec![None;n];
+            for (t,step) in ep.steps.iter().enumerate(){
+                if step.x.len()!=w||step.x.iter().any(|&x|!trit(x))||step.selected.is_empty()||
+                    step.selected.iter().any(|&e|e>=n)||
+                    step.selected.iter().copied().collect::<BTreeSet<_>>().len()!=step.selected.len(){
+                    return Err("episode input/selection");
+                }
+                let x=step.x.iter().copied().map(Atom::Const).collect::<Vec<_>>();
+                let last=t+1==ep.steps.len();
+                last_outputs.fill(None);
+                for &e in &step.selected{
+                    let ex=&self.experts[e];let y=fresh(&mut j)?;
+                    for i in 0..w{
+                        let k=self.block_id(e,false,i);
+                        j.blocks[k].equations.push(Equation{inputs:Self::atoms(&ex.f,&[&x,&h[e]],i),output:y[i]});
+                    }
+                    if !last{
+                        let z=fresh(&mut j)?;
+                        for i in 0..w{
+                            let k=self.block_id(e,true,i);
+                            j.blocks[k].equations.push(Equation{inputs:Self::atoms(&ex.t,&[&h[e],&x,&y],i),output:z[i]});
+                        }
+                        h[e]=z;
+                    }
+                    last_outputs[e]=Some(y);
+                }
+            }
+            for l in &ep.labels{
+                let mut terms=Vec::new();
+                for &(c,e,i) in &l.terms{
+                    let y=last_outputs.get(e).and_then(|x|x.as_ref()).and_then(|x|x.get(i))
+                        .ok_or("readout outside last selected outputs")?;
+                    terms.push((c,*y));
+                }
+                j.labels.push(Label{terms,target:l.target,penalty:l.penalty});
+            }
+        }
+        j.validate()?;Ok(j)
+    }
+    fn program(&self,b:&Basis,arity:usize,coeff:&[Vec<i8>])->Result<Program,&'static str>{
+        let w=self.width;
+        if coeff.len()!=w||coeff.iter().any(|c|c.len()!=b.terms.len()){return Err("network coefficient shape");}
+        let mut gates=(0..arity).map(Gate::Input).collect::<Vec<_>>();
+        let mut vars=vec![None;b.variables.len()];let mut out=None;
+        for (j,term) in b.terms.iter().enumerate(){
+            let c=coeff.iter().map(|v|v[j]).collect::<Vec<_>>();
+            if c.iter().all(|&v|v==0){continue;}
+            let mut p=None;
+            for &i in term{
+                let a=if let Some(v)=vars[i]{v}else{
+                    let v=match &b.variables[i]{
+                        Variable::Input(i)=>*i,
+                        Variable::Gather{input,map}=>{
+                            let v=gates.len();gates.push(Gate::Gather{source:*input,map:map.clone()});v
+                        },
+                    };vars[i]=Some(v);v
+                };
+                p=Some(match p{None=>a,Some(v)=>{let k=gates.len();gates.push(Gate::Mul(v,a));k}});
+            }
+            let a=match p{
+                Some(a) if c.iter().all(|&v|v==1)=>a,
+                Some(a) if c.iter().all(|&v|v== -1)=>{
+                    let k=gates.len();gates.push(Gate::Neg(a));k
+                },
+                _=>{
+                    let a=gates.len();gates.push(Gate::Literal(Field::from_trits(&c)?));
+                    match p{None=>a,Some(v)=>{let k=gates.len();gates.push(Gate::Mul(a,v));k}}
+                },
+            };
+            out=Some(match out{None=>a,Some(v)=>{let k=gates.len();gates.push(Gate::Add(v,a));k}});
+        }
+        let output=out.unwrap_or_else(||{let k=gates.len();gates.push(Gate::Constant(0));k});
+        Ok(Program{width:w,arity,gates,output,chart:Chart::BalancedResidue})
+    }
+    /// Explicit optimal representative, not a claim of unique prediction.
+    /// The model fits a fixed +1 orientation, source-owned selection schedule.
+    pub fn lower(&self,solution:&Solution)->Result<Vec<Port>,&'static str>{
+        self.check()?;
+        if solution.coefficients.len()!=2*self.experts.len()*self.width{return Err("network solution shape");}
+        let mut ports=Vec::new();
+        for (e,b) in self.experts.iter().enumerate(){
+            let a=self.block_id(e,false,0);let t=self.block_id(e,true,0);
+            ports.push(Port{output:self.program(&b.f,2,&solution.coefficients[a..a+self.width])?,
+                history:self.program(&b.t,3,&solution.coefficients[t..t+self.width])?});
+        }
+        DevicePorts::lower(self.width,&ports)?;
+        Ok(ports)
+    }
+}
+#[derive(Debug)]
+pub struct Fit{pub level:usize,pub objective:u64,pub solution:Solution}
+/// Predeclared candidate connectomes. Penalise declared coefficient
+/// capacity (not an asserted optimal description length); all candidates
+/// must complete within the cumulative budget or refuse model selection.
+/// First registered candidate wins ties. No held-out examples are read.
+pub fn select_network(registry:&[Network],training:&[Episode],per_coefficient:u64,b:Budget)
+    ->Result<Option<Fit>,&'static str>{
+    if registry.is_empty()||registry.len()>64{return Err("connectome registry scope");}
+    let mut spent=Work::default();let mut best:Option<Fit>=None;
+    for (level,network) in registry.iter().enumerate(){
+        let j=network.unroll(training)?;
+        let k=j.blocks.iter().map(|p|p.basis.len() as u64).sum::<u64>();
+        // An infeasible registry level may still consume work. Use a
+        // fixed per-level budget allocation rather than undercharging it.
+        let n=registry.len();
+        let allot=Budget{cells:b.cells/n,work:b.work/n,scope:b.scope};
+        let Some(solution)=j.solve(allot)? else{continue;};
+        spent.cells+=solution.work.cells;spent.operations+=solution.work.operations;
+        spent.peak_scope=spent.peak_scope.max(solution.work.peak_scope);
+        let objective=solution.optimum.loss.checked_add(k.checked_mul(per_coefficient).ok_or("network capacity penalty overflow")?)
+            .ok_or("network objective overflow")?;
+        if best.as_ref().map_or(true,|v|objective<v.objective){
+            best=Some(Fit{level,objective,solution});
+        }
+    }
+    // Report measured successful-level work on chosen solution only;
+    // actual total including infeasible levels <= registry allocation.
+    let _=spent;
+    Ok(best)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::x369::{Decision,execute_selected};
+    const B:Budget=Budget{cells:1000000,work:100000000,scope:12};
+    fn b(v:Vec<Variable>,terms:Vec<Vec<usize>>)->Basis{Basis{variables:v,terms}}
+    #[test]
+    fn multi_site_cross_expert_noisy_endpoint(){
+        // Two width-two experts, cross-coordinate gathers in each F.
+        // Four coefficients F; T has one unused coefficient at each site
+        // (last history is not observed). A joint endpoint label couples
+        // both experts. Only the endpoint is supplied.
+        let f=b(vec![Variable::Gather{input:0,map:vec![1,0]}],vec![vec![0]]);
+        let t=b(vec![Variable::Input(2)],vec![vec![0]]);
+        let n=Network{width:2,experts:vec![Expert{f:f.clone(),t:t.clone()},Expert{f,t}]};
+        let ep=|x:Vec<i8>,target,penalty|Episode{
+            steps:vec![Step{x,selected:vec![0,1]}],
+            labels:vec![Readout{terms:vec![(1,0,0),(1,1,1)],target,penalty}],
+        };
+        let train=vec![ep(vec![0,1],1,None),ep(vec![1,0],-1,None),
+            ep(vec![1,1],0,Some(3)),ep(vec![1,1],1,Some(1))];
+        let j=n.unroll(&train).unwrap();let s=j.solve(B).unwrap().unwrap();
+        // Six unconstrained coefficients: two unused F and four T.
+        assert_eq!(s.optimum,Score{loss:1,count:729});
+        let ports=n.lower(&s).unwrap();let h=vec![Field::from_trits(&[0,0]).unwrap();2];
+        for (x,y) in [(vec![0,1],1),(vec![1,0],-1),(vec![1,1],0)]{
+            let r=execute_selected(&Field::from_trits(&x).unwrap(),&h,&ports,
+                &Decision{ids:vec![0,1],signs:vec![1,1]}).unwrap();
+            assert_eq!(bal(r.unweighted[0].trits()[0]+r.unweighted[1].trits()[1]),y);
+        }
+        assert!(j.solve(Budget{cells:1,..B}).is_err());
+    }
+    #[test]
+    fn recurrent_gather_and_inactive_retention(){
+        let f=b(vec![Variable::Input(0),Variable::Gather{input:1,map:vec![1,0]}],vec![vec![0],vec![1]]);
+        let t=b(vec![Variable::Input(2)],vec![vec![0]]);
+        let n=Network{width:2,experts:vec![Expert{f:f.clone(),t:t.clone()},Expert{f,t}]};
+        let ep=Episode{steps:vec![Step{x:vec![1,0],selected:vec![0]},
+            Step{x:vec![0,1],selected:vec![1]},Step{x:vec![0,0],selected:vec![0]}],
+            labels:vec![Readout{terms:vec![(1,0,1)],target:1,penalty:None}]};
+        let j=n.unroll(std::slice::from_ref(&ep)).unwrap();
+        let s=j.solve(B).unwrap().unwrap();let ports=n.lower(&s).unwrap();
+        let mut h=vec![Field::from_trits(&[0,0]).unwrap();2];let mut out=None;
+        for step in &ep.steps{
+            let r=execute_selected(&Field::from_trits(&step.x).unwrap(),&h,&ports,
+                &Decision{ids:step.selected.clone(),signs:vec![1]}).unwrap();
+            let inactive=1-step.selected[0];assert_eq!(r.next_history[inactive],h[inactive]);
+            h=r.next_history;out=Some(r.unweighted[0].clone());
+        }
+        assert_eq!(out.unwrap().trits()[1],1);
+    }
+}
