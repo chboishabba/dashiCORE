@@ -15,6 +15,7 @@ struct RankedFibre {
     factors:Vec<Vec<RootMove>>,
     memo:BTreeMap<(usize,u64),u64>,
     initial:u64,
+    state_cap:usize,
 }
 fn charge(work:&mut usize,n:usize,max:usize)->Result<(),&'static str>{
     *work=work.checked_add(n).ok_or("block section work overflow")?;
@@ -35,6 +36,7 @@ impl RankedFibre{
                     .ok_or("block section count overflow")?;
             }
         }
+        if self.memo.len()>=self.state_cap{return Err("block continuation state budget");}
         self.memo.insert((at,tight),n);Ok(n)
     }
     fn unrank(&mut self,mut rank:u64,work:&mut usize,max:usize)->Result<Vec<usize>,&'static str>{
@@ -152,15 +154,21 @@ impl BlockSection{
             factors.push(moves);
         }
         let initial=if self.length==64{u64::MAX}else{(1u64<<self.length)-1};
-        Ok(RankedFibre{factors,memo:BTreeMap::new(),initial})
+        Ok(RankedFibre{factors,memo:BTreeMap::new(),initial,state_cap:max})
     }
     /// Exact ranked pullback through the vocabulary predicate. Counts
     /// include every original root identity, not only distinct signatures.
     /// A refusal does not establish emptiness. No ambient inventory built.
     pub fn complete_ranked(&self,masks:&[u32],max_work:usize)
         ->Result<RankedCompletion,&'static str>{
+        self.complete_ranked_limited(masks,max_work,max_work)
+    }
+    /// Use the caller's existing cell ceiling to bound the continuation
+    /// memo; it is a logical state bound, not a physical byte estimate.
+    pub fn complete_ranked_limited(&self,masks:&[u32],max_work:usize,max_states:usize)
+        ->Result<RankedCompletion,&'static str>{
         let d=self.classes.len();
-        if masks.len()!=self.anchors.len()*d||max_work==0{
+        if masks.len()!=self.anchors.len()*d||max_work==0||max_states==0{
             return Err("block section mask extent");
         }
         let mut work=0usize;
@@ -197,6 +205,7 @@ impl BlockSection{
                 counts.push(*n);sections.push(row.clone());continue;
             }
             let mut fibre=self.fibre(&chart,key,&mut work,max_work)?;
+            fibre.state_cap=max_states;
             let n=fibre.count(0,fibre.initial,&mut work,max_work)?;
             counts.push(n);
             if n==0{sections.push(None);}
@@ -274,6 +283,7 @@ mod tests{
         let z=p.complete_ranked(&p.reference(),1_000_000).unwrap();
         assert_eq!(z.counts,vec![2048u64*2048]);
         assert!(z.continuation_states<64);
+        assert!(p.complete_ranked_limited(&p.reference(),1_000_000,1).is_err());
         let q=BlockSection::new(2048,vec![40;7],vec![vec![None;64];128]).unwrap();
         let y=q.complete_ranked(&q.reference(),1_000_000).unwrap();
         assert_eq!(y.distinct_fibres,1);
