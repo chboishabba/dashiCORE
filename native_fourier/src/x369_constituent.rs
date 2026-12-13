@@ -16,7 +16,7 @@ pub struct Transport{
 impl Transport{
     pub fn identity(n:usize)->Self{Self{map:(0..n).collect()}}
     fn valid(&self,n:usize)->bool{
-        self.map.len()==n&&self.map.iter().copied().collect::<BTreeSet<_>>().eq(0..n)
+        self.map.len()==n&&self.map.iter().copied().collect::<BTreeSet<_>>().into_iter().eq(0..n)
     }
     // Transport the ORIGINAL monomial family, not just equal arity.
     fn basis(&self,block:&Block)->Result<Vec<Vec<usize>>,&'static str>{
@@ -608,6 +608,15 @@ mod tests{
         for _ in 0..2{bank.observe(&window(-1),2,b).unwrap().unwrap();}
         assert!(persistent_candidate(&bank,attachments,10000,b).unwrap().is_none());
         assert_eq!(bank.optimum(b).unwrap().unwrap().coefficients,vec![vec![1],vec![-1]]);
+    }
+
+    #[test]
+    fn transport_validates_exact_operand_permutation(){
+        assert!(Transport::identity(0).valid(0));
+        assert!(Transport{map:vec![2,0,1]}.valid(3));
+        assert!(!Transport{map:vec![0,0,2]}.valid(3));
+        assert!(!Transport{map:vec![0,1,3]}.valid(3));
+        assert!(!Transport{map:vec![0,1]}.valid(3));
     }
 
 }
