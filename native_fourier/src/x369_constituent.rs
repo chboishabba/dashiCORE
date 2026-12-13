@@ -205,6 +205,54 @@ pub fn discover(source:&Junction,per_trial:Budget,attach_work:usize,max_trials:u
     Ok(Some(Discovery{fabric,solution,trials,accepted,reserved_work,reserved_cells}))
 }
 
+/// Bounded role-binding discovery on a proposed pair of original contextual
+/// blocks. Unlike identity-only discovery, do not require the caller to
+/// nominate the transport. Retain ALL training-compatible permutations;
+/// these are candidates, not semantic or intervention authority.
+/// The per-trial allocation is divided across the baseline and permutations.
+#[derive(Debug)]
+pub struct TransportCandidate{
+    pub transport:Transport,pub fabric:Fabric,pub solution:Solution,
+}
+pub fn discover_role_bindings(source:&Junction,left:usize,right:usize,
+    budget:Budget,attach_work:usize)->Result<Vec<TransportCandidate>,&'static str>{
+    source.validate()?;
+    if left==right{return Err("distinct original contexts required");}
+    let a=source.blocks.get(left).ok_or("left role binding")?;
+    let z=source.blocks.get(right).ok_or("right role binding")?;
+    let n=a.arity;
+    if n!=z.arity||!(1..=3).contains(&n){return Err("bounded role carrier");}
+    let mut maps=Vec::new();
+    fn visit(n:usize,path:&mut Vec<usize>,maps:&mut Vec<Vec<usize>>){
+        if path.len()==n{maps.push(path.clone());return;}
+        for i in 0..n{if !path.contains(&i){path.push(i);visit(n,path,maps);path.pop();}}
+    }
+    visit(n,&mut Vec::new(),&mut maps);
+    let trials=maps.len()+1;
+    let part=Budget{cells:budget.cells/trials,work:budget.work/trials,scope:budget.scope};
+    let attach=attach_work/trials;
+    if attach==0||part.cells==0||part.work==0{return Err("role binding budget");}
+    let (baseline,_)=Fabric::independent(source,attach)?;
+    let Some(base)=baseline.junction.solve(part)? else{return Ok(Vec::new());};
+    let target=Transport::identity(n).basis(a)?;
+    let mut candidates=Vec::new();
+    for map in maps{
+        let transport=Transport{map};
+        if transport.basis(z)?!=target{continue;}
+        let mut attachments=source.blocks.iter().enumerate().map(|(i,b)|Attachment{
+            owner:i,transport:Transport::identity(b.arity)}).collect::<Vec<_>>();
+        attachments[right]=Attachment{owner:left,transport:transport.clone()};
+        let (fabric,_)=Fabric::attach(source,attachments,attach)?;
+        if let Some(solution)=fabric.junction.solve(part)?{
+            if solution.optimum.loss<base.optimum.loss{return Err("role restriction improved original optimum");}
+            if solution.optimum.loss==base.optimum.loss{
+                candidates.push(TransportCandidate{transport,fabric,solution});
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 /// Append an unlabelled deterministic application of an EXISTING owner.
 /// Fresh output addresses and earlier operands guarantee a unique query
 /// extension of every original trace/coefficient assignment. No new
@@ -470,6 +518,28 @@ mod tests{
         assert_eq!(check_consumer(&q,&[(1,ys[0])],-1,b).unwrap(),ConsumerCheck::Obstruction{possible:4});
         assert!(extend_queries(&fabric.junction,&[QueryApplication{owner:0,
             inputs:vec![Atom::Var(4096),Atom::Const(0)]}]).is_err());
+    }
+
+    #[test]
+    fn role_transport_discovery_without_supplied_permutation(){
+        let training=Junction{variables:4,blocks:vec![
+            Block{arity:2,basis:vec![vec![0],vec![1]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1),Atom::Const(0)],output:Atom::Var(0)},
+                Equation{inputs:vec![Atom::Const(0),Atom::Const(1)],output:Atom::Var(1)}
+            ]},
+            Block{arity:2,basis:vec![vec![0],vec![1]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1),Atom::Const(0)],output:Atom::Var(2)},
+                Equation{inputs:vec![Atom::Const(0),Atom::Const(1)],output:Atom::Var(3)}
+            ]}
+        ],labels:vec![hard(0,1),hard(1,-1),hard(2,-1),hard(3,1)]};
+        let b=Budget{cells:100000,work:10000000,scope:12};
+        let candidates=discover_role_bindings(&training,0,1,b,10000).unwrap();
+        assert_eq!(candidates.len(),1);assert_eq!(candidates[0].transport.map,vec![1,0]);
+        // Unknown role order stays ambiguous if neither training domain
+        // contains a differentiating observation.
+        let mut symmetric=training.clone();
+        symmetric.labels=vec![hard(0,1),hard(1,1),hard(2,1),hard(3,1)];
+        assert_eq!(discover_role_bindings(&symmetric,0,1,b,10000).unwrap().len(),2);
     }
 
 }
