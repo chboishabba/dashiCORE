@@ -15,6 +15,25 @@ pub enum ExactValue{
     Infinity{negative:bool},
     NaN{negative:bool,payload:u64},
 }
+/// Deliberately lossy historical migration. Separate from exact address
+/// transport and its strict primitive inverse. Both signed zeros map to 0;
+/// every nonzero finite value, including a subnormal, maps to its sign.
+/// NaNs and infinities are not admissible learned relationships.
+pub fn sign_zero_word(format:Format,raw:u64)->Result<i8,&'static str>{
+    let (e,f,_)=format.parts();
+    let top=e+f;
+    if top<63 && raw>>(top+1)!=0{return Err("noncanonical binary32 word");}
+    let exponent=(raw>>f)&((1u64<<e)-1);
+    let fraction=raw&((1u64<<f)-1);
+    if exponent==(1u64<<e)-1{return Err("nonfinite historical coefficient");}
+    if exponent==0&&fraction==0{return Ok(0);}
+    Ok(if raw>>top==0{1}else{-1})
+}
+pub fn sign_zero_field(format:Format,raw:&[u64])->Result<Field,&'static str>{
+    let values=raw.iter().map(|&v|sign_zero_word(format,v)).collect::<Result<Vec<_>,_>>()?;
+    Field::from_trits(&values)
+}
+
 /// Fixed trit depths for centered unsigned fields (not a global common denominator).
 fn depth(bits:u32)->usize{
     let mut count=0;let mut capacity=1u64;
@@ -157,4 +176,20 @@ mod tests{
         }
         assert!(FloatAddressBank::from_bits(Format::Binary32,&[1u64<<32]).is_err());
     }
+    #[test]
+    fn historical_sign_zero_is_not_exact_inverse(){
+        for (format,words) in [
+            (Format::Binary32,vec![0,0x80000000,1,0x80000001,0x7f7fffff,0xff7fffff,0x3f000000]),
+            (Format::Binary64,vec![0,0x8000000000000000,1,0x8000000000000001,0x7fefffffffffffff,0xffefffffffffffff,0x3fe0000000000000])]{
+            let s=sign_zero_field(format,&words).unwrap();
+            assert_eq!(s.trits(),vec![0,0,1,-1,1,-1,1]);
+            assert_eq!(FloatAddressBank::from_bits(format,&words).unwrap().to_bits().unwrap(),words);
+        }
+        for (format,word) in [(Format::Binary32,0x7f800000),(Format::Binary32,0xffc00001),
+            (Format::Binary64,0x7ff0000000000000),(Format::Binary64,0xfff0000000000001),
+            (Format::Binary32,1u64<<32)]{
+            assert!(sign_zero_word(format,word).is_err());
+        }
+    }
+
 }
