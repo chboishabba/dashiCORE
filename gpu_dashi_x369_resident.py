@@ -55,7 +55,7 @@ class ResidentX369(ResidentFourier):
         props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device).limits
         self._max_allocations=min(512,int(props.maxMemoryAllocationCount))
         if (props.maxPerStageDescriptorStorageBuffers<8 or props.maxDescriptorSetStorageBuffers<8 or
-            props.maxComputeSharedMemorySize<16384 or props.maxPushConstantsSize<16 or
+            props.maxComputeSharedMemorySize<(16400 if self.generation else 16384) or props.maxPushConstantsSize<16 or
             props.maxComputeWorkGroupInvocations<64 or props.maxComputeWorkGroupSize[0]<64 or
             any(s[2][3]>props.maxComputeWorkGroupCount[0] for s in steps)):
             raise ValueError("X369 physical shader limits")
