@@ -78,6 +78,54 @@ impl ResidentPlan{
         Ok(())
     }
 }
+/// Production dispatch metadata is independent of the CPU parity oracle.
+/// The currently admitted explicit schedule uses only nonzero orientations.
+/// Zero-orientation validity can depend on evolving history and must not be
+/// assumed in a non-oracle schedule until the device guard exists.
+#[derive(Debug)]
+pub struct DispatchStep{pub input:Vec<Pair>,pub decision:Vec<i32>,pub push:[u32;4]}
+#[derive(Debug)]
+pub struct DispatchPlan{
+    pub device:DevicePorts,pub initial_history:Vec<Pair>,pub steps:Vec<DispatchStep>,
+}
+impl DispatchPlan{
+    pub fn prepare(history:&[Field],ports:&[Port],inputs:&[Field],decisions:&[Decision])
+        ->Result<Self,&'static str>{
+        if inputs.is_empty()||inputs.len()>4096||inputs.len()!=decisions.len()||
+            history.is_empty()||history.len()!=ports.len(){return Err("production schedule shape");}
+        let width=inputs[0].width();let w=(width+31)/32;let experts=ports.len();
+        let device=DevicePorts::lower(width,ports)?;
+        if history.iter().any(|v|v.width()!=width){return Err("production history width");}
+        let mut steps=Vec::new();
+        for (x,d) in inputs.iter().zip(decisions){
+            if x.width()!=width||d.ids.is_empty()||d.ids.len()!=d.signs.len()||
+                d.ids.iter().any(|&e|e>=experts)||d.signs.iter().any(|&s|s!=1&&s != -1)||
+                d.ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len()!=d.ids.len(){
+                return Err("production decision");
+            }
+            let mut decision=vec![0];decision.extend(d.ids.iter().map(|&e|e as i32));
+            decision.extend_from_slice(&d.signs);
+            steps.push(DispatchStep{input:x.as_words().to_vec(),decision,
+                push:[width as u32,w as u32,experts as u32,d.ids.len() as u32]});
+        }
+        Ok(Self{device,initial_history:history.iter().flat_map(|h|h.as_words().iter().copied()).collect(),steps})
+    }
+    /// Numeric-only bridge to the existing Vulkan host owner. The host
+    /// validates all ranges again before device allocation.
+    pub fn json(&self)->String{
+        use std::fmt::Write;
+        let d=&self.device;
+        let gates=d.gates.iter().map(|g|[g.op,g.a,g.b,g.c,g.d,g.dst]).collect::<Vec<_>>();
+        let mut out=format!("{{\"schema\":\"x369.dispatch.v1\",\"descriptors\":{:?},\"gates\":{:?},\"gather\":{:?},\"literals\":{:?},\"history\":{:?},\"steps\":[",
+            d.descriptors,gates,d.gather,d.literals,self.initial_history);
+        for (i,s) in self.steps.iter().enumerate(){
+            if i>0{out.push(',');}
+            write!(&mut out,"{{\"input\":{:?},\"decision\":{:?},\"push\":{:?}}}",s.input,s.decision,s.push).unwrap();
+        }
+        out.push_str("]}");out
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -102,4 +150,17 @@ mod tests{
         h[0][0][0]^=1;assert!(p.verify_readbacks(&y,&h).is_err());
         assert!(p.verify_readbacks(&y[..1],&h).is_err());
     }
+    #[test]
+    fn production_packet_does_not_need_oracle_results(){
+        let w=3;
+        let f=Program{width:w,arity:2,gates:vec![Gate::Input(0)],output:0,chart:Chart::BalancedResidue};
+        let t=Program{width:w,arity:3,gates:vec![Gate::Input(2)],output:0,chart:Chart::BalancedResidue};
+        let ports=[Port{output:f,history:t}];
+        let a=Field::from_trits(&[1,0,-1]).unwrap();
+        let d=[Decision{ids:vec![0],signs:vec![1]}];
+        let p=DispatchPlan::prepare(&[a.clone()],&ports,&[a.clone()],&d).unwrap();
+        assert_eq!(p.steps[0].push,[3,1,1,1]);assert!(!p.json().contains("expected"));
+        assert!(DispatchPlan::prepare(&[a.clone()],&ports,&[a],&[Decision{ids:vec![0],signs:vec![0]}]).is_err());
+    }
+
 }
