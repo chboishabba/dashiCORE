@@ -205,6 +205,30 @@ pub fn discover(source:&Junction,per_trial:Budget,attach_work:usize,max_trials:u
     Ok(Some(Discovery{fabric,solution,trials,accepted,reserved_work,reserved_cells}))
 }
 
+/// Append an unlabelled deterministic application of an EXISTING owner.
+/// Fresh output addresses and earlier operands guarantee a unique query
+/// extension of every original trace/coefficient assignment. No new
+/// coefficients, labels, owner merges or latent targets are introduced.
+#[derive(Clone,Debug)]
+pub struct QueryApplication{pub owner:usize,pub inputs:Vec<Atom>}
+pub fn extend_queries(training:&Junction,queries:&[QueryApplication])
+    ->Result<(Junction,Vec<Atom>),&'static str>{
+    training.validate()?;
+    if queries.len()>4096{return Err("intervention query budget");}
+    let mut out=training.clone();let mut results=Vec::new();
+    for q in queries{
+        let variables=out.variables;
+        let b=out.blocks.get_mut(q.owner).ok_or("unknown intervention constituent")?;
+        if q.inputs.len()!=b.arity||q.inputs.iter().any(|a|match *a{
+            Atom::Const(t)=>!(-1..=1).contains(&t),Atom::Var(i)=>i>=variables
+        }){return Err("intervention operand binding");}
+        if out.variables>=4096{return Err("intervention trace budget");}
+        let y=Atom::Var(out.variables);out.variables+=1;
+        b.equations.push(Equation{inputs:q.inputs.clone(),output:y});results.push(y);
+    }
+    out.validate()?;Ok((out,results))
+}
+
 /// Consumer-specific intervention gate. The supplied Junction includes
 /// the unlabelled query/intervention equations on the SAME coefficient
 /// owners and the original training labels. Query terms are never
@@ -423,6 +447,29 @@ mod tests{
         let mut partial=j.clone();partial.labels.pop();
         assert_eq!(check_consumer(&partial,&query,-1,b).unwrap(),ConsumerCheck::Unresolved{possible:7});
         assert!(check_consumer(&j,&query,1,Budget{cells:1,..b}).is_err());
+    }
+
+    #[test]
+    fn transfer_queries_preserve_the_original_training_family(){
+        let training=Junction{variables:2,blocks:vec![
+            block(vec![Atom::Const(1),Atom::Const(0)],0),
+            block(vec![Atom::Const(0),Atom::Const(1)],1)
+        ],labels:vec![hard(0,1),hard(1,-1)]};
+        let b=Budget{cells:100000,work:10000000,scope:12};
+        let (fabric,_)=Fabric::attach(&training,vec![
+            Attachment{owner:0,transport:Transport::identity(2)},
+            Attachment{owner:0,transport:Transport::identity(2)}
+        ],10000).unwrap();
+        let base=fabric.junction.solve(b).unwrap().unwrap().optimum;
+        let (q,ys)=extend_queries(&fabric.junction,&[
+            QueryApplication{owner:0,inputs:vec![Atom::Const(-1),Atom::Const(1)]},
+            QueryApplication{owner:0,inputs:vec![Atom::Const(1),Atom::Const(-1)]},
+        ]).unwrap();
+        assert_eq!(q.solve(b).unwrap().unwrap().optimum,base);
+        assert_eq!(check_consumer(&q,&[(1,ys[0]),(1,ys[1])],0,b).unwrap(),ConsumerCheck::Forced);
+        assert_eq!(check_consumer(&q,&[(1,ys[0])],-1,b).unwrap(),ConsumerCheck::Obstruction{possible:4});
+        assert!(extend_queries(&fabric.junction,&[QueryApplication{owner:0,
+            inputs:vec![Atom::Var(4096),Atom::Const(0)]}]).is_err());
     }
 
 }
