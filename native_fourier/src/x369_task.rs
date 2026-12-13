@@ -107,6 +107,184 @@ impl TaskModel{
     }
 }
 
+// Joint task credit uses the same Junction owner as the selected-port
+// learner. Route, F, T and readout coefficients are unknown together.
+// The only supplied labels are external token codewords. Fixed gates
+// below are anchored relations, NOT learned labels or new numeric values.
+use crate::x369_junction_learning::{Atom,Basis,Block,Budget,Equation,Junction,Label,Network,Solution};
+
+#[derive(Clone)]
+pub struct TokenEpisode{
+    pub initial:Vec<Field>,
+    /// Teacher-forced input addresses and observed output addresses.
+    /// No route, orientation, hidden-state or intermediate port target.
+    pub tokens:Vec<(u32,u32)>,
+}
+pub struct TaskArchitecture{
+    pub network:Network,
+    pub router:Basis,pub route_features:FeatureMap,
+    pub readout:Basis,pub readout_features:FeatureMap,
+    pub input_codes:TokenCodebook,pub output_codes:TokenCodebook,
+}
+pub struct TaskAcquisition{
+    pub junction:Junction,
+    /// Original learned block prefix. Fixed anchors must not be reassigned
+    /// as learned owners by external geometric candidate discovery.
+    pub learned_blocks:usize,
+}
+fn check_basis(b:&Basis,m:&FeatureMap,w:usize)->Result<(),&'static str>{
+    if m.is_empty()||m.len()>3||m.iter().any(|v|v.len()!=w)||b.variables.len()>64||
+        b.terms.is_empty()||b.terms.len()>64{return Err("task acquisition basis shape");}
+    for v in &b.variables{
+        match v{
+            crate::x369::Variable::Input(i) if *i<m.len()=>(),
+            crate::x369::Variable::Gather{input,map} if *input<m.len()&&map.len()==w&&map.iter().all(|&i|i<w)=>(),
+            _=>return Err("task acquisition variable"),
+        }
+    }
+    Ok(())
+}
+fn block(b:&Basis)->Block{
+    Block{arity:b.variables.len(),basis:b.terms.clone(),equations:Vec::new()}
+}
+fn fresh(j:&mut Junction)->Result<Atom,&'static str>{
+    if j.variables>=4096{return Err("task acquisition trace budget");}
+    let a=Atom::Var(j.variables);j.variables+=1;Ok(a)
+}
+fn application(j:&mut Junction,owner:usize,inputs:Vec<Atom>)->Result<Atom,&'static str>{
+    let y=fresh(j)?;
+    let b=j.blocks.get_mut(owner).ok_or("task acquisition owner")?;
+    if b.equations.len()>=4096||inputs.len()!=b.arity{return Err("task application budget");}
+    b.equations.push(Equation{inputs,output:y});Ok(y)
+}
+fn label(j:&mut Junction,a:Atom,y:i8)->Result<(),&'static str>{
+    if j.labels.len()>=4096{return Err("task token label budget");}
+    j.labels.push(Label{terms:vec![(1,a)],target:y,penalty:None});Ok(())
+}
+fn apply_basis(j:&mut Junction,start:usize,b:&Basis,inputs:&[Vec<Atom>],w:usize)
+    ->Result<Vec<Atom>,&'static str>{
+    let refs=inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    (0..w).map(|i|application(j,start+i,Network::atoms(b,&refs,i))).collect()
+}
+fn fixed(j:&mut Junction,arity:usize,basis:Vec<Vec<usize>>,coeff:&[i8])->usize{
+    // Complete constant anchors uniquely pin this reduced monomial basis.
+    // The hybrid solver detects this and does not retain a coefficient
+    // separator for the known gate. At most 27 constant anchor rows.
+    let mut equations=Vec::new();
+    for mut k in 0..3usize.pow(arity as u32){
+        let x=(0..arity).map(|_|{let d=(k%3) as i8-1;k/=3;d}).collect::<Vec<_>>();
+        let y=basis.iter().zip(coeff).fold(0i8,|s,(t,&c)|{
+            let p=t.iter().fold(1i8,|a,&i|(a*x[i]+1).rem_euclid(3)-1);
+            (s+c*p+1).rem_euclid(3)-1
+        });
+        equations.push(Equation{inputs:x.into_iter().map(Atom::Const).collect(),output:Atom::Const(y)});
+    }
+    let id=j.blocks.len();j.blocks.push(Block{arity,basis,equations});id
+}
+fn sym_features(m:&FeatureMap,x:&[Atom],h:&[Vec<Atom>],ys:Option<&[Vec<Atom>]>,
+    routes:&[Atom],j:&mut Junction,support:usize)->Result<Vec<Vec<Atom>>,&'static str>{
+    m.iter().map(|row|row.iter().map(|b|match *b{
+        Binding::Constant(t) if (-1..=1).contains(&t)=>Ok(Atom::Const(t)),
+        Binding::Constant(_)=>Err("nontrit task constant"),
+        Binding::Input(i)=>x.get(i).copied().ok_or("task input binding"),
+        Binding::History{expert,site}=>h.get(expert).and_then(|v|v.get(site)).copied().ok_or("task history binding"),
+        Binding::SelectedOutput{expert,site}=>{
+            let y=ys.and_then(|v|v.get(expert)).and_then(|v|v.get(site)).copied().ok_or("task selected binding")?;
+            let r=*routes.get(expert).ok_or("task selected route")?;
+            let active=application(j,support,vec![r])?;
+            label(j,active,1)?; // identical refusal boundary to TaskModel::step
+            Ok(y)
+        }
+    }).collect()).collect()
+}
+impl TaskArchitecture{
+    pub fn unroll_tokens(&self,episodes:&[TokenEpisode])->Result<TaskAcquisition,&'static str>{
+        self.network.check()?;
+        let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
+        if self.input_codes.width!=w||episodes.is_empty()||episodes.len()>4096||
+            o>2048||2*w*n+n+o+4>4096{return Err("task acquisition scope");}
+        check_basis(&self.router,&self.route_features,n)?;
+        check_basis(&self.readout,&self.readout_features,o)?;
+        let mut j=Junction{variables:0,blocks:Vec::new(),labels:Vec::new()};
+        for e in &self.network.experts{
+            for b in [&e.f,&e.t]{for _ in 0..w{j.blocks.push(block(b));}}
+        }
+        let route_start=j.blocks.len();
+        for _ in 0..n{j.blocks.push(block(&self.router));}
+        let readout_start=j.blocks.len();
+        for _ in 0..o{j.blocks.push(block(&self.readout));}
+        let learned_blocks=j.blocks.len();
+        let mul=fixed(&mut j,2,vec![vec![0,1]],&[1]);
+        // r*t+(1-r^2)*h, exact inactive preservation and oriented update.
+        let blend=fixed(&mut j,3,vec![vec![0,1],vec![2],vec![0,0,2]],&[1,1,-1]);
+        // a OR (r != 0) on Boolean a; no privileged numerical score.
+        let any=fixed(&mut j,2,vec![vec![0],vec![1,1],vec![0,1,1]],&[1,1,-1]);
+        let support=fixed(&mut j,1,vec![vec![0,0]],&[1]);
+        for ep in episodes{
+            if ep.initial.len()!=n||ep.initial.iter().any(|f|f.width()!=w)||
+                ep.tokens.is_empty()||ep.tokens.len()>4096{return Err("task episode scope");}
+            let mut h=ep.initial.iter().map(|f|f.trits().into_iter().map(Atom::Const).collect::<Vec<_>>()).collect::<Vec<_>>();
+            for &(input,target) in &ep.tokens{
+                let x=self.input_codes.encode(input)?.trits().into_iter().map(Atom::Const).collect::<Vec<_>>();
+                let features=sym_features(&self.route_features,&x,&h,None,&[],&mut j,support)?;
+                let r=apply_basis(&mut j,route_start,&self.router,&features,n)?;
+                let mut active=Atom::Const(0);
+                for &s in &r{active=application(&mut j,any,vec![active,s])?;}
+                label(&mut j,active,1)?;
+                let mut next=Vec::new();let mut outputs=Vec::new();
+                for (e,ex) in self.network.experts.iter().enumerate(){
+                    let s=r[e];
+                    let cx=x.iter().map(|&a|application(&mut j,mul,vec![s,a])).collect::<Result<Vec<_>,_>>()?;
+                    let ch=h[e].iter().map(|&a|application(&mut j,mul,vec![s,a])).collect::<Result<Vec<_>,_>>()?;
+                    let y=apply_basis(&mut j,2*e*w,&ex.f,&[cx.clone(),ch.clone()],w)?;
+                    let t=apply_basis(&mut j,(2*e+1)*w,&ex.t,&[ch,cx,y.clone()],w)?;
+                    let oy=y.iter().map(|&a|application(&mut j,mul,vec![s,a])).collect::<Result<Vec<_>,_>>()?;
+                    let nh=t.iter().zip(&h[e]).map(|(&a,&old)|application(&mut j,blend,vec![s,a,old])).collect::<Result<Vec<_>,_>>()?;
+                    outputs.push(oy);next.push(nh);
+                }
+                let feats=sym_features(&self.readout_features,&x,&next,Some(&outputs),&r,&mut j,support)?;
+                let out=apply_basis(&mut j,readout_start,&self.readout,&feats,o)?;
+                let target=self.output_codes.encode(target)?.trits();
+                for (a,y) in out.into_iter().zip(target){label(&mut j,a,y)?;}
+                h=next;
+            }
+        }
+        j.validate()?;Ok(TaskAcquisition{junction:j,learned_blocks})
+    }
+    /// Lower the original optimal member into the actual task forward path.
+    /// A caller must retain the Junction for future consumer/credit checks;
+    /// a chosen member alone does not certify unseen-domain behaviour.
+    pub fn lower_tokens(&self,a:&TaskAcquisition,s:&Solution)->Result<TaskModel,&'static str>{
+        let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
+        let ports=2*w*n;
+        if a.learned_blocks!=ports+n+o||s.coefficients.len()!=a.junction.blocks.len()||
+            s.coefficients.len()<a.learned_blocks{return Err("task acquisition solution shape");}
+        let subset=Solution{optimum:s.optimum,trace:Vec::new(),
+            coefficients:s.coefficients[..ports].to_vec(),work:s.work};
+        Ok(TaskModel{ports:self.network.lower(&subset)?,
+            router:Network::program(n,&self.router,self.route_features.len(),&s.coefficients[ports..ports+n])?,
+            readout:Network::program(o,&self.readout,self.readout_features.len(),&s.coefficients[ports+n..ports+n+o])?,
+            route_features:self.route_features.clone(),readout_features:self.readout_features.clone(),
+            input_codes:self.input_codes.clone(),output_codes:self.output_codes.clone()})
+    }
+    pub fn fit_tokens(&self,episodes:&[TokenEpisode],b:Budget)->Result<Option<(TaskAcquisition,Solution,TaskModel)>,&'static str>{
+        let a=self.unroll_tokens(episodes)?;
+        let Some(s)=a.junction.solve(b)? else{return Ok(None);};
+        let model=self.lower_tokens(&a,&s)?;
+        // Independently execute actual TaskModel semantics on the input
+        // addresses, with no predeclared decisions or local labels.
+        for ep in episodes{
+            let mut h=ep.initial.clone();
+            for &(input,target) in &ep.tokens{
+                let step=model.step(input,&h)?;
+                if step.token!=target{return Err("joint task lowering mismatch");}
+                h=step.next_history;
+            }
+        }
+        Ok(Some((a,s,model)))
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -144,4 +322,27 @@ mod tests{
         assert!(m.step(99,&h).is_err());
         assert!(TokenCodebook::new(vec![(1,f(&[1])),(2,f(&[1]))]).is_err());
     }
+    #[test]
+    fn joint_endpoint_credit_acquires_route_ports_and_readout_without_latent_labels(){
+        use crate::x369_junction_learning::{Basis,Expert,Budget,Network};
+        let basis=|input|Basis{variables:vec![Variable::Input(input)],terms:vec![vec![0]]};
+        let cb=||TokenCodebook::new(vec![(10,f(&[-1])),(11,f(&[1]))]).unwrap();
+        let a=TaskArchitecture{network:Network{width:1,experts:vec![
+            Expert{f:basis(0),t:basis(2)},Expert{f:basis(0),t:basis(2)}]},
+            router:basis(0),route_features:vec![vec![Binding::Input(0),Binding::Input(0)]],
+            readout:basis(0),readout_features:vec![vec![Binding::History{expert:0,site:0}]],
+            input_codes:cb(),output_codes:cb()};
+        let initial=vec![f(&[0]),f(&[1])];
+        let train=[TokenEpisode{initial:initial.clone(),tokens:vec![(10,10)]},
+                   TokenEpisode{initial:initial.clone(),tokens:vec![(11,11)]}];
+        let (_,s,m)=a.fit_tokens(&train,Budget{cells:1000000,work:100000000,scope:16}).unwrap().unwrap();
+        assert_eq!(s.optimum.loss,0);
+        for (x,y) in [(10,10),(11,11)]{
+            let out=m.step(x,&initial).unwrap();assert_eq!(out.token,y);
+            // Nonzero endpoint from zero h0 forces expert 0 to participate.
+            assert!(out.decision.ids.contains(&0));
+            if !out.decision.ids.contains(&1){assert_eq!(out.next_history[1],initial[1]);}
+        }
+    }
+
 }
