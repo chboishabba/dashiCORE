@@ -446,7 +446,7 @@ mod tests{
     }
 
     #[test]
-    fn contextual_comparison_transfer_and_native_descriptor_sharing(){
+    fn contextual_modular_difference_transfer_and_native_descriptor_sharing(){
         use crate::x369::{Variable,Field,Decision,DevicePorts,execute_selected};
         use crate::x369_junction_learning::{Network,Expert,Basis,Episode,Step,Readout};
         let f=Basis{variables:vec![Variable::Input(0),Variable::Gather{input:0,map:vec![1,0]}],
