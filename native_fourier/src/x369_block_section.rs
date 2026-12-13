@@ -458,7 +458,7 @@ impl RetainedBlock{
                 charge(work,REPAIR_FRONTIER+1,max)?;
                 if masks[i]&(1<<m.root)==0||key&m.greater!=0{continue;}
                 let k=key&m.equal;
-                let v=PrefixRepair{cost:s.cost+u32::from(m.root as u32!=original),
+                let v=PrefixRepair{cost:s.cost+((m.root as u32!=original) as u32),
                     count:s.count,code:s.code*9+m.root as u32};
                 if let Some(t)=next.get_mut(&k){merge_prefix(t,v)?;}
                 else{
