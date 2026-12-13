@@ -68,6 +68,24 @@ def main(binary,art):
             assert len(row)==5 and all(0<=x<p["vocab"] for x in row)
             for j,x in enumerate(p["data"][7+i*5:7+(i+1)*5]):
                 assert x==0 or row[j]==x-1
+    # Reopen an actual completed original point, then retain it across
+    # several monotone observations. No new model or teacher is created.
+    for row in result["sections"]:
+        if row is None:continue
+        initial=art/"repair-initial.tokens";witness=art/"repair-witness.tokens"
+        requests=art/"repair-requests.tokens"
+        initial.write_text("X369BLOCK1 1 5\n-1 -1 -1 -1 -1\n")
+        witness.write_text("X369BLOCK1 1 5\n"+" ".join(map(str,row))+"\n")
+        requests.write_text("X369BLOCK1 2 5\n"+
+            " ".join(map(str,[row[0],-1,-1,-1,-1]))+"\n"+
+            " ".join(map(str,[row[0],-1,-1,-1,row[4]]))+"\n")
+        q=subprocess.run([str(binary),"parallel-block-refine",str(src),"9"*64,str(cp),
+            str(initial),str(witness),str(requests),*limits],capture_output=True,text=True,check=True,timeout=45)
+        receipts=[json.loads(s) for s in q.stdout.splitlines()]
+        assert len(receipts)==2 and all(z["status"]=="REPAIRED" and z["section"]==row and
+            z["minimum_changes"]==0 and z["minimizing_sections"]==1 for z in receipts)
+        break
+    else:raise AssertionError("missing original completion fixture")
     expected[0]^=np.uint32(1);table.write_bytes(expected.tobytes())
     assert call("parallel-block-commit",table,False).returncode!=0
     # All 81 local laws, every root and every possible anchor at positions 0..4.
