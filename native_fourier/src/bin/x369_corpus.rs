@@ -351,7 +351,8 @@ fn block_commit(p:&BlockSection,m:&TaskModel,a:&TaskArchitecture,table:&Path,b:B
     let mut raw=Vec::new();fs::File::open(table)?.take((4*n+1) as u64).read_to_end(&mut raw)?;
     if raw.len()!=4*n{return fail("block GPU root mask extent");}
     let masks=raw.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
-    let sections=p.complete(&masks,b.work)?;
+    let ranked=p.complete_ranked(&masks,b.work)?;
+    let sections=ranked.sections;
     let mut completed=0usize;let mut unknown=0usize;let mut checked=0usize;
     for (row,anchors) in sections.iter().zip(&p.anchors){
         if let Some(row)=row{
@@ -366,8 +367,8 @@ fn block_commit(p:&BlockSection,m:&TaskModel,a:&TaskArchitecture,table:&Path,b:B
         }
     }
     let rows=sections.iter().map(|r|r.as_ref().map_or("null".to_string(),|v|format!("{:?}",v))).collect::<Vec<_>>();
-    println!("{{\"completed_blocks\":{},\"empty_blocks\":{},\"completed_unknown_tokens\":{},\"native_triples_checked\":{},\"root_masks\":{:?},\"sections\":[{}]}}",
-        completed,sections.len()-completed,unknown,checked,masks,rows.join(","));
+    println!("{{\"completed_blocks\":{},\"empty_blocks\":{},\"completed_unknown_tokens\":{},\"native_triples_checked\":{},\"root_masks\":{:?},\"section_counts\":{:?},\"continuation_states\":{},\"glue_work\":{},\"sections\":[{}]}}",
+        completed,sections.len()-completed,unknown,checked,masks,ranked.counts,ranked.continuation_states,ranked.charged_work,rows.join(","));
     Ok(())
 }
 fn run()->R<()>{
