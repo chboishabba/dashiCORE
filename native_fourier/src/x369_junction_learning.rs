@@ -247,9 +247,10 @@ fn polynomial_label_factor(p:&CreditPolynomial,l:&Label,work:&mut Work,b:Budget)
     let terms=p.iter().map(|(m,&c)|(m.iter().map(|i|scope.binary_search(i).unwrap()).collect::<Vec<_>>(),c))
         .collect::<Vec<_>>();
     let cost=1+scope.len()+terms.iter().map(|(m,_)|1+m.len()).sum::<usize>();
+    if l.penalty.is_some()&&n>b.cells.saturating_sub(work.cells){return Err("network cell budget");}
+    work.pay(n.checked_mul(cost).ok_or("polynomial label work overflow")?,b)?;
     let mut rows=BTreeMap::new();
     for i in 0..n{
-        work.pay(cost,b)?;
         let key=digits(i,scope.len());
         let y=terms.iter().fold(0i8,|s,(m,c)|bal(s+m.iter().fold(*c,|v,&k|bal(v*key[k]))));
         let loss=if y==l.target{0}else if let Some(w)=l.penalty{w}else{continue;};
@@ -674,7 +675,8 @@ impl CreditBank{
             }
             let f=polynomial_label_factor(&p,l,work,b)?;
             if f.rows.is_empty(){return Ok(None);}
-            factors.push(Self::simplify(f,work,b)?);
+            // Accumulation simplifies each factor once, against the old bank.
+            factors.push(f);
         }
         Ok(Some(factors))
     }
