@@ -20,7 +20,8 @@ class ResidentX369(ResidentFourier):
     history retained on device across all steps; optional diagnostic H copies.
     The existing owner performs the ONE submit/retire and poison handling.
     """
-    def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None):
+    def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None,
+                 fence_timeout_ns=90_000_000_000):
         self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
@@ -30,6 +31,9 @@ class ResidentX369(ResidentFourier):
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
         if type(diagnostic) is not bool or type(workspace_limit) is not int or not 0<workspace_limit<=256<<20:
             raise ValueError("X369 resident resource policy")
+        if type(fence_timeout_ns) is not int or not 0 < fence_timeout_ns <= 90_000_000_000:
+            raise ValueError("bounded X369 fence timeout")
+        self._fence_timeout_ns=fence_timeout_ns
         handles.validate_owner()
         code,self.shader_receipt=build("x369_ternary_credit_batch" if self.credit else "x369_ternary_block_repair" if self.repair else "x369_ternary_block_section" if self.block else "x369_ternary_generation" if self.generation else "x369_ternary_selected_ports","u32")
         if expected_shader_sha256 is not None and self.shader_receipt.get("binary_sha256")!=expected_shader_sha256:
@@ -143,7 +147,7 @@ class ResidentX369(ResidentFourier):
         self._ran=True
         start=time.perf_counter()
         try:
-            submit_ms=self._submit(self._cmd)
+            submit_ms=self._submit(self._cmd,timeout_ns=self._fence_timeout_ns)
         except BaseException:
             if self._pending:self._quarantine.append(self)
             raise
@@ -151,6 +155,7 @@ class ResidentX369(ResidentFourier):
         h=[_read_buffer(self.d,io[1],shape,np.dtype("uint32")) for io,shape in self._history_io]
         return dict(outputs=y,histories=h,submit_to_fence_ms=submit_ms,
             wall_ms=(time.perf_counter()-start)*1000,submissions=1,fence_waits=1,
+            fence_timeout_ns=self._fence_timeout_ns,
             allocated_payload_bytes=self._bytes,host_upload_copy_bytes=self._upload_bytes,
             host_readback_copy_bytes=self._readback_bytes,diagnostic=self.diagnostic,
             physical_retirement_certified=False)
