@@ -39,6 +39,34 @@ def table(p):
         result.append(loss)
     return np.stack(result).astype("<u4")
 
+def quotient(p):
+    # Enumerate every ORIGINAL member independently. The observable
+    # map is many-to-one and both route signs must cover all classes.
+    n=39366;q=np.arange(n,dtype=np.int32)
+    r=np.where(q<19683,-1,1);q=q%19683
+    coeff=[]
+    for _ in range(9):
+        coeff.append(q%3-1);q=q//3
+    a,b,t,u,A,B,U,e,f=coeff
+    bal=lambda v:(v+1)%3-1
+    E=bal(e+f*r*u*a);V=bal(f*u*b);J=bal(E+f*t*r*U*A);K=bal(f*t*U*B)
+    classes=(E+1)+3*(V+1)+9*(J+1)+27*(K+1)
+    for s in (0,19683):
+        assert set(classes[s:s+19683])==set(range(81))
+    result=np.zeros((p["digits"],81),dtype="<u4")
+    for i in range(p["digits"]):
+        hist=p["counts"][i*36:(i+1)*36]
+        for j in range(81):
+            q=j;v=[]
+            for _ in range(4):v.append(q%3-1);q//=3
+            e,vv,k,kk=v
+            hits=sum(hist[3*x+int(bal(e+vv*(x-1)))+1] for x in range(3))
+            hits+=sum(hist[9+9*x+3*z+int(bal(k+kk*(x-1)+vv*(z-1)))+1]
+                      for x in range(3) for z in range(3))
+            result[i,j]=p["transitions"]-hits
+    assert np.array_equal(result[:,classes],table(p))
+    return result
+
 def main(binary,artifact_dir):
     identity="9"*64;limits=["10000000","1000000000","24"]
     def call(*args):
@@ -55,10 +83,10 @@ def main(binary,artifact_dir):
         try:validate_credit_packet(bad)
         except ValueError:pass
         else:raise AssertionError("bad histogram accepted")
-        losses=table(p)
+        losses=quotient(p)
         f=d/"reference.u32";f.write_bytes(losses.tobytes())
         z=call("parallel-credit-commit",src,identity,2,f,d/"batch",*limits)[0]
-        assert z["tokens"]==3 and z["verified_gpu_rows"]==7*39366 and z["windows"]==2
+        assert z["tokens"]==3 and z["verified_gpu_rows"]==7*81 and z["represented_member_rows"]==7*39366 and z["windows"]==2
         cp=d/"batch"/z["checkpoint"]
         call("parallel-generation-plan",src,identity,cp,16,artifact_dir,*limits,0,2)
         e=call("parallel-eval",src,identity,cp,0,*limits)[0]
