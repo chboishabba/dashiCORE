@@ -49,7 +49,7 @@ def simplify(f):
         g=defaultdict(list)
         for key,v in r.items():g[key[:i]+key[i+1:]].append(v)
         if g and all(len(v)==3 and len(set(v))==1 for v in g.values()):
-            s=s[:i]+s[i+1];r={k:v[0] for k,v in g.items()}
+            s=s[:i]+s[i+1:];r={k:v[0] for k,v in g.items()}
     return s,r
 
 def accumulate(bank,fs):
