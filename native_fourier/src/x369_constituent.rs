@@ -162,6 +162,27 @@ impl Capacity{
 #[derive(Debug)]
 pub struct Discovery{pub fabric:Fabric,pub solution:Solution,pub trials:usize,pub accepted:usize,
     pub reserved_work:usize,pub reserved_cells:usize}
+/// Check a proposed canonical Fabric against ALL retained coefficient
+/// evidence, including previous windows whose trace has been eliminated.
+/// Use the existing typed transport and basis maps, not a second
+/// ownership-discovery rule. A candidate does not mutate the bank or
+/// assert unseen-consumer sufficiency.
+pub fn persistent_candidate(bank:&crate::x369_junction_learning::CreditBank,
+    attachments:Vec<Attachment>,attach_work:usize,b:Budget)
+    ->Result<Option<Solution>,&'static str>{
+    let source=bank.shape_junction();
+    let (fabric,_)=Fabric::attach(&source,attachments,attach_work)?;
+    let mut seen=BTreeMap::<(usize,usize),(usize,usize)>::new();let mut equalities=Vec::new();
+    for (i,a) in fabric.attachments.iter().enumerate(){
+        for (j,&k) in fabric.coefficient_maps[i].iter().enumerate(){
+            if let Some(&prior)=seen.get(&(a.owner,k)){
+                equalities.push((prior,(i,j)));
+            }else{seen.insert((a.owner,k),(i,j));}
+        }
+    }
+    bank.candidate_equalities(&equalities,b)
+}
+
 /// Discover identity-interface sharing, without supplied equivalence labels.
 /// Test each proposed merge against ALL training consumers. Incompatible
 /// merges are rejected; the contextual operation stays independent. Greedy
@@ -565,6 +586,28 @@ mod tests{
         assert_eq!(d.fabric.attachments[0].owner,d.fabric.attachments[1].owner);
         assert_ne!(d.fabric.attachments[0].owner,d.fabric.attachments[2].owner);
         assert!(discover_learned_prefix(&j,4,b,10000,10).is_err());
+    }
+
+    #[test]
+    fn persistent_sharing_candidate_reopens_after_new_credit(){
+        use crate::x369_junction_learning::CreditBank;
+        let window=|target|Junction{variables:2,blocks:vec![
+            Block{arity:1,basis:vec![vec![0]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1)],output:Atom::Var(0)}]},
+            Block{arity:1,basis:vec![vec![0]],equations:vec![
+                Equation{inputs:vec![Atom::Const(1)],output:Atom::Var(1)}]},
+        ],labels:vec![Label{terms:vec![(1,Atom::Var(0))],target:1,penalty:Some(1)},
+                      Label{terms:vec![(1,Atom::Var(1))],target,penalty:Some(1)}]};
+        let a=window(1);let mut bank=CreditBank::new(&a,2).unwrap();
+        let b=Budget{cells:100000,work:10000000,scope:12};
+        bank.observe(&a,2,b).unwrap().unwrap();
+        let attachments=vec![Attachment{owner:0,transport:Transport::identity(1)};2];
+        let before=bank.snapshot();
+        assert!(persistent_candidate(&bank,attachments.clone(),10000,b).unwrap().is_some());
+        assert_eq!(bank.snapshot(),before);
+        for _ in 0..2{bank.observe(&window(-1),2,b).unwrap().unwrap();}
+        assert!(persistent_candidate(&bank,attachments,10000,b).unwrap().is_none());
+        assert_eq!(bank.optimum(b).unwrap().unwrap().coefficients,vec![vec![1],vec![-1]]);
     }
 
 }
