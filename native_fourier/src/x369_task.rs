@@ -506,7 +506,7 @@ impl ParallelChart{
         // coordinate is addressable by a local synthesis. Not all sites
         // are consumed by this initial readout; discovery may refine it.
         Ok(Self{lexical_width:d,width,lexical_map:(0..width).map(|i|i%d).collect(),
-            support_map:(0..width).map(|i|d+i%SUPPORT_TRITS).collect(),
+            support_map:(0..width).map(|i|d+5*(i%SUPPORT_AXES)+(i/SUPPORT_AXES)%5).collect(),
             readout_sites:(0..d).collect()})
     }
     fn check(&self)->Result<(),&'static str>{
