@@ -1,0 +1,11 @@
+   Compiling dashi-native-fourier v0.1.0 (/home/c/Documents/code/dashiCORE_56c61e13/native_fourier)
+warning: function `bal` is never used
+ --> src/x369_endpoint_learning.rs:9:4
+  |
+9 | fn bal(x:i8)->i8{(x+1).rem_euclid(3)-1}
+  |    ^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `dashi-native-fourier` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 9.23s
