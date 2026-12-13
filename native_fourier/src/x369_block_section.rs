@@ -4,7 +4,82 @@
 //! Original class J+K*x+V*z comes from the selected native member.
 //! Keep all nine root pairs until every anchor is checked; noninjective
 //! transports must not be inverted. Missing is None, not a neutral trit.
+use std::collections::BTreeMap;
 fn bal(v:i32)->i32{(v+1).rem_euclid(3)-1}
+/// Original root identity is kept even if two choices have the same
+/// continuation signature. A tight bit means the higher digits equal
+/// the corresponding digits of vocab-1; a cleared bit is permanently paid.
+#[derive(Clone,Copy,Debug)]
+struct RootMove { root:usize, equal:u64, greater:u64 }
+struct RankedFibre {
+    factors:Vec<Vec<RootMove>>,
+    memo:BTreeMap<(usize,u64),u64>,
+    initial:u64,
+}
+fn charge(work:&mut usize,n:usize,max:usize)->Result<(),&'static str>{
+    *work=work.checked_add(n).ok_or("block section work overflow")?;
+    if *work>max{return Err("block section work budget");} Ok(())
+}
+impl RankedFibre{
+    fn count(&mut self,at:usize,tight:u64,work:&mut usize,max:usize)->Result<u64,&'static str>{
+        charge(work,1,max)?;
+        if at==self.factors.len(){return Ok(1);}
+        if let Some(&n)=self.memo.get(&(at,tight)){return Ok(n);}
+        let mut n=0u64;
+        // Copy each move before recursion; do not clone the factor list.
+        for i in 0..self.factors[at].len(){
+            charge(work,1,max)?;
+            let m=self.factors[at][i];
+            if tight&m.greater==0{
+                n=n.checked_add(self.count(at+1,tight&m.equal,work,max)?)
+                    .ok_or("block section count overflow")?;
+            }
+        }
+        self.memo.insert((at,tight),n);Ok(n)
+    }
+    fn unrank(&mut self,mut rank:u64,work:&mut usize,max:usize)->Result<Vec<usize>,&'static str>{
+        if rank>=self.count(0,self.initial,work,max)?{return Err("block rank outside fibre");}
+        let mut tight=self.initial;let mut roots=Vec::new();
+        for at in 0..self.factors.len(){
+            let mut chosen=None;
+            for i in 0..self.factors[at].len(){
+                charge(work,1,max)?;
+                let m=self.factors[at][i];
+                if tight&m.greater!=0{continue;}
+                let next=tight&m.equal;
+                let n=self.count(at+1,next,work,max)?;
+                if rank<n{chosen=Some(m);break;}rank-=n;
+            }
+            let m=chosen.ok_or("block rank reconstruction")?;
+            roots.push(m.root);tight&=m.equal;
+        }
+        Ok(roots)
+    }
+    fn rank(&mut self,roots:&[usize],work:&mut usize,max:usize)->Result<u64,&'static str>{
+        if roots.len()!=self.factors.len(){return Err("block rank root shape");}
+        let mut tight=self.initial;let mut rank=0u64;
+        for (at,&root) in roots.iter().enumerate(){
+            let mut chosen=false;
+            for i in 0..self.factors[at].len(){
+                charge(work,1,max)?;
+                let m=self.factors[at][i];
+                if tight&m.greater!=0{continue;}
+                if m.root==root{tight&=m.equal;chosen=true;break;}
+                rank=rank.checked_add(self.count(at+1,tight&m.equal,work,max)?)
+                    .ok_or("block rank overflow")?;
+            }
+            if !chosen{return Err("block root outside fibre");}
+        }
+        Ok(rank)
+    }
+}
+#[derive(Clone,Debug)]
+pub struct RankedCompletion{
+    pub sections:Vec<Option<Vec<u32>>>,
+    pub counts:Vec<u64>,
+    pub continuation_states:usize,
+    pub charged_work:usize,
+}
 #[derive(Clone,Debug)]
 pub struct BlockSection{
     pub vocab:u32,pub classes:Vec<usize>,pub anchors:Vec<Vec<Option<u32>>>,
@@ -53,51 +128,81 @@ impl BlockSection{
         format!("{{\"schema\":\"x369.block-section.v1\",\"vocab\":{},\"digits\":{},\"blocks\":{},\"length\":{},\"data\":{:?}}}",
             self.vocab,self.classes.len(),self.anchors.len(),self.length,data)
     }
-    /// Preserve the full local root masks, but never assume their product
-    /// obeys the non-power-of-three vocabulary. Select a concrete global
-    /// section by bounded exact gluing across digits; partial token sums
-    /// are monotone, so invalid prefixes can be discarded without loss.
-    /// Budget refusal is distinct from a proved empty section.
-    pub fn complete(&self,masks:&[u32],max_work:usize)
-        ->Result<Vec<Option<Vec<u32>>>,&'static str>{
-        if masks.len()!=self.anchors.len()*self.classes.len()||max_work==0{
+    /// Precompute the exact source-owned trajectories once per digit.
+    fn chart(&self)->Vec<Vec<Vec<u32>>>{
+        (0..self.classes.len()).map(|d|(0..9).map(|r|self.trace(d,r)).collect()).collect()
+    }
+    fn fibre(&self,chart:&[Vec<Vec<u32>>],masks:&[u32],work:&mut usize,max:usize)
+        ->Result<RankedFibre,&'static str>{
+        let mut factors=Vec::new();
+        for d in (0..self.classes.len()).rev(){
+            let bound=(self.vocab-1)/3u32.pow(d as u32)%3;
+            let mut moves=Vec::new();
+            for r in 0..9{
+                charge(work,1,max)?;
+                if masks[d]&(1<<r)==0{continue;}
+                charge(work,self.length,max)?;
+                let mut equal=0u64;let mut greater=0u64;
+                for (i,&x) in chart[d][r].iter().enumerate(){
+                    if x==bound{equal|=1u64<<i;}else if x>bound{greater|=1u64<<i;}
+                }
+                moves.push(RootMove{root:r,equal,greater});
+            }
+            factors.push(moves);
+        }
+        let initial=if self.length==64{u64::MAX}else{(1u64<<self.length)-1};
+        Ok(RankedFibre{factors,memo:BTreeMap::new(),initial})
+    }
+    /// Exact ranked pullback through the vocabulary predicate. Counts
+    /// include every original root identity, not only distinct signatures.
+    /// A refusal does not establish emptiness. No ambient inventory built.
+    pub fn complete_ranked(&self,masks:&[u32],max_work:usize)
+        ->Result<RankedCompletion,&'static str>{
+        let d=self.classes.len();
+        if masks.len()!=self.anchors.len()*d||max_work==0{
             return Err("block section mask extent");
         }
-        if masks!=self.reference().as_slice(){return Err("device root-mask parity");}
-        let mut work=0usize;let mut sections=Vec::new();let d=self.classes.len();
-        for b in 0..self.anchors.len(){
-            let mut candidates=Vec::new();
-            // Most significant digits first: invalid vocabulary prefixes
-            // are rejected at the earliest possible point.
-            for i in (0..d).rev(){
+        let mut work=0usize;
+        charge(&mut work,d*9*self.length,max_work)?;
+        let chart=self.chart();
+        let mut sections=Vec::new();let mut counts=Vec::new();let mut states=0;
+        for (b,anchors) in self.anchors.iter().enumerate(){
+            // Pull anchor predicates through the same original traces.
+            // Device readback remains exhaustively checked before gluing.
+            for i in 0..d{
+                charge(&mut work,9*self.length,max_work)?;
                 let scale=3u32.pow(i as u32);
-                candidates.push((0..9).filter(|&r|masks[b*d+i]&(1<<r)!=0)
-                    .map(|r|self.trace(i,r).into_iter().map(|t|t*scale).collect::<Vec<_>>())
-                    .collect::<Vec<_>>());
+                let expected=(0..9).filter(|&r|chart[i][r].iter().zip(anchors)
+                    .all(|(&v,a)|a.map_or(true,|x|x/scale%3==v))).fold(0u32,|m,r|m|(1<<r));
+                if masks[b*d+i]!=expected{return Err("device root-mask parity");}
             }
-            fn choose(c:&[Vec<Vec<u32>>],at:usize,v:&mut [u32],vocab:u32,work:&mut usize,max:usize)
-                ->Result<bool,&'static str>{
-                if at==c.len(){return Ok(true);}
-                for row in &c[at]{
-                    *work=work.checked_add(row.len()).ok_or("block section work overflow")?;
-                    if *work>max{return Err("block section work budget");}
-                    if v.iter().zip(row).any(|(&x,&y)|x+y>=vocab){continue;}
-                    for (x,y) in v.iter_mut().zip(row){*x+=*y;}
-                    if choose(c,at+1,v,vocab,work,max)?{return Ok(true);}
-                    for (x,y) in v.iter_mut().zip(row){*x-=*y;}
+            let mut fibre=self.fibre(&chart,&masks[b*d..(b+1)*d],&mut work,max_work)?;
+            let n=fibre.count(0,fibre.initial,&mut work,max_work)?;
+            counts.push(n);
+            if n==0{sections.push(None);}
+            else{
+                let roots=fibre.unrank(0,&mut work,max_work)?;
+                if fibre.rank(&roots,&mut work,max_work)?!=0{return Err("block rank roundtrip");}
+                charge(&mut work,d*self.length,max_work)?;
+                let mut out=vec![0;self.length];
+                for (at,&r) in roots.iter().enumerate(){
+                    let i=d-1-at;let scale=3u32.pow(i as u32);
+                    for (x,&v) in out.iter_mut().zip(&chart[i][r]){*x+=scale*v;}
                 }
-                Ok(false)
-            }
-            let mut out=vec![0;self.length];
-            if choose(&candidates,0,&mut out,self.vocab,&mut work,max_work)?{
-                if out.iter().zip(&self.anchors[b]).any(|(&x,a)|a.map_or(false,|v|v!=x)){
-                    return Err("block section lost anchor");
+                if out.iter().zip(anchors).any(|(&x,a)|x>=self.vocab||a.map_or(false,|v|v!=x)){
+                    return Err("block section lost anchor or vocabulary");
                 }
                 sections.push(Some(out));
-            }else{sections.push(None);}
+            }
+            states+=fibre.memo.len();
         }
-        Ok(sections)
+        Ok(RankedCompletion{sections,counts,continuation_states:states,charged_work:work})
     }
+    pub fn complete(&self,masks:&[u32],max_work:usize)
+        ->Result<Vec<Option<Vec<u32>>>,&'static str>{
+        Ok(self.complete_ranked(masks,max_work)?.sections)
+    }
+
 }
 #[cfg(test)]
 mod tests{
@@ -119,4 +224,34 @@ mod tests{
         assert_eq!(q.reference(),vec![1,1]);
         assert_eq!(q.complete(&q.reference(),10000).unwrap(),vec![None]);
     }
+    #[test]fn x369_ranked_pullback_counts_and_original_root_roundtrip(){
+        for vocab in [3,4,8,9,17,26,27]{
+            let d=if vocab<=3{1}else if vocab<=9{2}else{3};
+            let p=BlockSection::new(vocab,(0..d).map(|i|[40,49,65][i]).collect(),
+                vec![vec![None;5]]).unwrap();
+            let chart=p.chart();let masks=p.reference();let mut w=0;
+            let mut f=p.fibre(&chart,&masks,&mut w,1_000_000).unwrap();
+            let mut expected=Vec::new();
+            for k in 0..9usize.pow(d as u32){
+                let roots=(0..d).map(|i|k/9usize.pow((d-1-i) as u32)%9).collect::<Vec<_>>();
+                let ok=(0..5).all(|t|roots.iter().enumerate().map(|(at,&r)|{
+                    let i=d-1-at;chart[i][r][t]*3u32.pow(i as u32)
+                }).sum::<u32>()<vocab);
+                if ok{expected.push(roots);}
+            }
+            assert_eq!(f.count(0,f.initial,&mut w,1_000_000).unwrap(),expected.len() as u64);
+            for (k,roots) in expected.iter().enumerate(){
+                assert_eq!(f.unrank(k as u64,&mut w,1_000_000).unwrap(),*roots);
+                assert_eq!(f.rank(roots,&mut w,1_000_000).unwrap(),k as u64);
+            }
+            let z=p.complete_ranked(&masks,1_000_000).unwrap();
+            assert_eq!(z.counts,vec![expected.len() as u64]);
+            assert!(p.complete_ranked(&masks,z.charged_work-1).is_err());
+        }
+        let p=BlockSection::new(2048,vec![40;7],vec![vec![None;64]]).unwrap();
+        let z=p.complete_ranked(&p.reference(),1_000_000).unwrap();
+        assert_eq!(z.counts,vec![2048u64*2048]);
+        assert!(z.continuation_states<64);
+    }
+
 }
