@@ -298,3 +298,4 @@ pub mod x369_resident_plan;
 pub mod x369_constituent;
 pub mod x369_task;
 pub mod x369_credit_batch;
+pub mod x369_block_section;
