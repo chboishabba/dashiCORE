@@ -50,9 +50,11 @@ fn restore(path:&Path,id:&str,vocab:u32,b:Budget)->R<CreditBank>{
 fn save(dir:&Path,id:&str,vocab:u32,bank:&CreditBank)->R<PathBuf>{
     let dst=dir.join(format!("credit_{:08}.x369",bank.windows()));
     let tmp=dir.join(format!(".credit_{:08}.pending",bank.windows()));
+    let body=bank.snapshot();
+    if body.len()>=(128<<20)-256{return fail("checkpoint exceeds restore byte budget");}
     let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     writeln!(f,"X369MODEL1 {ARCH} {vocab} {id}")?;
-    f.write_all(bank.snapshot().as_bytes())?;f.sync_all()?;drop(f);
+    f.write_all(body.as_bytes())?;f.sync_all()?;drop(f);
     // Exclusive publication on the same local filesystem. A crash before
     // publication leaves a pending file, never a falsely valid checkpoint.
     fs::hard_link(&tmp,&dst)?;fs::remove_file(&tmp)?;fs::File::open(dir)?.sync_all()?;
