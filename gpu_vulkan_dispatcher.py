@@ -38,6 +38,7 @@ class VulkanDispatchConfig:
     queue_family_index: Optional[int] = None
     memory_mode: str = "host_visible"  # "host_visible" (zero-copy) or "device_local" (staged, VRAM-resident)
     shader_float64: bool = False
+    expected_pci_bdf: Optional[str] = None  # existing external lease identity
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,37 @@ class VulkanHandles:
             vk.vkDestroyInstance(self.instance, None)
 
 
+def verify_lease_physical_device(physical_device, expected_pci_bdf: str) -> str:
+    """Fail closed before logical-device creation. A Vulkan ordinal or
+    device name is not identity with the existing AMD sysfs lease.
+    VK_EXT_pci_bus_info and the Python binding must both be available.
+    """
+    import re
+    if not isinstance(expected_pci_bdf,str) or not re.fullmatch(
+        r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]",expected_pci_bdf):
+        raise ValueError("canonical PCI lease identity required")
+    props=vk.vkGetPhysicalDeviceProperties(physical_device)
+    if int(props.vendorID)!=0x1002:
+        raise ValueError("leased Vulkan physical device is not AMD")
+    extensions=vk.vkEnumerateDeviceExtensionProperties(physical_device,None)
+    names=set()
+    for ext in extensions:
+        name=ext.extensionName
+        if isinstance(name,bytes):name=name.decode("ascii")
+        names.add(str(name).split("\\x00",1)[0])
+    if "VK_EXT_pci_bus_info" not in names:
+        raise RuntimeError("Vulkan physical PCI identity unavailable")
+    pci=vk.VkPhysicalDevicePCIBusInfoPropertiesEXT(
+        sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT)
+    query=vk.VkPhysicalDeviceProperties2(
+        sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,pNext=pci)
+    vk.vkGetPhysicalDeviceProperties2(physical_device,query)
+    bdf=f"{int(pci.pciDomain):04x}:{int(pci.pciBus):02x}:{int(pci.pciDevice):02x}.{int(pci.pciFunction):x}"
+    if bdf!=expected_pci_bdf:
+        raise ValueError("Vulkan physical PCI device differs from existing lease")
+    return bdf
+
+
 def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None) -> VulkanHandles:
     """Create and return shared Vulkan handles according to dispatch config."""
     _require_vk()
@@ -133,11 +165,21 @@ def create_vulkan_handles(dispatch_config: Optional[VulkanDispatchConfig] = None
     )
     instance = vk.vkCreateInstance(create_info, None)
 
-    physical_devices = vk.vkEnumeratePhysicalDevices(instance)
-    if not physical_devices:
-        raise RuntimeError("No Vulkan physical devices found")
-    physical_device = physical_devices[cfg.device_index]
-    queue_family_index = _pick_compute_queue_family(physical_device, cfg.queue_family_index)
+    # No logical device exists yet; a failed physical identity check must
+    # retire the instance and must never open another device as fallback.
+    try:
+        physical_devices = vk.vkEnumeratePhysicalDevices(instance)
+        if not physical_devices:
+            raise RuntimeError("No Vulkan physical devices found")
+        if type(cfg.device_index) is not int or not 0<=cfg.device_index<len(physical_devices):
+            raise ValueError("Vulkan device ordinal outside enumeration")
+        physical_device = physical_devices[cfg.device_index]
+        if cfg.expected_pci_bdf is not None:
+            verify_lease_physical_device(physical_device,cfg.expected_pci_bdf)
+        queue_family_index = _pick_compute_queue_family(physical_device, cfg.queue_family_index)
+    except BaseException:
+        vk.vkDestroyInstance(instance,None)
+        raise
     device, queue = _create_device_and_queue(physical_device, queue_family_index, cfg.shader_float64)
     mem_props = vk.vkGetPhysicalDeviceMemoryProperties(physical_device)
     return VulkanHandles(
