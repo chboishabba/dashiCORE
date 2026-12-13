@@ -13,7 +13,7 @@ from gpu_dashi_prefix_receipts import Prefix
 from gpu_dashi_shader_build import build
 from gpu_vulkan_dispatcher import vk,_write_buffer,_read_buffer
 
-from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_generation_packet
+from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_generation_packet,validate_block_packet
 
 class ResidentX369(ResidentFourier):
     """One bounded, externally admitted batch; immutable shared programs,
@@ -23,12 +23,14 @@ class ResidentX369(ResidentFourier):
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None):
         self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
-        bank,h,steps=(validate_credit_packet if self.credit else validate_generation_packet if self.generation else validate_packet)(packet)
-        if self.credit and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
+        self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
+        self.table=self.credit or self.block
+        bank,h,steps=(validate_credit_packet if self.credit else validate_block_packet if self.block else validate_generation_packet if self.generation else validate_packet)(packet)
+        if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
         if type(diagnostic) is not bool or type(workspace_limit) is not int or not 0<workspace_limit<=256<<20:
             raise ValueError("X369 resident resource policy")
         handles.validate_owner()
-        code,self.shader_receipt=build("x369_ternary_credit_batch" if self.credit else "x369_ternary_generation" if self.generation else "x369_ternary_selected_ports","u32")
+        code,self.shader_receipt=build("x369_ternary_credit_batch" if self.credit else "x369_ternary_block_section" if self.block else "x369_ternary_generation" if self.generation else "x369_ternary_selected_ports","u32")
         if expected_shader_sha256 is not None and self.shader_receipt.get("binary_sha256")!=expected_shader_sha256:
             raise ValueError("runtime X369 shader differs from host preflight")
         self.h=handles;self.d=handles.device
@@ -95,7 +97,7 @@ class ResidentX369(ResidentFourier):
         items=[]
         for x,decision,push in steps:
             _,w,_,k=push
-            size=4*push[0]*w if self.credit else 8*int(decision[5]) if self.generation else 8*w*k
+            size=4*push[0]*w if self.table else 8*int(decision[5]) if self.generation else 8*w*k
             items.append((upload(x),upload(decision),alloc(size)))
         self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
@@ -108,8 +110,8 @@ class ResidentX369(ResidentFourier):
                 pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=buf[0],offset=0,range=n)]) for j,(buf,n,p) in enumerate(infos)]
             vk.vkUpdateDescriptorSets(d,len(writes),writes,0,None)
             for j,(_,n,p) in enumerate(infos):
-                if (j==0 if self.credit else j!=6):effects.append((p,"read",0,n//4))
-            if not self.credit:effects.append((H[2],"preserve",0,H[1]//4))
+                if (j==0 if self.table else j!=6):effects.append((p,"read",0,n//4))
+            if not self.table:effects.append((H[2],"preserve",0,H[1]//4))
             effects.append((Y[2],"replace",0,Y[1]//4))
             vk.vkCmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,[ds],0,None)
             data=(ctypes.c_uint32*4)(*push)
@@ -124,9 +126,9 @@ class ResidentX369(ResidentFourier):
                 self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     vk.VK_ACCESS_TRANSFER_READ_BIT,vk.VK_ACCESS_SHADER_WRITE_BIT)
         for (_,decision,push),(_,_,Y) in zip(steps,items):
-            shape=(push[0],push[1]) if self.credit else (int(decision[5]),2) if self.generation else (push[1]*push[3],2)
+            shape=(push[0],push[1]) if self.table else (int(decision[5]),2) if self.generation else (push[1]*push[3],2)
             snapshot(Y,shape,self._output_io)
-        if not self.diagnostic and not self.credit:snapshot(H,h.shape,self._history_io)
+        if not self.diagnostic and not self.table:snapshot(H,h.shape,self._history_io)
         self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
             vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
         vk.vkEndCommandBuffer(cmd)
