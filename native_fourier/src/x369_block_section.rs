@@ -92,7 +92,7 @@ impl RankedFibre {
             charge(work,1,max)?;
             if tight&m.greater!=0{continue;}
             if let Some(mut v)=self.minimum(at+1,tight&m.equal,old,memo,work,max)?{
-                v.cost+=usize::from(m.root!=old[at]);
+                v.cost+=((m.root!=old[at]) as usize);
                 match &mut best{
                     None=>best=Some(v),
                     Some(b) if v.cost<b.cost=>*b=v,
@@ -114,7 +114,7 @@ impl RankedFibre {
             for m in &self.factors[at]{
                 charge(work,1,max)?;
                 if tight&m.greater!=0{continue;}
-                let cost=usize::from(m.root!=old[at]);
+                let cost=((m.root!=old[at]) as usize);
                 if let Some(v)=self.minimum(at+1,tight&m.equal,old,memo,work,max)?{
                     if cost+v.cost==remaining{chosen=Some(*m);remaining-=cost;break;}
                 }
@@ -147,6 +147,7 @@ pub struct RepairReceipt {
 pub struct RetainedBlock {
     chart:BlockSection,
     equations:Vec<Vec<RootEquation>>,
+    factors:Vec<Vec<RootMove>>,
     masks:Vec<u32>,
     current:Vec<u32>,
 }
@@ -157,7 +158,7 @@ impl RetainedBlock {
             return Err("retained block original witness");
         }
         let mut work=0;let d=chart.classes.len();
-        charge(&mut work,d*chart.length*16,max_work)?;
+        charge(&mut work,d*chart.length*32,max_work)?;
         let mut equations=Vec::new();let mut masks=Vec::new();
         for i in 0..d{
             let scale=3u32.pow(i as u32);let q=chart.classes[i];
@@ -181,7 +182,23 @@ impl RetainedBlock {
             }
             masks.push(mask);equations.push(rows);
         }
-        Ok(Self{chart,equations,masks,current})
+        // Precompute vocabulary seam signatures ONCE. Later demands
+        // restrict these original factors without rebuilding trajectories.
+        let mut factors=Vec::new();
+        for i in (0..d).rev(){
+            let bound=(chart.vocab-1)/3u32.pow(i as u32)%3;
+            let mut moves=Vec::new();
+            for root in 0..9{
+                let mut equal=0;let mut greater=0;
+                for (t,row) in equations[i].iter().enumerate(){
+                    let value=row.value(root);
+                    if value==bound{equal|=1u64<<t;}else if value>bound{greater|=1u64<<t;}
+                }
+                moves.push(RootMove{root,equal,greater});
+            }
+            factors.push(moves);
+        }
+        Ok(Self{chart,equations,factors,masks,current})
     }
     pub fn current(&self)->&[u32]{&self.current}
     pub fn masks(&self)->&[u32]{&self.masks}
@@ -216,10 +233,12 @@ impl RetainedBlock {
         let (score,roots)=if old.iter().enumerate().all(|(at,&r)|masks[d-1-at]&(1<<r)!=0){
             (RepairScore{cost:0,count:1},old.clone())
         }else{
-            charge(&mut work,d*9*l,max_work)?;
-            let chart=self.chart.chart();
-            let mut fibre=self.chart.fibre(&chart,&masks,&mut work,max_work)?;
-            fibre.state_cap=max_states;
+            charge(&mut work,d*9,max_work)?;
+            let factors=self.factors.iter().enumerate().map(|(at,ms)|
+                ms.iter().filter(|m|masks[d-1-at]&(1<<m.root)!=0).copied().collect()
+            ).collect();
+            let fibre=RankedFibre{factors,memo:BTreeMap::new(),
+                initial:if l==64{u64::MAX}else{(1u64<<l)-1},state_cap:max_states};
             let mut memo=BTreeMap::new();
             let Some(found)=fibre.minimum_roots(&old,&mut memo,&mut work,max_work)? else{return Ok(None);};
             states=memo.len();found
