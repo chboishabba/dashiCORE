@@ -6,7 +6,7 @@
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Data { uint data[]; };
 layout(std430,binding=6) writeonly buffer Masks { uint masks[]; };
-layout(push_constant) uniform Params {uint blocks;uint digits;uint length;uint groups;} p;
+layout(push_constant) uniform Params {uint blocks;uint digits;uint block_length;uint groups;} p;
 int bal(int x){return (x+13)%3-1;}
 void main(){
  uint i=gl_GlobalInvocationID.x;
@@ -21,12 +21,12 @@ void main(){
  for(uint root=0u;root<9u;root++){
   int x=int(root%3u)-1,z=int(root/3u)-1;
   bool ok=true;
-  for(uint pos=0u;pos<p.length;pos++){
+  for(uint pos=0u;pos<p.block_length;pos++){
    int value;
    if(pos==0u)value=x;
    else if(pos==1u)value=z;
    else{value=bal(j+k*x+v*z);x=z;z=value;}
-   uint anchor=data[p.digits+b*p.length+pos];
+   uint anchor=data[p.digits+b*p.block_length+pos];
    if(anchor!=0u&&int(((anchor-1u)/scale)%3u)-1!=value){ok=false;break;}
   }
   if(ok)mask|=1u<<root;
