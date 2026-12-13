@@ -382,7 +382,7 @@ fn block_refine(c:&ParallelCorpus,id:&str,checkpoint:&Path,initial:&Path,witness
     let mut state=RetainedBlock::new(p,old,b.work)?;
     let mut remaining=b.work;
     // Charge initial affine construction conservatively before processing.
-    let setup=16*state.current().len()*ParallelChart::new(c.vocab,c.width)?.lexical_width;
+    let setup=32*state.current().len()*ParallelChart::new(c.vocab,c.width)?.lexical_width;
     remaining=remaining.checked_sub(setup).ok_or("block repair work budget")?;
     for (i,anchors) in block_input(requests,c.vocab)?.iter().enumerate(){
         let Some(z)=state.refine(anchors,remaining,b.cells)? else{
