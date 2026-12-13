@@ -3,7 +3,7 @@
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
-use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics};
+use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -42,18 +42,20 @@ fn budget(a:&[String])->R<Budget>{
     }
     Ok(b)
 }
-fn restore(path:&Path,id:&str,vocab:u32,b:Budget)->R<CreditBank>{
+fn restore(path:&Path,id:&str,vocab:u32,b:Budget)->R<CreditBank>{restore_arch(path,id,vocab,ARCH,b)}
+fn restore_arch(path:&Path,id:&str,vocab:u32,arch:&str,b:Budget)->R<CreditBank>{
     let s=read(path,128<<20)?;let (head,body)=s.split_once('\n').ok_or("model header")?;
-    if head!=format!("X369MODEL1 {ARCH} {vocab} {id}"){return fail("checkpoint source/architecture identity");}
+    if head!=format!("X369MODEL1 {arch} {vocab} {id}"){return fail("checkpoint source/architecture identity");}
     Ok(CreditBank::restore(body,b.cells,b.scope)?)
 }
-fn save(dir:&Path,id:&str,vocab:u32,bank:&CreditBank)->R<PathBuf>{
+fn save(dir:&Path,id:&str,vocab:u32,bank:&CreditBank)->R<PathBuf>{save_arch(dir,id,vocab,ARCH,bank)}
+fn save_arch(dir:&Path,id:&str,vocab:u32,arch:&str,bank:&CreditBank)->R<PathBuf>{
     let dst=dir.join(format!("credit_{:08}.x369",bank.windows()));
     let tmp=dir.join(format!(".credit_{:08}.pending",bank.windows()));
     let body=bank.snapshot();
     if body.len()>=(128<<20)-256{return fail("checkpoint exceeds restore byte budget");}
     let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    writeln!(f,"X369MODEL1 {ARCH} {vocab} {id}")?;
+    writeln!(f,"X369MODEL1 {arch} {vocab} {id}")?;
     f.write_all(body.as_bytes())?;f.sync_all()?;drop(f);
     // Exclusive publication on the same local filesystem. A crash before
     // publication leaves a pending file, never a falsely valid checkpoint.
@@ -174,9 +176,102 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
         train_metrics.json(),total.json(),novel.json(),unseen_context.json());
     Ok(())
 }
+// Explicit independently admitted context stream. Source references,
+ // causal alignment, and hashes are checked by the Leech owner.
+ // No hidden lookup, floating score, or target-derived evidence.
+struct ParallelStep{token:u32,target:u32,axes:[SupportAxis;SUPPORT_AXES]}
+struct ParallelCorpus{vocab:u32,width:usize,rows:Vec<Vec<ParallelStep>>}
+fn parallel_corpus(path:&Path)->R<ParallelCorpus>{
+    let raw=read(path,64<<20)?;let mut it=raw.split_whitespace();
+    if it.next()!=Some("X369PARALLEL1"){return fail("parallel stream version");}
+    let vocab:u32=num(&mut it)?;let width:usize=num(&mut it)?;let n:usize=num(&mut it)?;
+    ParallelChart::new(vocab,width)?;
+    if n==0||n>1_000_000{return fail("parallel stream shape");}
+    let mut rows=Vec::new();
+    for _ in 0..n{
+        let k:usize=num(&mut it)?;if !(1..=64).contains(&k){return fail("parallel episode scope");}
+        let mut row=Vec::<ParallelStep>::new();
+        for _ in 0..k{
+            let token:u32=num(&mut it)?;let target:u32=num(&mut it)?;
+            if token>=vocab||target>=vocab||row.last().is_some_and(|p|p.target!=token){
+                return fail("parallel lexical continuity");
+            }
+            let mut axes=[SupportAxis{present:false,positive:false,negative:false,authenticated:false};SUPPORT_AXES];
+            for axis in &mut axes{
+                let mut trits=[0i8;5];for t in &mut trits{*t=num(&mut it)?;}
+                *axis=SupportAxis::from_trits(trits)?;
+            }
+            row.push(ParallelStep{token,target,axes});
+        }
+        rows.push(row);
+    }
+    if it.next().is_some(){return fail("extra parallel stream data");}
+    Ok(ParallelCorpus{vocab,width,rows})
+}
+fn parallel_episode(chart:&ParallelChart,a:&TaskArchitecture,row:&[ParallelStep])->R<FieldEpisode>{
+    Ok(FieldEpisode{initial:a.reset_history()?,steps:row.iter().map(|s|
+        Ok((chart.frame(a,s.token,&s.axes)?,s.target))).collect::<Result<Vec<_>,&'static str>>()?})
+}
+fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,resume:&str)->R<()>{
+    if max_new==0||max_new>4096{return fail("training update budget");}
+    let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.architecture(c.vocab)?;
+    let arch=format!("parallel-panel-v1-w{}",c.width);
+    let shape=a.credit_shape()?;
+    let mut bank=if resume=="-"{CreditBank::new(&shape,shape.blocks.len())?}
+        else{restore_arch(Path::new(resume),id,c.vocab,&arch,b)?};
+    bank.compatible_window(&shape,shape.blocks.len())?;
+    if bank.windows()>c.rows.len(){return fail("checkpoint cursor outside training stream");}
+    fs::create_dir_all(dir)?;
+    let start=bank.windows();let end=start.saturating_add(max_new).min(c.rows.len());
+    for row in &c.rows[start..end]{
+        let ep=parallel_episode(&chart,&a,row)?;
+        let q=a.unroll_fields_with_penalty(std::slice::from_ref(&ep),Some(1))?;
+        let mut next=bank.clone();let now=std::time::Instant::now();
+        let s=next.observe(&q.junction,q.learned_blocks,b)?.ok_or("parallel training hard obstruction")?;
+        let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
+        let actual=m.evaluate_fields(&[ep])?;
+        let prev=bank.score_member(&s.coefficients)?.ok_or("old hard evidence lost")?;
+        if next.score_member(&s.coefficients)?!=Some(s.optimum.loss)||
+            prev.checked_add(actual.trit_loss)!=Some(s.optimum.loss){
+            return fail("parallel replay disagrees with accumulated credit");
+        }
+        let dst=save_arch(dir,id,c.vocab,&arch,&next)?;bank=next;
+        println!("{{\"windows\":{},\"total_windows\":{},\"trit_loss\":{},\"retained_rows\":{},\"retained_factors\":{},\"work\":{},\"peak_scope\":{},\"demanded_trace\":{},\"computational_width\":{},\"elapsed_ns\":{},\"checkpoint\":\"{}\"}}",
+            bank.windows(),c.rows.len(),s.optimum.loss,bank.rows(),bank.factors(),s.work.operations,
+            s.work.peak_scope,q.junction.variables,c.width,now.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
+    if base>=c.vocab{return fail("baseline address");}
+    let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.architecture(c.vocab)?;
+    let arch=format!("parallel-panel-v1-w{}",c.width);
+    let bank=restore_arch(path,id,c.vocab,&arch,b)?;
+    if bank.windows()==0{return fail("untrained checkpoint");}
+    let m=model(&a,&bank,b)?;let now=std::time::Instant::now();let mut all=TokenMetrics::default();
+    let mut baseline=0;
+    for row in &c.rows{
+        let ep=parallel_episode(&chart,&a,row)?;
+        let z=m.evaluate_fields(&[ep])?;
+        all.tokens+=z.tokens;all.exact+=z.exact;all.invalid+=z.invalid;all.trit_loss+=z.trit_loss;
+        baseline+=row.iter().filter(|s|s.target==base).count() as u64;
+    }
+    print_metrics(all,baseline,now.elapsed().as_nanos());Ok(())
+}
 fn run()->R<()>{
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str){
+        Some("parallel-train") if args.len()==9=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
+            if !identity(id){return fail("parallel corpus identity");}
+            parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8])
+        },
+        Some("parallel-eval") if args.len()==8=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
+            if !identity(id){return fail("parallel corpus identity");}
+            parallel_eval(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?)
+        },
         Some("train") if args.len()==9=>{
             // train tokens identity output max_new cells work scope resume-or-
             let c=corpus(Path::new(&args[1]))?;let id=&args[2];if !identity(id){return fail("corpus identity");}
@@ -257,7 +352,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
