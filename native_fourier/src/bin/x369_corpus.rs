@@ -61,6 +61,7 @@ fn save(dir:&Path,id:&str,vocab:u32,bank:&CreditBank)->R<PathBuf>{
     Ok(dst)
 }
 fn model(a:&TaskArchitecture,bank:&CreditBank,b:Budget)->R<TaskModel>{
+    let shape=a.credit_shape()?;bank.compatible_window(&shape,shape.blocks.len())?;
     let s=bank.optimum(b)?.ok_or("empty retained model family")?;
     if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("retained optimum witness mismatch");}
     Ok(a.lower_member(&s.coefficients,s.optimum,s.work)?)
