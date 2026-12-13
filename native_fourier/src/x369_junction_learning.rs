@@ -735,7 +735,7 @@ mod tests{
         assert!(j.solve_trace_reference(B).is_err());
         let mut short=j.clone();
         short.variables=6;short.blocks[0].equations.truncate(6);short.labels.truncate(6);
-        short.labels[5].target=0;short.labels[5].penalty=Some(2);
+        short.labels[5].target=1;short.labels[5].penalty=Some(2);
         assert_eq!(short.solve(B).unwrap().unwrap().optimum,
                    short.solve_trace_reference(B).unwrap().unwrap().optimum);
         // Constant output and cyclic application have no invented output
