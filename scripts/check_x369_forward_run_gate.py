@@ -29,6 +29,7 @@ def main():
               ROOT/"scripts/check_x369_conditional_learning_reference.py",
               ROOT/"scripts/check_x369_constituent_reference.py",
               ROOT/"scripts/check_x369_packet_host.py",
+              ROOT/"scripts/check_x369_sign_zero_native.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
@@ -66,6 +67,7 @@ def main():
     common = ["--offline","--manifest-path",ROOT/"native_fourier/Cargo.toml","--target-dir",out/"rust"]
     step("rust-tests",["cargo","test",*common,"--lib","x369"])
     step("rust-release",["cargo","build","--release",*common])
+    step("native-sign-zero-boundary",[sys.executable,ROOT/"scripts/check_x369_sign_zero_native.py",out/"rust"/"release"/"x369_sign_zero"])
     step("conditional-reference",[sys.executable,ROOT/"scripts/check_x369_conditional_learning_reference.py"])
     step("junction-reference",[sys.executable,ROOT/"scripts/check_x369_junction_learning_reference.py"])
     step("constituent-reference",[sys.executable,ROOT/"scripts/check_x369_constituent_reference.py"])
@@ -75,8 +77,19 @@ def main():
     receipt["oracle_sha256"]=digest(out/"oracle.json")
     save()
     spv = out/"x369_selected_ports.spv"
-    step("shader-build",["glslc",ROOT/"gpu_shaders/x369_ternary_selected_ports.comp","-o",spv])
-    step("shader-validation",["spirv-val",spv])
+    # Compile with the very same content-bound owner and target used at
+    # submission. A separately compiled default-target SPIR-V is not a
+    # reliable identity check on the eventual runtime shader.
+    step("shader-build", [sys.executable,"-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;"
+        "d=Path(sys.argv[1]);code,receipt=build('x369_ternary_selected_ports','u32',cache=d/'shader-cache');"
+        "(d/'x369_selected_ports.spv').write_bytes(code);"
+        "(d/'shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",out,ROOT])
+    step("shader-validation",["spirv-val","--target-env","vulkan1.0",spv])
+    shader=json.loads((out/"shader-receipt.json").read_text())
+    if shader.get("binary_sha256")!=digest(spv):
+        receipt["status"]="FAILED_SHADER_IDENTITY";save();return 4
+    receipt["shader_receipt_sha256"]=digest(out/"shader-receipt.json")
     if any(digest(ROOT/x)!=h for x,h in hashes.items()):
         receipt["status"]="SOURCE_CHANGED"
         save()
