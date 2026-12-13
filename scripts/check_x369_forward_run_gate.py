@@ -27,6 +27,12 @@ def main():
               ROOT/"native_fourier/Cargo.toml",
               ROOT/"scripts/check_x369_junction_learning_reference.py",
               ROOT/"scripts/check_x369_conditional_learning_reference.py",
+              ROOT/"scripts/check_x369_constituent_reference.py",
+              ROOT/"scripts/check_x369_packet_host.py",
+              ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
+              ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
+              ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
+              ROOT/"gpu_vulkan_dispatcher.py",
               ROOT/"gpu_shaders/x369_ternary_selected_ports.comp",
               ROOT/"check_dashi_native_build.py", Path(__file__).resolve()]
     hashes = {str(x.relative_to(ROOT)):digest(x) for x in owners}
@@ -62,6 +68,12 @@ def main():
     step("rust-release",["cargo","build","--release",*common])
     step("conditional-reference",[sys.executable,ROOT/"scripts/check_x369_conditional_learning_reference.py"])
     step("junction-reference",[sys.executable,ROOT/"scripts/check_x369_junction_learning_reference.py"])
+    step("constituent-reference",[sys.executable,ROOT/"scripts/check_x369_constituent_reference.py"])
+    step("learned-dispatch-packet",[out/"rust"/"release"/"x369_constituent_packet",out])
+    step("host-packet-admission",[sys.executable,ROOT/"scripts/check_x369_packet_host.py",out/"dispatch.json"])
+    receipt["dispatch_sha256"]=digest(out/"dispatch.json")
+    receipt["oracle_sha256"]=digest(out/"oracle.json")
+    save()
     spv = out/"x369_selected_ports.spv"
     step("shader-build",["glslc",ROOT/"gpu_shaders/x369_ternary_selected_ports.comp","-o",spv])
     step("shader-validation",["spirv-val",spv])
