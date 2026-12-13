@@ -41,6 +41,8 @@ def main():
               ROOT/"scripts/check_x369_generation_packet.py",
               ROOT/"scripts/check_x369_block_section.py",
               ROOT/"scripts/check_x369_ranked_block_reference.py",
+              ROOT/"scripts/check_x369_collective_reference.py",
+              ROOT/"tests/test_x369_packed_queue_policy.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
@@ -95,6 +97,8 @@ def main():
     step("credit-batch-functional",[sys.executable,ROOT/"scripts/check_x369_credit_batch.py",binary,out/"generation-control"])
     step("generation-packet-functional",[sys.executable,ROOT/"scripts/check_x369_generation_packet.py",out/"generation-control"])
     step("ranked-block-reference",[sys.executable,ROOT/"scripts/check_x369_ranked_block_reference.py"])
+    step("collective-repair-reference",[sys.executable,ROOT/"scripts/check_x369_collective_reference.py"])
+    step("packed-queue-policy",[sys.executable,"-m","unittest","discover","-s",ROOT/"tests","-p","test_x369_packed_queue_policy.py"])
     step("block-section-functional",[sys.executable,ROOT/"scripts/check_x369_block_section.py",binary,out/"generation-control"])
     receipt["corpus_binary_sha256"]=digest(binary)
     receipt["parallel_corpus_functional"]=True  # native functional check includes frame intervention
