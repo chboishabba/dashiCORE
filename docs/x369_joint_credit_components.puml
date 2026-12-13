@@ -21,6 +21,7 @@ rectangle "dashiCORE native Rust" {
   component "TaskModel\nChecked packed trit programs" as Model
   component "Bounded corpus histogram\n36 bins per lexical coordinate" as Histogram
   component "Verified table import\nOriginal CreditBank addresses" as Import
+  component "Ranked block receiver\nOriginal roots, vocabulary tight masks" as Ranked
 }
 rectangle "Existing GPU ownership" {
   component "Host preflight\nCompiler, shader, source identity" as Preflight
@@ -28,6 +29,7 @@ rectangle "Existing GPU ownership" {
   component "Resident selected F/T\nExplicit schedule" as Resident
   component "GPU batch credit\nInteger member losses" as GPUCredit
   component "GPU resident generation\nF/T/readout/feedback" as GPUGenerate
+  component "GPU block anchor pull\nShared inverse masks per 64-block tile" as GPUBlock
 }
 Source --> Codes : admitted original token windows
 SLR --> Align : native context bytes
@@ -52,11 +54,15 @@ Model --> Resident : explicit schedule
 Model --> GPUGenerate : actual checkpoint, constant route
 Run --> Histogram : original all-missing V2 prefix
 Histogram --> GPUCredit : exact counts
-GPUCredit --> Import : complete loss table
+GPUCredit --> Import : 81-class loss table
 Import --> Credit : verify all rows then publish
 Lease --> GPUCredit : same owner
 Lease --> GPUGenerate : same owner
 GPUGenerate --> Run : observed token prefix and final history
+Model --> GPUBlock : actual reset-window law and anchors
+Lease --> GPUBlock : existing owner, admission required
+GPUBlock --> Ranked : complete original root masks
+Ranked --> Run : exact counts, selected section, original replay
 Preflight --> Lease : accepted host receipt required
 Lease --> Resident : bounded diagnostic
 note bottom of Solver
@@ -65,6 +71,7 @@ Counts, costs and addresses are metadata.
 Loss/count equality is not semantic transfer authority.
 Batched credit: all-missing, one/two-transition V2 only.
 Generation: single constant nonzero route, <=64 transitions.
+Block gluing is bounded by actual continuation states.
 Live semantic generation and autonomous sharing remain open.
 end note
 @enduml
