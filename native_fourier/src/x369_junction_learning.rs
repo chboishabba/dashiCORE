@@ -7,7 +7,7 @@ use std::collections::{BTreeMap,BTreeSet};
 
 fn bal(x:i8)->i8{(x+1).rem_euclid(3)-1}
 fn trit(x:i8)->bool{(-1..=1).contains(&x)}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Atom{Const(i8),Var(usize)}
 impl Atom{
     fn read(self,scope:&[usize],values:&[i8])->i8{
@@ -160,7 +160,7 @@ pub struct Solution{
 #[derive(Clone,Debug)]
 pub struct Junction{pub variables:usize,pub blocks:Vec<Block>,pub labels:Vec<Label>}
 impl Junction{
-    fn validate(&self)->Result<(),&'static str>{
+    pub(crate) fn validate(&self)->Result<(),&'static str>{
         if self.variables>4096||self.blocks.is_empty()||self.blocks.len()>4096||self.labels.len()>4096{
             return Err("network carrier budget");
         }
