@@ -19,11 +19,15 @@ rectangle "dashiCORE native Rust" {
   component "Retained credit bank\nCoefficient loss factors; no old traces" as Credit
   component "Native corpus runner\nTrain / checkpoint / resume" as Run
   component "TaskModel\nChecked packed trit programs" as Model
+  component "Bounded corpus histogram\n36 bins per lexical coordinate" as Histogram
+  component "Verified table import\nOriginal CreditBank addresses" as Import
 }
 rectangle "Existing GPU ownership" {
   component "Host preflight\nCompiler, shader, source identity" as Preflight
   component "Leech gfx803 supervision\nPCI identity, passive observation" as Lease
-  component "Resident selected F/T\nExplicit schedule today" as Resident
+  component "Resident selected F/T\nExplicit schedule" as Resident
+  component "GPU batch credit\nInteger member losses" as GPUCredit
+  component "GPU resident generation\nF/T/readout/feedback" as GPUGenerate
 }
 Source --> Codes : admitted original token windows
 SLR --> Align : native context bytes
@@ -44,13 +48,23 @@ Run --> Credit : restore without replay
 Solver --> Model : witnessed representative
 Run --> Model : evaluate / lexical generate
 Frame --> Model : explicit inference input
-Model ..> Resident : dynamic route/readout unpaid
+Model --> Resident : explicit schedule
+Model --> GPUGenerate : actual checkpoint, constant route
+Run --> Histogram : original all-missing V2 prefix
+Histogram --> GPUCredit : exact counts
+GPUCredit --> Import : complete loss table
+Import --> Credit : verify all rows then publish
+Lease --> GPUCredit : same owner
+Lease --> GPUGenerate : same owner
+GPUGenerate --> Run : observed token prefix and final history
 Preflight --> Lease : accepted host receipt required
-Lease --> Resident : bounded diagnostic only
+Lease --> Resident : bounded diagnostic
 note bottom of Solver
 All primitive learned values are trits.
 Counts, costs and addresses are metadata.
 Loss/count equality is not semantic transfer authority.
+Batched credit: all-missing, one/two-transition V2 only.
+Generation: single constant nonzero route, <=64 transitions.
 Live semantic generation and autonomous sharing remain open.
 end note
 @enduml
