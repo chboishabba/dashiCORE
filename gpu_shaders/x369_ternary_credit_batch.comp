@@ -1,0 +1,32 @@
+#version 450
+// One invocation per original compatible local coefficient member.
+// Exact all-missing, one/two-transition transported panel. Count
+// metadata is u32; every learned coefficient and activation is a trit.
+// No float, atomics, shared memory, or cross-workgroup dependencies.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Counts { uint counts[]; };
+layout(std430,binding=6) writeonly buffer Loss { uint loss[]; };
+layout(push_constant) uniform Params {uint digits;uint rows;uint transitions;uint groups;} p;
+int bal(int x){return (x+13)%3-1;} // all operands here in [-3,3]
+void main(){
+ uint i=gl_GlobalInvocationID.x;
+ if(i>=p.digits*p.rows)return;
+ uint site=i/p.rows,j=i%p.rows;
+ int r=j<19683u?-1:1;
+ uint q=j%19683u;int c[9];
+ for(uint k=0u;k<9u;k++){c[k]=int(q%3u)-1;q/=3u;}
+ int a=c[0],b=c[1],t=c[2],u=c[3],A=c[4],B=c[5],U=c[6],e=c[7],f=c[8];
+ uint k=site*36u;uint hits=0u;
+ int h[3];int previous[3];
+ for(int x=0;x<3;x++){
+  h[x]=bal(r*u*a+u*b*(x-1));
+  previous[x]=bal(r*U*A+U*B*(x-1));
+  int y=bal(e+f*h[x])+1;
+  hits+=counts[k+uint(3*x+y)];
+ }
+ for(int x=0;x<3;x++)for(int z=0;z<3;z++){
+  int y=bal(e+f*bal(t*previous[x]+h[z]))+1;
+  hits+=counts[k+9u+uint(9*x+3*z+y)];
+ }
+ loss[i]=p.transitions-hits;
+}
