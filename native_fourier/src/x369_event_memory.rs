@@ -193,6 +193,84 @@ impl EventModel{
         e.fusion=Some(f.gate);
         Ok(e)
     }
+    /// Complete combined inference checkpoint. No train data is
+    /// consulted to restore either the event policy or fusion policy.
+    pub fn snapshot(&self,id:&str)->Result<String,&'static str>{
+        use std::fmt::Write;
+        let a=self.confirmed.as_ref().ok_or("weld snapshot requires confirmed event")?;
+        let gate=self.fusion.as_ref().ok_or("weld snapshot requires fusion")?;
+        let base=self.model.snapshot(id)?;
+        let mut out=format!("X369WELD1 {id} {}\n",base.len());
+        out.push_str(&base);
+        writeln!(out,"{} {} {} {}",self.gate_tokens,self.gate_gain,self.gate_loss,self.work).unwrap();
+        writeln!(out,"{} {} {} {} {} {} {} {} {}",a.asset_counts[0],a.asset_counts[1],a.asset_counts[2],
+            a.tokens,a.discovered_fibres,a.proposed_leaves,a.accepted_leaves,a.gain,a.loss).unwrap();
+        writeln!(out,"{}",self.rules.len()).unwrap();
+        for (&(p,x),r) in &self.rules{
+            writeln!(out,"{p} {x} {} {} {} {} {}",r.feature.bank,r.feature.digit,
+                r.leaves[0].unwrap_or(MISSING),r.leaves[1].unwrap_or(MISSING),r.leaves[2].unwrap_or(MISSING)).unwrap();
+        }
+        writeln!(out,"{}",gate.len()).unwrap();
+        for (&(depth,support,family,leaf),v) in gate{
+            writeln!(out,"{depth} {support} {family} {leaf} {} {} {}",v.gain,v.loss,v.disagreements).unwrap();
+        }
+        if out.len()>128<<20{return Err("weld snapshot bytes");}
+        Ok(out)
+    }
+    pub fn restore(raw:&str,id:&str,b:Budget)->Result<Self,&'static str>{
+        if raw.len()>128<<20||!snapshot_identity(id){return Err("weld snapshot extent/identity");}
+        let (header,rest)=raw.split_once('\n').ok_or("weld header")?;
+        let mut it=header.split_whitespace();
+        if it.next()!=Some("X369WELD1")||it.next()!=Some(id){return Err("weld checkpoint identity");}
+        let n:usize=number(&mut it)?;
+        if it.next().is_some()||n>rest.len()||!rest.is_char_boundary(n){return Err("weld base extent");}
+        let model=Model::restore(&rest[..n],id,b)?;
+        let vocab=model.pack.len() as u32;
+        let d=model.codes.encode(0)?.width();
+        let mut it=rest[n..].split_whitespace();
+        let gate_tokens:u64=number(&mut it)?;let gate_gain:u64=number(&mut it)?;
+        let gate_loss:u64=number(&mut it)?;let work:usize=number(&mut it)?;
+        let a=Confirmation{asset_counts:[number(&mut it)?,number(&mut it)?,number(&mut it)?],
+            tokens:number(&mut it)?,discovered_fibres:number(&mut it)?,proposed_leaves:number(&mut it)?,
+            accepted_leaves:number(&mut it)?,gain:number(&mut it)?,loss:number(&mut it)?};
+        if a.asset_counts.iter().any(|&n|n<2||n>2_000_000)||a.tokens>2_000_000||
+            gate_tokens>2_000_000||gate_gain.checked_add(gate_loss).filter(|&v|v<=gate_tokens).is_none()||
+            a.gain.checked_add(a.loss).filter(|&v|v<=a.tokens).is_none()||a.gain<a.loss||
+            a.accepted_leaves>a.proposed_leaves||a.proposed_leaves>a.discovered_fibres.saturating_mul(3)||
+            work>1_000_000_000{return Err("weld checkpoint metrics");}
+        let mut cells=0usize;let mut live=[false;BANKS];let mut rules=BTreeMap::new();
+        let mut accepted=0usize;
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let p:u32=number(&mut it)?;let x:u32=number(&mut it)?;
+            let bank:usize=number(&mut it)?;let digit:usize=number(&mut it)?;
+            if p>=vocab||x>=vocab||bank>=BANKS||digit>=d||!model.two.contains_key(&(p,x)){
+                return Err("weld checkpoint rule domain");
+            }
+            let mut leaves=[None;3];
+            for l in &mut leaves{
+                let y:u32=number(&mut it)?;
+                if y!=MISSING{if y>=vocab{return Err("weld checkpoint leaf");}*l=Some(y);accepted+=1;}
+            }
+            if leaves.iter().all(Option::is_none)||rules.insert((p,x),Rule{feature:ReadFeature{bank,digit},leaves}).is_some(){
+                return Err("weld checkpoint rule duplicate/empty");
+            }
+            live[bank]=true;
+        }
+        if accepted!=a.accepted_leaves||rules.len()>a.discovered_fibres{return Err("weld leaf accounting");}
+        let mut gate=BTreeMap::new();
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let depth:usize=number(&mut it)?;let support:u8=number(&mut it)?;
+            let family:u8=number(&mut it)?;let leaf:u8=number(&mut it)?;
+            let v=Signed{gain:number(&mut it)?,loss:number(&mut it)?,disagreements:number(&mut it)?};
+            if depth>H||support>4||family>3||leaf>4||v.disagreements==0||v.disagreements>2_000_000||
+                v.gain.checked_add(v.loss).filter(|&n|n<=v.disagreements).is_none()||
+                gate.insert((depth,support,family,leaf),v).is_some(){return Err("weld checkpoint gate");}
+        }
+        if it.next().is_some(){return Err("weld trailing data");}
+        let out=Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(a),fusion:Some(gate)};
+        if out.snapshot(id)?!=raw{return Err("noncanonical weld checkpoint");}
+        Ok(out)
+    }
     fn fusion_readout(&self,h:History)->u32{
         let (suffix,depth,support)=self.model.suffix_evidence(h);
         self.fusion.as_ref().map_or(suffix,|gate|self.model.fusion_choice(gate,h,suffix,depth,support,self.model.predict(h).0))
@@ -560,6 +638,19 @@ mod tests{
             assert_eq!(y,10+digit);
         }
         assert!(weld.report(&s).unwrap().contains("\"packed_ft_parity_tokens\":2160"));
+        let id="a".repeat(64);let raw=weld.snapshot(&id).unwrap();
+        let reopened=EventModel::restore(&raw,&id,b).unwrap();
+        assert_eq!(raw,reopened.snapshot(&id).unwrap());
+        assert_eq!(weld.report(&s).unwrap(),reopened.report(&s).unwrap());
+        assert!(EventModel::restore(&raw,&"b".repeat(64),b).is_err());
+        assert!(EventModel::restore(&(raw.clone()+"0"),&id,b).is_err());
+        let old=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|*g<10).cloned().collect()};
+        let new=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|*g>=10).cloned().collect()};
+        assert_eq!(parse(&encode_source(&old).unwrap()).unwrap(),old);
+        assert!(extend_source(&old,&old).is_err());
+        let joined=extend_source(&old,&new).unwrap();
+        assert_eq!(joined,s);
+        assert_eq!(EventModel::learn_weld(&joined,b).unwrap().snapshot(&id).unwrap(),raw);
         // Same fitting/discovery evidence; reverse only confirmation
         // targets to the suffix fallback. No alternative leaf search.
         for (g,r) in &mut s.rows{if role(*g)==1{*r.last_mut().unwrap()=10;}}

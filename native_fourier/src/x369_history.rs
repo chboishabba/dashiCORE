@@ -20,6 +20,7 @@ impl History{
     fn key(&self)->Key{(self.0[1],self.0[0])}
     fn suffix(&self,n:usize)->Self{let mut z=*self;z.0[n..].fill(MISSING);z}
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Source{pub vocab:u32,pub rows:Vec<(u32,Vec<u32>)>}
 pub fn parse(raw:&[u8])->Result<Source,&'static str>{
     let nl=raw.iter().position(|&x|x==b'\n').ok_or("history header")?;
@@ -41,6 +42,35 @@ pub fn parse(raw:&[u8])->Result<Source,&'static str>{
         rows.push((g,ids));
     }
     Ok(Source{vocab,rows})
+}
+// Exact retained chronological acquisition ledger. Row boundaries,
+// original asset group IDs and multiplicities are preserved, because
+// feature discovery depends on them. This is evidence replay, not
+// sufficient-statistic incremental optimization.
+pub fn encode_source(s:&Source)->Result<Vec<u8>,&'static str>{
+    let len=s.rows.first().ok_or("empty history evidence")?.1.len();
+    if !(2..=65536).contains(&s.vocab)||!(2..=4096).contains(&len)||
+        s.rows.len().checked_mul(len).filter(|&n|n<=2_000_000).is_none(){
+        return Err("history evidence extent");
+    }
+    let mut out=format!("X369HISTORY1 {} {} {}\n",s.vocab,s.rows.len(),len).into_bytes();
+    for (g,r) in &s.rows{
+        if r.len()!=len||r.iter().any(|&x|x>=s.vocab){return Err("history evidence row");}
+        out.extend(g.to_le_bytes());
+        for &x in r{out.extend((x as u16).to_le_bytes());}
+    }
+    Ok(out)
+}
+/// Extend only with new whole asset groups. The admitted wrapper binds
+/// group IDs to original source provenance. Native code rejects group
+/// overlap rather than silently remapping fit/discovery roles.
+pub fn extend_source(old:&Source,new:&Source)->Result<Source,&'static str>{
+    if old.vocab!=new.vocab||old.rows.is_empty()||new.rows.is_empty(){return Err("history extension identity");}
+    let groups=old.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>();
+    if new.rows.iter().any(|(g,_)|groups.contains(g)){return Err("history extension repeated group");}
+    let mut out=old.clone();out.rows.extend(new.rows.iter().cloned());
+    encode_source(&out)?;
+    Ok(out)
 }
 #[derive(Clone,Copy)]
 struct Obs{h:History,y:u32,g:u32}

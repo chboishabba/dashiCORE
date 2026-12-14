@@ -1103,6 +1103,54 @@ fn run()->R<()>{
             };
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
+        Some("history-weld-persist"|"history-weld-reopen") if args.len()==8=>{
+            use dashi_native_fourier::x369_history::{EventModel,parse,encode_source};
+            let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
+                let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
+                if raw.len()>64<<20{return fail("weld history bytes");}Ok(parse(&raw)?)
+            };
+            let dev=load(&args[2])?;let id=&args[3];let path=Path::new(&args[4]);let b=budget(&args[5..8])?;
+            if !identity(id){return fail("weld checkpoint identity");}
+            if args[0]=="history-weld-persist"{
+                let train=load(&args[1])?;
+                let m=EventModel::learn_weld(&train,b)?;
+                let raw=m.snapshot(id)?;let restored=EventModel::restore(&raw,id,b)?;
+                let before=m.report(&dev)?;let after=restored.report(&dev)?;
+                if before!=after{return fail("weld checkpoint report mismatch");}
+                let ledger=encode_source(&train)?;
+                if parse(&ledger)?!=train{return fail("weld evidence roundtrip");}
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                f.write_all(raw.as_bytes())?;f.sync_all()?;drop(f);
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("evidence"))?;
+                f.write_all(&ledger)?;f.sync_all()?;drop(f);
+                println!("{}",after);
+            }else{
+                if args[1]!="-"{return fail("weld reopen does not consume train");}
+                let m=EventModel::restore(&read(path,128<<20)?,id,b)?;
+                println!("{}",m.report(&dev)?);
+            }
+            Ok(())
+        },
+        Some("history-weld-extend") if args.len()==10=>{
+            use dashi_native_fourier::x369_history::{EventModel,parse,encode_source,extend_source};
+            let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
+                let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
+                if raw.len()>64<<20{return fail("weld extension bytes");}Ok(parse(&raw)?)
+            };
+            let old=load(&args[1])?;let delta=load(&args[2])?;let dev=load(&args[3])?;
+            let id=&args[4];let path=Path::new(&args[5]);let b=budget(&args[6..9])?;
+            if !identity(id)||args[9]!="disjoint-assets"{return fail("weld extension scope");}
+            let joined=extend_source(&old,&delta)?;
+            let m=EventModel::learn_weld(&joined,b)?;let raw=m.snapshot(id)?;
+            let restored=EventModel::restore(&raw,id,b)?;
+            let before=m.report(&dev)?;let after=restored.report(&dev)?;
+            if before!=after{return fail("weld extension parity");}
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(raw.as_bytes())?;f.sync_all()?;drop(f);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("evidence"))?;
+            f.write_all(&encode_source(&joined)?)?;f.sync_all()?;drop(f);
+            println!("{}",after);Ok(())
+        },
         Some("history-event-quality"|"history-event-confirmed-quality"|"history-weld-quality") if args.len()==6=>{
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
                 let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
