@@ -127,15 +127,16 @@ impl EventModel{
         }
         let mut samples=Vec::new();let mut cycle32=0usize;let mut cycle128=0usize;
         let mut unique32=0usize;let mut unique128=0usize;let mut repeat8=0usize;let mut baseline_repeat128=0usize;
+        let mut baseline_repeat8=0usize;let mut baseline_unique128=0usize;
         for (_,row) in s.rows.iter().take(64){
             let mut live=EventSession::new(self)?;let mut r=EventState::empty();
             let n=row.len().saturating_sub(1).min(4);let prompt=&row[..n];
             let mut y=0;for &x in prompt{r.advance(x);y=live.step(x)?;live.verify(r)?;}
-            let mut base=r.h;let mut base_seen=BTreeSet::new();let mut base_repeat=false;
+            let mut base=r.h;let mut base_seen=BTreeSet::new();let mut base_repeat=false;let mut base_out=Vec::new();
             let mut seen=BTreeSet::new();let mut windows=BTreeSet::new();let mut repeat=false;let mut early=false;let mut out=Vec::new();
             for i in 0..128{
                 if !base_seen.insert(base){base_repeat=true;}
-                base.advance(self.model.predict(base).0);
+                let base_y=self.model.predict(base).0;base_out.push(base_y);base.advance(base_y);
                 // State includes exactly the coordinates used by the
                 // transition, not a clock or unused sentinel counter.
                 if !seen.insert(live.state.as_words().to_vec()){repeat=true;if i<32{early=true;}}
@@ -148,16 +149,19 @@ impl EventModel{
             }
             let repeated_output=out.windows(8).any(|w|!windows.insert(w.to_vec()));
             repeat8+=repeated_output as usize;baseline_repeat128+=base_repeat as usize;
+            let mut base_windows=BTreeSet::new();
+            baseline_repeat8+=base_out.windows(8).any(|w|!base_windows.insert(w.to_vec())) as usize;
+            baseline_unique128+=base_out.iter().copied().collect::<BTreeSet<_>>().len();
             cycle32+=early as usize;cycle128+=repeat as usize;
             unique32+=out[..32].iter().copied().collect::<BTreeSet<_>>().len();
             unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],early));}
         }
-        Ok(format!("{{\"schema\":\"x369.history-event-quality.v1\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
+        Ok(format!("{{\"schema\":\"x369.history-event-quality.v1\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
             tokens,exact,geometry,suffix,backoff,signed.gain,signed.loss,relative_suffix.gain,relative_suffix.loss,
             old_context_tokens,old_context_exact,old_context_geometry,self.rules.len(),self.live,
             self.gate_tokens,self.gate_gain,self.gate_loss,self.work,tokens,reopen,s.rows.len().min(64),
-            cycle32,cycle128,baseline_repeat128,repeat8,unique32,unique128,samples.join(",")))
+            cycle32,cycle128,baseline_repeat128,repeat8,baseline_repeat8,baseline_unique128,unique32,unique128,samples.join(",")))
     }
 }
 struct EventSession<'a>{
@@ -291,6 +295,8 @@ mod tests{
                 r.advance(x);out=live.step(x).unwrap();live.verify(r).unwrap();
             }
             assert_eq!(out,10+a);
+            let h=live.decode(&live.state).unwrap();
+            assert!(crate::x369::DevicePorts::lower(NATIVE_WIDTH,&[live.port(h).unwrap()]).is_ok());
             let words=live.state.as_words().to_vec();
             live=EventSession::new(&m).unwrap();live.restore(words).unwrap();live.verify(r).unwrap();
         }

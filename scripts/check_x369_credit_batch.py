@@ -229,6 +229,23 @@ def main(binary,artifact_dir):
             q=subprocess.run([str(binary),"history-reopen-quality","-",str(hist_dev),invalid,str(frozen),*limits],
                 capture_output=True,timeout=45)
             assert q.returncode!=0
+        # Event memory: same last eight lexical inputs, distinct older
+        # source tokens. Fit and validation group IDs are disjoint.
+        event=d/"event.tokens";event_dev=d/"event-dev.tokens"
+        def event_wire(rows):
+            return f"X369HISTORY1 81 {len(rows)} 10\n".encode()+b"".join(
+                struct.pack("<I10H",g,*r) for g,r in rows)
+        event.write_bytes(event_wire([(g,[3*a,70,71,72,73,74,75,76,77,10+a])
+            for g in range(20) for a in range(3) for _ in range(4)]))
+        event_dev.write_bytes(event_wire([(100+a,[27+3*a,70,71,72,73,74,75,76,77,10+a])
+            for a in range(3)]))
+        evt=call("history-event-quality",event,event_dev,*limits)[0]
+        assert evt["packed_ft_parity_tokens"]==evt["tokens"]==27
+        assert evt["selected_fibres"]>=1 and evt["active_event_banks"][0]
+        assert evt["older_context_tokens"]==evt["older_context_exact"]==3
+        assert evt["gate_gain"]>evt["gate_loss"]
+        assert evt["exact"]+evt["geometry_loss"]==evt["geometry_exact"]+evt["geometry_gain"]
+        assert evt["exact"]+evt["suffix_loss"]==evt["long_suffix_exact"]+evt["suffix_gain"]
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
