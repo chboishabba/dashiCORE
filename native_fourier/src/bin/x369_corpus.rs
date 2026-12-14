@@ -2,7 +2,7 @@
 //! Corpus bytes and tokenizer identity are verified by the existing Leech
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
-use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
+use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank,Solution};
 use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
@@ -65,10 +65,16 @@ fn save_arch(dir:&Path,id:&str,vocab:u32,arch:&str,bank:&CreditBank)->R<PathBuf>
     fs::hard_link(&tmp,&dst)?;fs::remove_file(&tmp)?;fs::File::open(dir)?.sync_all()?;
     Ok(dst)
 }
-fn model(a:&TaskArchitecture,bank:&CreditBank,b:Budget)->R<TaskModel>{
+// One representative-selection owner for publication and restoration.
+// Equal loss is not enough to identify a model within a tied fibre.
+fn canonical_solution(a:&TaskArchitecture,bank:&CreditBank,b:Budget)->R<Solution>{
     let shape=a.credit_shape()?;bank.compatible_window(&shape,shape.blocks.len())?;
     let s=bank.optimum(b)?.ok_or("empty retained model family")?;
     if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("retained optimum witness mismatch");}
+    Ok(s)
+}
+fn model(a:&TaskArchitecture,bank:&CreditBank,b:Budget)->R<TaskModel>{
+    let s=canonical_solution(a,bank,b)?;
     Ok(a.lower_member(&s.coefficients,s.optimum,s.work)?)
 }
 fn print_metrics(m:TokenMetrics,baseline:u64,elapsed:u128){
@@ -391,11 +397,19 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
     let h=batch_prefix(c,windows)?;
     let n=h.digits*CLASSES;
     let losses=read_credit_table(table,n)?;
-    let s=h.quotient_optimum(&losses,b)?;
+    let q=h.quotient_optimum(&losses,b)?;
     let bank=h.quotient_bank(&losses,b)?;
     let verified_ns=start.elapsed().as_nanos();
     let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.transported_architecture(c.vocab)?;
-    if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
+    if bank.score_member(&q.coefficients)?!=Some(q.optimum.loss){return fail("GPU table optimum witness");}
+    // The quotient certificate establishes the optimal loss, not the
+    // canonical representative of the retained checkpoint. Evaluate the
+    // same representative that parallel-eval and generation restore.
+    let selection_start=std::time::Instant::now();
+    let s=canonical_solution(&a,&bank,b)?;
+    if s.optimum.loss!=q.optimum.loss{return fail("quotient and checkpoint optimum disagree");}
+    let canonical_selection_ns=selection_start.elapsed().as_nanos();
+    let peak_scope=q.work.peak_scope.max(s.work.peak_scope);
     let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
     let replay_start=std::time::Instant::now();
     let (total,first_contexts,second_contexts)=batch_replay_cached(c,windows,&chart,&a,&m)?;
@@ -406,9 +420,9 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
     fs::create_dir_all(dir)?;
     let arch=format!("parallel-panel-v2-w{}",c.width);
     let dst=save_arch(dir,id,c.vocab,&arch,&bank)?;
-    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"original_replay_ns\":{},\"first_contexts\":{},\"second_contexts\":{},\"original_forward_calls\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
-        windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,h.digits*MEMBERS,s.work.peak_scope,
-        verified_ns,replay_ns,first_contexts,second_contexts,first_contexts+second_contexts,
+    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"canonical_selection_ns\":{},\"original_replay_ns\":{},\"first_contexts\":{},\"second_contexts\":{},\"original_forward_calls\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
+        windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,h.digits*MEMBERS,peak_scope,
+        verified_ns,canonical_selection_ns,replay_ns,first_contexts,second_contexts,first_contexts+second_contexts,
         start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
     Ok(())
 }

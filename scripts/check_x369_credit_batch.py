@@ -125,8 +125,16 @@ def main(binary,artifact_dir):
         slow=call("parallel-eval",repeats,identity,d/"repeated-model"/fast["checkpoint"],0,*limits)[0]
         for key in ("tokens","trit_loss","exact","invalid"):
             assert fast[key]==slow[key]
-        assert fast["tokens"]==180 and fast["first_contexts"]==2 and fast["second_contexts"]==2
+        # Operator regression: the quotient witness previously scored
+        # 60 exact tokens while the saved bank's traceback scored 80.
+        # Pin the existing restore behavior, not merely the loss.
+        assert (fast["tokens"],fast["trit_loss"],fast["exact"],fast["invalid"])==(180,200,80,0)
+        assert fast["first_contexts"]==2 and fast["second_contexts"]==2
         assert fast["original_forward_calls"]==4
+        again=call("parallel-credit-commit",repeats,identity,100,repeated_table,d/"repeated-again",*limits)[0]
+        assert (d/"repeated-model"/fast["checkpoint"]).read_bytes()==(d/"repeated-again"/again["checkpoint"]).read_bytes()
+        for key in ("tokens","trit_loss","exact","invalid","original_forward_calls"):
+            assert again[key]==fast[key]
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
