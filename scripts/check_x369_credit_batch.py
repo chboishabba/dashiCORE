@@ -162,7 +162,7 @@ def main(binary,artifact_dir):
         dev=d/"quality-dev.tokens"
         dev.write_text("X369PARALLEL2 2048 384 3\n"+"\n".join(row(x) for x in ([0,2,0],[0,1,2],[2047,1024]))+"\n")
         model_path=d/"repeated-model"/fast["checkpoint"]
-        audit,quality=call("parallel-quality",repeats,dev,identity,model_path,*limits)
+        audit,quality,joint=call("parallel-quality",repeats,dev,identity,model_path,*limits)
         base=call("parallel-eval",dev,identity,model_path,0,*limits)[0]
         assert quality["tokens"]==base["tokens"]==5 and quality["native_exact"]==base["exact"]
         assert quality["native_invalid"]==base["invalid"] and quality["candidate_invalid"]==0
@@ -170,8 +170,13 @@ def main(binary,artifact_dir):
         assert quality["candidate_completed"]==quality["prompt_count"]==2
         assert sum(quality["selection_counts"])==5
         dev.write_text("X369PARALLEL2 2048 384 3\n"+"\n".join(row(x) for x in ([0,2,2047],[0,1,0],[2047,0]))+"\n")
-        _,changed=call("parallel-quality",repeats,dev,identity,model_path,*limits)
+        _,changed,joint_changed=call("parallel-quality",repeats,dev,identity,model_path,*limits)
         assert changed["samples"]==quality["samples"]
+        assert joint["train_exact"]>=joint["train_majority_exact"]
+        assert joint["train_native_exact"]==fast["exact"]
+        assert joint["development_invalid"]==0 and joint["reset_domain_admissible"]
+        assert joint["development_tokens"]==5
+        assert joint_changed["classes"]==joint["classes"] and joint_changed["samples"]==joint["samples"]
         assert changed["train_candidate_exact"]==quality["train_candidate_exact"]
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")

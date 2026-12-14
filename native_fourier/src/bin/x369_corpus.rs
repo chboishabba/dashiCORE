@@ -3,7 +3,7 @@
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank,Solution};
-use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
+use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES,reset_admissible,reset_predict};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
@@ -441,7 +441,118 @@ fn parallel_quality(train:&ParallelCorpus,eval:&ParallelCorpus,id:&str,path:&Pat
             return fail("parallel audit lexical frame differs from source");
         }
     }
-    audit(&prefix,&development,&bank,&a,b,true)
+    audit(&prefix,&development,&bank,&a,b,true)?;
+    joint_quality(train,eval,&prefix,&development,&bank,&a,&chart,b)
+}
+// Weighted whole-token evidence on the original reset domain. IDs are
+// addresses; the selected model has original ternary coefficients.
+type JointRow=(Option<u32>,u32,u32,u32);
+fn joint_rows(c:&Corpus)->Vec<JointRow>{
+    let mut groups=BTreeMap::<(Option<u32>,u32,u32),u32>::new();
+    for row in &c.rows{
+        for (i,pair) in row.windows(2).enumerate(){
+            *groups.entry((if i==0{None}else{Some(row[i-1])},pair[0],pair[1])).or_default()+=1;
+        }
+    }
+    groups.into_iter().map(|((p,x,y),n)|(p,x,y,n)).collect()
+}
+fn joint_hits(rows:&[JointRow],classes:&[usize])->u64{
+    rows.iter().map(|&(p,x,y,n)|if reset_predict(classes,p,x)==y{u64::from(n)}else{0}).sum()
+}
+fn joint_loss(h:&BatchCredit,classes:&[usize])->u64{
+    classes.iter().enumerate().map(|(i,&q)|u64::from(h.class_loss(i,q))).sum()
+}
+// Coordinate ascent on the joint original token objective. Hold all
+// other digits fixed, condition the existing 36-bin credit on them
+// being correct, and exactly optimize one class. Lexicographic
+// (whole-token hits, lower trit loss); ties keep the current member.
+fn joint_sweep(h:&BatchCredit,rows:&[JointRow],mut classes:Vec<usize>,sweeps:usize)
+    ->R<Vec<usize>>{
+    if !reset_admissible(h.vocab,&classes)?{return fail("joint seed vocabulary guard");}
+    for _ in 0..sweeps{
+        let mut changed=false;
+        for i in 0..h.digits{
+            let place=3u32.pow(i as u32);
+            let mut counts=vec![0u32;36];let mut mass=0usize;
+            for &(p,x,y,n) in rows{
+                let output=reset_predict(&classes,p,x);
+                let yd=y/place%3;let od=output/place%3;
+                if output-od*place!=y-yd*place{continue;}
+                let xd=(x/place%3) as usize;let yd=yd as usize;
+                let bin=if let Some(p)=p{9+9*(p/place%3) as usize+3*xd+yd}else{3*xd+yd};
+                counts[bin]+=n;mass+=n as usize;
+            }
+            let conditional=BatchCredit{vocab:h.vocab,width:h.width,digits:1,windows:h.windows,
+                transitions:mass,counts};
+            let old=classes[i];let mut best=old;
+            let score=|q:usize|(mass as u32-conditional.class_loss(0,q),std::cmp::Reverse(h.class_loss(i,q)));
+            let mut value=score(old);
+            for q in 0..CLASSES{
+                if score(q)<=value{continue;}
+                classes[i]=q;
+                if reset_admissible(h.vocab,&classes)?{best=q;value=score(q);}
+            }
+            classes[i]=best;changed|=best!=old;
+        }
+        if !changed{break;}
+    }
+    Ok(classes)
+}
+fn joint_quality(train:&ParallelCorpus,eval:&ParallelCorpus,prefix:&Corpus,development:&Corpus,
+                 bank:&CreditBank,a:&TaskArchitecture,chart:&ParallelChart,b:Budget)->R<()>{
+    let canonical=canonical_solution(a,bank,b)?;
+    let h=batch_prefix(train,bank.windows())?;
+    let native_classes=h.member_classes(&canonical.coefficients)?;
+    let rows=joint_rows(prefix);let dev=joint_rows(development);
+    // Four sweeps, two seeds at most. Bound scope and actual grouped
+    // observation work; no claim of a global optimum.
+    let work=rows.len().checked_mul(h.digits).and_then(|v|v.checked_mul(h.digits))
+        .and_then(|v|v.checked_mul(8)).ok_or("joint work overflow")?;
+    if rows.len()+dev.len()>b.cells||work>b.work{return fail("joint quality budget");}
+    let mut counts=BTreeMap::<u32,u64>::new();
+    for &(_,_,y,n) in &rows{*counts.entry(y).or_default()+=u64::from(n);}
+    let majority=counts.iter().max_by_key(|&(&y,&n)|(n,std::cmp::Reverse(y))).ok_or("empty joint evidence")?;
+    let majority_id=*majority.0;let majority_hits=*majority.1;
+    let constant=(0..h.digits).map(|i|30+10*(majority_id/3u32.pow(i as u32)%3) as usize).collect::<Vec<_>>();
+    let mut candidate=joint_sweep(&h,&rows,constant,4)?;
+    let rank=|classes:&[usize]|(joint_hits(&rows,classes),std::cmp::Reverse(joint_loss(&h,classes)));
+    if reset_admissible(h.vocab,&native_classes)?{
+        let trial=joint_sweep(&h,&rows,native_classes.clone(),4)?;
+        if rank(&trial)>=rank(&candidate){candidate=trial;}
+    }
+    let hits=joint_hits(&rows,&candidate);let loss=joint_loss(&h,&candidate);
+    if hits<majority_hits||!reset_admissible(h.vocab,&candidate)?{return fail("joint candidate guard");}
+    let coefficients=h.lift_classes(&canonical.coefficients,&candidate)?;
+    if bank.score_member(&coefficients)?!=Some(loss){return fail("joint original member score mismatch");}
+    let m=a.lower_member(&coefficients,dashi_native_fourier::x369_junction_learning::Score{loss,count:Some(1)},
+        dashi_native_fourier::x369_junction_learning::Work::default())?;
+    // Independent actual original TaskModel forward on BOTH partitions.
+    let (train_metrics,_,_)=batch_replay_cached(train,bank.windows(),chart,a,&m)?;
+    let (dev_metrics,_,_)=batch_replay_cached(eval,eval.rows.len(),chart,a,&m)?;
+    if train_metrics.exact!=hits||train_metrics.trit_loss!=loss||train_metrics.invalid!=0||
+        dev_metrics.exact!=joint_hits(&dev,&candidate)||dev_metrics.invalid!=0{
+        return fail("joint candidate original forward mismatch");
+    }
+    let reset=a.reset_history()?;let mut seeds=BTreeSet::new();let mut samples=Vec::new();
+    let mut repeated=0usize;let mut unique_sum=0usize;
+    for row in &development.rows{
+        if seeds.len()==64{break;}
+        let seed=row[0];if !seeds.insert(seed){continue;}
+        let mut key=(None,seed);let mut states=BTreeSet::new();let mut cycle=false;let mut out=Vec::new();
+        for _ in 0..32{
+            if !states.insert(key){cycle=true;}
+            let history=if let Some(p)=key.0{m.predict(p,&reset)?.next_history}else{reset.clone()};
+            let y=m.step(key.1,&history)?.token;
+            if y!=reset_predict(&candidate,key.0,key.1){return fail("joint free-run original parity");}
+            out.push(y);key=(Some(key.1),y);
+        }
+        repeated+=cycle as usize;unique_sum+=out.iter().copied().collect::<BTreeSet<_>>().len();
+        if samples.len()<8{samples.push(format!("{{\"prompt\":{},\"tokens\":{:?},\"repeated_state\":{}}}",seed,out,cycle));}
+    }
+    println!("{{\"schema\":\"x369.joint-quality.v1\",\"train_tokens\":{},\"train_native_exact\":{},\"train_majority_exact\":{},\"train_exact\":{},\"train_trit_loss\":{},\"development_tokens\":{},\"development_exact\":{},\"development_trit_loss\":{},\"development_invalid\":0,\"classes\":{:?},\"native_classes\":{:?},\"reset_domain_admissible\":true,\"global_optimum_claimed\":false,\"prompt_count\":{},\"horizon\":32,\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+        train_metrics.tokens,joint_hits(&rows,&native_classes),majority_hits,hits,loss,dev_metrics.tokens,
+        dev_metrics.exact,dev_metrics.trit_loss,candidate,native_classes,seeds.len(),repeated,unique_sum,samples.join(","));
+    Ok(())
 }
 // The actual ablated V2 source is a bounded exact histogram of the
 // causal lexical transitions. No evidence-present or longer episode

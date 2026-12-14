@@ -91,6 +91,30 @@ impl BatchCredit{
         if values[6*w]==0{return Err("observable root route empty");}
         Ok((0..d).map(|i|Self::observable_class(self.scope(i).map(|j|values[j]))).collect())
     }
+    /// Original observable chart on raw radix digits (0,1,2).
+    pub fn class_digit(mut q:usize,previous:Option<u32>,current:u32)->u32{
+        let mut c=[0i32;4];
+        for x in &mut c{*x=(q%3) as i32-1;q/=3;}
+        let [e,v,j,k]=c;let x=current as i32-1;
+        (bal(match previous{None=>e+v*x,Some(p)=>j+k*(p as i32-1)+v*x})+1) as u32
+    }
+    /// Preserve the original route and all unobserved coefficients.
+    /// Lift only changed digit classes to an actual original member.
+    pub fn lift_classes(&self,base:&[Vec<i8>],classes:&[usize])->Result<Vec<Vec<i8>>,&'static str>{
+        let old=self.member_classes(base)?;
+        if classes.len()!=self.digits||classes.iter().any(|&q|q>=CLASSES){return Err("joint class extent");}
+        let mut flat=base.iter().flatten().copied().collect::<Vec<_>>();
+        let start=if flat[6*self.width]==-1{0}else{19683};
+        for (i,&q) in classes.iter().enumerate(){
+            if old[i]==q{continue;}
+            let row=(start..start+19683).find(|&r|Self::class(r)==q).ok_or("joint class original fibre empty")?;
+            for (slot,value) in self.scope(i).into_iter().zip(Self::member(row)){flat[slot]=value;}
+        }
+        let mut pos=0;
+        let lifted=base.iter().map(|v|{let z=flat[pos..pos+v.len()].to_vec();pos+=v.len();z}).collect::<Vec<_>>();
+        if self.member_classes(&lifted)?!=classes{return Err("joint class pullback mismatch");}
+        Ok(lifted)
+    }
     pub fn class_loss(&self,digit:usize,mut q:usize)->u32{
         let mut c=[0i32;4];
         for x in &mut c{*x=(q%3) as i32-1;q/=3;}
@@ -246,10 +270,60 @@ impl BatchCredit{
     }
 }
 
+/// Exact maximum output on the legal radix vocabulary. Descending
+/// digits carry only the two original input tight-prefix bits.
+/// This is a finite separator DP, not an unconstrained digit maximum.
+/// It covers first and second reset outputs, NOT continuous recurrence.
+pub fn reset_output_max(vocab:u32,classes:&[usize],second:bool)->Result<u32,&'static str>{
+    if vocab<2||classes.is_empty()||classes.len()>11||classes.iter().any(|&q|q>=CLASSES)||
+        vocab>3u32.pow(classes.len() as u32){return Err("joint vocabulary extent");}
+    let mut dp=[None;4];dp[3]=Some(0u32);
+    for i in (0..classes.len()).rev(){
+        let place=3u32.pow(i as u32);let limit=(vocab-1)/place%3;
+        let mut next=[None;4];
+        for (tight,score) in dp.into_iter().enumerate(){
+            let Some(score)=score else{continue;};
+            for x in 0..3u32{for z in 0..3u32{
+                if (tight&1!=0&&x>limit)||(tight&2!=0&&z>limit){continue;}
+                let new=(if tight&1!=0&&x==limit{1}else{0})|
+                    (if tight&2!=0&&z==limit{2}else{0});
+                let digit=BatchCredit::class_digit(classes[i],if second{Some(x)}else{None},z);
+                let value=score+place*digit;
+                next[new]=Some(next[new].map_or(value,|v:u32|v.max(value)));
+            }}
+        }
+        dp=next;
+    }
+    dp.into_iter().flatten().max().ok_or("empty joint vocabulary")
+}
+pub fn reset_admissible(vocab:u32,classes:&[usize])->Result<bool,&'static str>{
+    Ok(reset_output_max(vocab,classes,false)?<vocab&&reset_output_max(vocab,classes,true)?<vocab)
+}
+pub fn reset_predict(classes:&[usize],previous:Option<u32>,current:u32)->u32{
+    classes.iter().enumerate().map(|(i,&q)|{
+        let p=3u32.pow(i as u32);
+        p*BatchCredit::class_digit(q,previous.map(|x|x/p%3),current/p%3)
+    }).sum()
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
     use crate::x369_task::{FieldEpisode,SupportAxis,SUPPORT_AXES};
+    #[test]
+    fn exact_reset_vocabulary_separator_matches_direct_enumeration(){
+        // All 6561 pairs of observable digit classes on a partial
+        // two-trit vocabulary, including both temporal positions.
+        for q in 0..CLASSES{for r in 0..CLASSES{
+            let classes=[q,r];
+            for vocab in [4u32,8,9]{
+                let first=(0..vocab).map(|x|reset_predict(&classes,None,x)).max().unwrap();
+                let second=(0..vocab).flat_map(|p|(0..vocab).map(move |x|reset_predict(&classes,Some(p),x))).max().unwrap();
+                assert_eq!(reset_output_max(vocab,&classes,false).unwrap(),first);
+                assert_eq!(reset_output_max(vocab,&classes,true).unwrap(),second);
+            }
+        }}
+    }
     #[test]
     fn disjoint_gpu_class_credit_is_additive(){
         let rows=vec![vec![0,2047,1],vec![17,19],vec![33,2,7],vec![2047,0],vec![1,4,81]];
