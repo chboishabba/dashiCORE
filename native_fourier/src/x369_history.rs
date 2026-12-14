@@ -134,6 +134,14 @@ fn device_bins(rows:&[&Obs],feature:Feature,pack:&[u32],role:Option<bool>,span:(
     for r in selected(){add_weight(expected.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}
     device.raw_histogram(span,feature.fit_code(),expected)
 }
+// Bind sparse original histogram cells to their exact preceding score
+// positions; no fitted target, mode, hit count or selected feature.
+fn histogram_refs(dst:&mut Vec<[u32;6]>,start:usize,b:&Bins,ordinal:usize,tag:u32){
+    let mut i=start;
+    for (&k,c) in b{for &y in c.keys(){
+        dst.push([i as u32,k,y,ordinal as u32,tag,1]);i+=1;
+    }}
+}
 fn predict_bin(b:&Bins,k:u32,base:u32)->u32{
     b.get(&k).filter(|c|c.values().sum::<u64>()>=2).and_then(mode).map_or(base,|v|v.0)
 }
@@ -259,7 +267,8 @@ impl Model{
             if key.0==MISSING||fit_groups.len()<2||val_groups.is_empty()||fit.values().sum::<u64>()<16||val<8{continue;}
             let base=mode(&fit).unwrap().0;
             let base_hits=rs.iter().filter(|r|held(r.g)&&r.y==base).map(|r|r.n).sum::<u64>();
-            let mut best=None;let mut best_hits=base_hits;let mut best_gain=0;
+            let mut best=None;let mut best_ordinal=None;let mut best_hits=base_hits;let mut best_gain=0;
+            let mut fit_decision=Vec::new();
             let cached=reuse.filter(|(_,affected)|!affected.contains(&key)).map(|(old,_)|old);
             if let Some(old)=cached{
                 if old.two.get(&key)!=m.two.get(&key){return Err("unchanged fibre prior mode mismatch");}
@@ -271,15 +280,34 @@ impl Model{
             let (fit_span,val_span,all_span)=if cached.is_none()&&device.active(){
                 (history_fit_span(&rs,Some(false),device)?,history_fit_span(&rs,Some(true),device)?,history_fit_span(&rs,None,device)?)
             }else{((0,0),(0,0),(0,0))};
-            for &f in candidates{
+            let device_select=cached.is_none()&&device.active();
+            if device_select{
+                for (partition,tag) in [(false,10),(true,11)]{
+                    let mut c=Counts::new();
+                    for r in rs.iter().filter(|r|held(r.g)==partition){add_weight(&mut c,r.y,r.n);}
+                    let expected=Bins::from([(0,c)]);
+                    let start=device.score_index();
+                    let got=device.histogram(rs.iter().filter(|r|held(r.g)==partition).map(|r|(0,r.y,r.n)),expected)?;
+                    histogram_refs(&mut fit_decision,start,&got,0,tag);
+                }
+            }
+            for (ordinal,&f) in candidates.iter().enumerate(){
+                let start=device.score_index();
                 let child=if cached.is_some(){bins(&rs,f,&m.pack,true)}else{device_bins(&rs,f,&m.pack,Some(false),fit_span,device)?};
+                if device_select{histogram_refs(&mut fit_decision,start,&child,ordinal+1,12);}
                 let gain=split_gain(&child,&fit)?;
                 if gain==0{continue;}
                 let hits=if cached.is_none()&&device.active(){
+                    let start=device.score_index();
                     let validation=device_bins(&rs,f,&m.pack,Some(true),val_span,device)?;
+                    histogram_refs(&mut fit_decision,start,&validation,ordinal+1,13);
                     validation.iter().map(|(&k,c)|c.get(&predict_bin(&child,k,base)).copied().unwrap_or(0)).sum()
                 }else{rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>()};
-                if hits>best_hits{best=Some(f);best_hits=hits;best_gain=gain;}
+                if hits>best_hits{best=Some(f);best_ordinal=Some(ordinal);best_hits=hits;best_gain=gain;}
+            }
+            if device_select{
+                let chosen=device.geometry_winner(&fit_decision,best_ordinal,best_hits,best_gain)?;
+                best=chosen.map(|i|candidates[i]);
             }
             if let Some(old)=cached{
                 if best!=old.refined.get(&key).map(|r|r.feature){return Err("unchanged fibre prior decision mismatch");}

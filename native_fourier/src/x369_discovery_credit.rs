@@ -99,20 +99,24 @@ impl<'a> DiscoveryCredit<'a>{
     // All referenced ordinary scores precede this second device stage.
     // No native winner/acceptance bit is present in the device packet.
     fn decision(&mut self,kind:u32,indices:&[usize],expected:[u32;3])->Result<[u32;3],&'static str>{
-        if indices.is_empty()||!self.active(){return Ok(expected);}
-        if indices.len()>65_535{return Err("discovery decision span budget");}
-        if indices.windows(2).any(|w|w[0]>=w[1])||indices.iter().any(|&i|i>=self.score_index()){
+        let rows=indices.iter().map(|&i|[i as u32,0,0,0,0,1]).collect::<Vec<_>>();
+        self.decision_with_rows(kind,&rows,expected)
+    }
+    fn decision_with_rows(&mut self,kind:u32,rows:&[[u32;6]],expected:[u32;3])->Result<[u32;3],&'static str>{
+        if rows.is_empty()||!self.active(){return Ok(expected);}
+        if rows.len()>65_535{return Err("discovery decision span budget");}
+        if rows.windows(2).any(|w|w[0][0]>=w[1][0])||rows.iter().any(|r|r[0] as usize>=self.score_index()){
             return Err("discovery decision source indices");
         }
         if self.record{
             if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||
-                self.rows.len()+self.decision_rows.len()+indices.len()>MAX_PLAN_ROWS{
+                self.rows.len()+self.decision_rows.len()+rows.len()>MAX_PLAN_ROWS{
                 return Err("discovery decision extent");
             }
-            self.visits=self.visits.checked_add(indices.len()).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery decision visit budget")?;
+            self.visits=self.visits.checked_add(rows.len()).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery decision visit budget")?;
             let start=self.decision_rows.len();
-            self.decision_rows.extend(indices.iter().map(|&i|[i as u32,0,0,0,0,1]));
-            self.decision_requests.push([start as u32,indices.len() as u32,kind,0,MISSING,MISSING,MISSING]);
+            self.decision_rows.extend_from_slice(rows);
+            self.decision_requests.push([start as u32,rows.len() as u32,kind,0,MISSING,MISSING,MISSING]);
             self.decision_expected.push(expected);
         }
         if self.actual.is_some(){
@@ -121,6 +125,12 @@ impl<'a> DiscoveryCredit<'a>{
             self.decision_cursor+=1;return Ok(got);
         }
         Ok(expected)
+    }
+    pub(super) fn geometry_winner(&mut self,rows:&[[u32;6]],winner:Option<usize>,hits:u64,gain:u64)
+        ->Result<Option<usize>,&'static str>{
+        let expected=[winner.map_or(0,|i|i as u32+1),hits as u32,gain as u32];
+        let actual=self.decision_with_rows(9,rows,expected)?;
+        Ok(actual[0].checked_sub(1).map(|i|i as usize))
     }
     // Strict positive net, original enumeration order wins ties.
     pub(super) fn signed_winner(&mut self,candidates:&[(usize,Signed)])->Result<Option<usize>,&'static str>{
