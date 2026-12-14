@@ -138,6 +138,32 @@ def fixture(vocab,fit,val):
 
 
 
+def decode_raw(r):
+    z=sum((v & (63 if i==3 else NIL))<<(32*i) for i,v in enumerate(r[:4]))
+    xs=[(z>>(17*i))&0x1ffff for i in range(6)]
+    return [NIL if v==65536 else v for v in xs]
+
+def compact_reference(rows,code,base,event=False):
+    # Independent dictionary histogram, not the shader sorting/reduction.
+    fit=defaultdict(Counter);val=defaultdict(Counter)
+    for r in rows:
+        k=0 if code==NIL else feature(decode_raw(r),code)
+        (val if r[3]&64 else fit)[k][r[4]]+=r[5]
+    if event:
+        return tuple(mode(fit[k]) if sum(fit[k].values())>=2 else NIL for k in range(3))
+    if code==NIL:base=mode(fit[0])
+    fh=sum(max(c.values()) for c in fit.values())
+    vh=sum(c.get(mode(fit[k]) if sum(fit[k].values())>=2 else base,0) for k,c in val.items())
+    return fh,vh,base
+
+def compact_select(values):
+    parent,hits,base=values[0]
+    best=(0,hits,0)
+    for i,(f,v,b) in enumerate(values[1:],1):
+        assert f>=parent and b==base
+        if f>parent and v>best[1]:best=(i,v,f-parent)
+    return best
+
 def evaluate_program(plan,mod):
     """Independent CPU fixture only. Never used by physical dispatch.
     Reassemble original score and decision suffix ordinals, not shard order.
@@ -153,7 +179,9 @@ def evaluate_program(plan,mod):
             for start,n,kind,digit,*leaves in page["requests"]:
                 rows=page["rows"][start:start+n]
                 if is_decision:
-                    if kind==9:
+                    if kind==12:
+                        value=compact_select([local[r[0]] for r in rows])
+                    elif kind==9:
                         value=sparse_join(rows,local)
                     elif kind==10:
                         bins=defaultdict(Counter)
@@ -172,6 +200,9 @@ def evaluate_program(plan,mod):
                             pos=sum(g0>l0 for g0,l0,_ in a);neg=sum(g0<l0 for g0,l0,_ in a)
                             value=(int(m>=8 and g>l and (kind==8 or pos>=2 and pos>neg)),g,l)
                     selected.append(tuple(value));continue
+                if kind in (11,13,14,15):
+                    local.append(compact_reference(rows,digit,leaves[0],kind in (14,15)))
+                    continue
                 g=l=m=0
                 for r in rows:
                     if kind==7 and r[3]==0x40000001:
@@ -200,7 +231,138 @@ def evaluate_program(plan,mod):
     return header+b"".join(struct.pack("<III",*r) for r in scores+decisions)
 
 
+def bitonic_reference(records):
+    # Exact compare/exchange schedule used by the shader, including NIL
+    # feature keys, duplicated targets and padding. The partition flag
+    # and weight travel together as payload; ordering ignores payload.
+    count=len(records);cap=1<<(count-1).bit_length()
+    a=list(records)+[(NIL,NIL,0,False)]*(cap-count)
+    size=2
+    while size<=cap:
+        stride=size//2
+        while stride:
+            for i in range(cap):
+                j=i^stride
+                if j>i and ((i&size==0 and a[i][:2]>a[j][:2]) or
+                            (i&size!=0 and a[i][:2]<a[j][:2])):
+                    a[i],a[j]=a[j],a[i]
+            stride//=2
+        size*=2
+    return a[:count]
+
+def compact_scan(records,base,parent=False,event=False):
+    from itertools import groupby
+    fit_hits=val_hits=0;out=[NIL]*3
+    for k,group in groupby(records,key=lambda r:r[0]):
+        mass=best=best_val=base_val=0;winner=NIL
+        for y,sub in groupby(group,key=lambda r:r[1]):
+            f=v=0
+            for _,_,n,role in sub:
+                if role:v+=n
+                else:f+=n
+            mass+=f
+            if f>best:best=f;winner=y;best_val=v
+            if y==base:base_val=v
+        if event:
+            if k<3 and mass>=2:out[k]=winner
+        else:
+            fit_hits+=best
+            if parent:base=winner;val_hits+=best_val
+            else:val_hits+=best_val if mass>=2 else base_val
+    return tuple(out) if event else (fit_hits,val_hits,base)
+
+def compact_fixture(vocab,fit,val):
+    d=1
+    while 3**d<vocab:d+=1
+    original=fit+val;n=len(original);codes=feature_codes(d)
+    rows=[]
+    for i,(xs,y,w) in enumerate(original):
+        r=pack(xs,y,w);r[3]|=128|(64 if i>=len(fit) else 0);rows.append(r)
+    requests=[];large=n>1024
+    parent=Counter()
+    for _,y,w in fit:parent[y]+=w
+    base=mode(parent)
+    for code in [NIL]+codes:
+        q=[0,n,13 if large else 11,code,NIL if code==NIL else base,NIL,NIL]
+        if large:
+            order=sorted(range(n),key=lambda i:(0 if code==NIL else feature(original[i][0],code),original[i][1],i))
+            q[5]=len(rows);q[6]=(n+3)//4
+            for j in range(0,n,4):
+                a=order[j:j+4]+[NIL]*(4-len(order[j:j+4]))
+                rows.append([a[0],a[1],a[2],0x20000000,a[3],1])
+        requests.append(q)
+    p=dict(schema="x369.history-discovery.v3",vocab=vocab,digits=d,rows=rows,requests=requests)
+    q=dict(schema="x369.history-discovery-decisions.v1",vocab=vocab,digits=d,prior_scores=len(requests),
+        rows=[[i,0,0,0,0,1] for i in range(len(requests))],requests=[[0,len(requests),12,0,NIL,NIL,NIL]])
+    return dict(schema="x369.history-discovery-program.v1",pages=[p,q])
+
+def check_compact(mod):
+    import struct
+    rng=Random(1136915);cases=0;features=0
+    large_example=None
+    for n in (2,3,7,17,63,64,65,127,255,512,1023,1024,1025,1537):
+        for vocab in (3,9,81):
+            def row():return ([rng.choice([NIL,rng.randrange(vocab)]) for _ in range(6)],rng.randrange(vocab),rng.randrange(1,5))
+            fit=[row() for _ in range(max(1,n*2//3))];val=[row() for _ in range(n-len(fit))]
+            # The true native eligibility always has fit mass >=16.
+            # Force >=2 here for the parent-summary semantics.
+            fit[0]=(fit[0][0],fit[0][1],max(2,fit[0][2]))
+            plan=compact_fixture(vocab,fit,val)
+            pages,_=mod.history_discovery_pages(plan)
+            expected,_=direct(fit,val,feature_codes(pages[0]["digits"]))
+            data=evaluate_program(plan,mod)
+            got=struct.unpack("<III",data[-12:])
+            assert got==expected,(n,vocab,got,expected)
+            for start,count,kind,code,base,*_ in pages[0]["requests"]:
+                source=pages[0]["rows"][start:start+count]
+                records=[(0 if code==NIL else feature(decode_raw(r),code),r[4],r[5],bool(r[3]&64)) for r in source]
+                ordered=bitonic_reference(records) if kind==11 else sorted(records,key=lambda r:r[:2])
+                assert sorted(ordered)==sorted(records)
+                assert all(a[:2]<=b[:2] for a,b in zip(ordered,ordered[1:]))
+                assert compact_scan(ordered,base,code==NIL)==compact_reference(source,code,base)
+                features+=1
+            if n>1024:large_example=plan
+            cases+=1
+    # Event mode direct reduction and missing/singleton/tie behaviour.
+    # Check both physical encodings, with the independent count oracle.
+    event=0
+    for count in (4,33,1024,1025,1537):
+        rows=[]
+        for i in range(count):
+            xs=[rng.choice([0,1,2,NIL]),NIL,NIL,NIL,NIL,NIL]
+            rows.append(pack(xs,rng.randrange(3),rng.randrange(1,4)))
+        q=[0,count,14 if count<=1024 else 15,1,NIL,NIL,NIL]
+        if count>1024:
+            order=sorted(range(count),key=lambda i:(feature(decode_raw(rows[i]),1),rows[i][4],i))
+            q[5]=len(rows);q[6]=(count+3)//4
+            for j in range(0,count,4):
+                a=order[j:j+4]+[NIL]*(4-len(order[j:j+4]))
+                rows.append([a[0],a[1],a[2],0x20000000,a[3],1])
+        p=dict(schema="x369.history-discovery.v3",vocab=3,digits=1,rows=rows,requests=[q])
+        data=evaluate_program(p,mod)
+        records=[(feature(decode_raw(r),1),r[4],r[5],False) for r in rows[:count]]
+        ordered=bitonic_reference(records) if count<=1024 else sorted(records,key=lambda r:r[:2])
+        assert struct.unpack("<III",data)==compact_scan(ordered,NIL,event=True)
+        event+=1
+    bads=[]
+    for kind in ("duplicate","padding","order","source","role","feature"):
+        p=deepcopy(large_example);page=p["pages"][0];q=page["requests"][0];perm=q[5]
+        if kind=="duplicate":page["rows"][perm][1]=page["rows"][perm][0]
+        elif kind=="padding":page["rows"][perm+q[6]-1][4]=0
+        elif kind=="order":page["rows"][perm][0],page["rows"][perm][1]=page["rows"][perm][1],page["rows"][perm][0]
+        elif kind=="source":page["requests"][1][0]=1
+        elif kind=="role":
+            for row in page["rows"][:q[1]]:row[3]&=~64
+        else:page["requests"][1][3]=page["requests"][2][3]
+        bads.append(p)
+    for p in bads:
+        try:mod.history_discovery_pages(p)
+        except ValueError:continue
+        raise AssertionError("malformed compact geometry program admitted")
+    print(f"compact geometry cases={cases}; original feature summaries={features}; event modes={event}; refusals={len(bads)}; PASS")
+
 def check(mod):
+    check_compact(mod)
     rng=Random(3692026);tests=refs=selected=0
     example=None
     for vocab in (3,9,81):

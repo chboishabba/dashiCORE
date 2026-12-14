@@ -536,6 +536,21 @@ mod page_tests {
 mod shard_tests{
     use super::*;
     #[test]
+    fn x369_compact_permutation_page_remaps_both_spans(){
+        let mut c=DiscoveryPage::default();
+        let source=vec![[0,1,2,0,1,1],[3,4,5,0,1,1],
+            [0,1,MISSING,0x20000000,MISSING,1],
+            [1,0,MISSING,0x20000000,MISSING,1]];
+        let caps=[4,2,10,1024];
+        assert!(c.add(&source,[0,2,13,0,1,2,1],caps).unwrap());
+        assert!(c.add(&source,[0,2,13,1,1,3,1],caps).unwrap());
+        assert_eq!(c.rows,source);assert_eq!(c.requests[0][5],2);assert_eq!(c.requests[1][5],3);
+        let mut c=DiscoveryPage::default();
+        assert!(c.add(&source,[0,2,13,0,1,3,1],caps).unwrap());
+        assert_eq!(c.requests[0][5],2);assert_eq!(c.rows[2],source[3]);
+        assert!(c.add(&source,[0,2,13,0,1,1,1],caps).is_err());
+    }
+    #[test]
     fn x369_discovery_dependency_shards_keep_original_ordinals(){
         let rows=vec![[1,0,0,0,0,1],[3,0,0,0,0,1],[2,0,0,0,0,1],[5,0,0,0,0,1],[7,0,0,0,0,1]];
         let q=vec![[0,2,5,0,0,0,0],[2,2,5,0,0,0,0],[4,1,6,0,0,0,0]];
