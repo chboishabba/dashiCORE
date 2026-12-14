@@ -5,6 +5,67 @@ use super::*;
 const MAX_ROWS:usize=1_000_000;
 const MAX_REQUESTS:usize=65_535;
 const MAX_VISITS:usize=100_000_000;
+// Per-dispatch limits stay unchanged. Aggregate limits are a separate,
+// finite planning budget, not permission for unbounded source acquisition.
+const MAX_PLAN_ROWS:usize=4_000_000;
+const MAX_PLAN_REQUESTS:usize=262_140;
+const MAX_PLAN_VISITS:usize=400_000_000;
+const MAX_PLAN_BYTES:usize=96<<20;
+const MAX_PAGES:usize=64;
+const MAX_PAGE_BYTES:usize=24<<20;
+
+#[derive(Default)]
+struct DiscoveryPage {
+    rows:Vec<[u32;6]>,
+    requests:Vec<[u32;7]>,
+    spans:std::collections::BTreeMap<(usize,usize),u32>,
+    visits:usize,
+}
+impl DiscoveryPage {
+    // A logical request is indivisible. No host score addition or
+    // per-page winner selection: replay receives original ordered scores.
+    fn add(&mut self,source:&[[u32;6]],mut q:[u32;7],
+        caps:[usize;4])->Result<bool,&'static str>{
+        let start=q[0] as usize;let count=q[1] as usize;
+        let end=start.checked_add(count).filter(|&n|n<=source.len())
+            .ok_or("discovery page span")?;
+        if count==0{return Err("empty discovery page span");}
+        let key=(start,count);
+        let old=self.spans.get(&key).copied();
+        let rows=self.rows.len()+if old.is_some(){0}else{count};
+        let requests=self.requests.len()+1;
+        let visits=self.visits+count;
+        if rows>caps[0]||requests>caps[1]||visits>caps[2]||
+            4*(6*rows+7*requests)>caps[3]{return Ok(false);}
+        q[0]=match old{Some(v)=>v,None=>{
+            let v=self.rows.len() as u32;
+            self.rows.extend_from_slice(&source[start..end]);
+            self.spans.insert(key,v);v
+        }};
+        self.requests.push(q);self.visits=visits;Ok(true)
+    }
+    fn bytes(&self)->usize{4*(6*self.rows.len()+7*self.requests.len())}
+    fn json(&self,vocab:u32,d:u32)->String{
+        format!("{{\"schema\":\"x369.history-discovery.v3\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests)
+    }
+}
+fn discovery_pages(source:&[[u32;6]],queries:&[[u32;7]],caps:[usize;4])
+    ->Result<Vec<DiscoveryPage>,&'static str>{
+    let mut pages=Vec::new();let mut page=DiscoveryPage::default();let mut bytes=0usize;
+    for &q in queries{
+        if !page.add(source,q,caps)?{
+            if page.requests.is_empty(){return Err("single discovery request exceeds page budget");}
+            bytes+=page.bytes();
+            if bytes>MAX_PLAN_BYTES||pages.len()+1>=MAX_PAGES{return Err("discovery aggregate page budget");}
+            pages.push(std::mem::take(&mut page));
+            if !page.add(source,q,caps)?{return Err("single discovery request exceeds page budget");}
+        }
+    }
+    if page.requests.is_empty(){return Err("empty device discovery plan");}
+    if bytes+page.bytes()>MAX_PLAN_BYTES{return Err("discovery aggregate page bytes");}
+    pages.push(page);Ok(pages)
+}
+
 pub(super) struct DiscoveryCredit<'a>{
     record:bool,actual:Option<&'a [[u32;3]]>,cursor:usize,visits:usize,
     rows:Vec<[u32;6]>,requests:Vec<[u32;7]>,
@@ -19,7 +80,7 @@ impl<'a> DiscoveryCredit<'a>{
         if !self.record{return Ok((0,0));}
         let start=self.rows.len();
         for r in rs{
-            if self.rows.len()>=MAX_ROWS||r[5]==0||r[5]>2_000_000{return Err("discovery row extent");}
+            if self.rows.len()>=MAX_PLAN_ROWS||r[5]==0||r[5]>2_000_000{return Err("discovery row extent");}
             self.rows.push(r);
         }
         Ok((start,self.rows.len()-start))
@@ -27,8 +88,8 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn request(&mut self,span:(usize,usize),tail:[u32;5],expected:Signed)
         ->Result<Signed,&'static str>{
         if self.record{
-            if self.requests.len()>=MAX_REQUESTS||span.1==0{return Err("discovery request extent");}
-            self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_VISITS).ok_or("discovery visit budget")?;
+            if self.requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err("discovery request extent");}
+            self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery visit budget")?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
         }
         if let Some(actual)=self.actual{
@@ -122,8 +183,34 @@ impl<'a> DiscoveryCredit<'a>{
     }
     pub(super) fn json(&self,vocab:u32)->Result<String,&'static str>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
-        if 4*(6*self.rows.len()+7*self.requests.len())>24<<20{return Err("device learning payload bytes");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
-        Ok(format!("{{\"schema\":\"x369.history-discovery.v3\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests))
+        let pages=discovery_pages(&self.rows,&self.requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
+        if pages.len()==1{return Ok(pages[0].json(vocab,d));}
+        let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
+        Ok(format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}"))
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    #[test]
+    fn discovery_pages_preserve_exact_order_and_spans(){
+        let source=(0..9).map(|i|[i,0,0,0,0,1]).collect::<Vec<_>>();
+        let queries=[[0,3,3,0,0,0,0],[0,3,3,1,0,0,0],[3,3,3,2,0,0,0],
+            [6,3,3,3,0,0,0],[0,3,3,4,0,0,0]];
+        let pages=discovery_pages(&source,&queries,[6,2,6,1024]).unwrap();
+        assert_eq!(pages.len(),3);assert_eq!(pages[0].rows.len(),3);
+        let mut i=0;
+        for page in pages{
+            for q in page.requests{
+                let orig=queries[i];let a=q[0] as usize;let b=orig[0] as usize;let n=q[1] as usize;
+                assert_eq!(q[1..],orig[1..]);
+                assert_eq!(page.rows[a..a+n],source[b..b+n]);i+=1;
+            }
+        }
+        assert_eq!(i,queries.len());
+        assert!(discovery_pages(&source,&queries,[2,2,6,1024]).is_err());
+        assert!(discovery_pages(&source,&[[8,2,3,0,0,0,0]],[6,2,6,1024]).is_err());
     }
 }

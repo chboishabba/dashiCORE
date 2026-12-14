@@ -313,3 +313,36 @@ def validate_history_discovery_packet(p):
     data=np.concatenate((np.asarray(rows,dtype=np.uint32).reshape(-1),
         np.asarray(requests,dtype=np.uint32).reshape(-1)))
     return bank,h,[(data,np.zeros(1,dtype=np.int32),(len(requests),3,len(rows),len(requests)))]
+
+
+def history_discovery_pages(plan):
+    """Validate every physical page before admission; retain logical request order.
+
+    No score arithmetic, candidate selection or device execution here.
+    Each page is an ordinary independently bounded packet. The enclosing
+    manifest is sealed by the existing registered dispatch digest.
+    """
+    if type(plan) is not dict:
+        raise ValueError("history discovery plan")
+    if plan.get("schema")=="x369.history-discovery-pages.v1":
+        if set(plan)!={"schema","pages"} or type(plan["pages"]) is not list or not 2<=len(plan["pages"])<=64:
+            raise ValueError("history discovery page envelope")
+        pages=plan["pages"]
+        if any(type(p) is not dict or p.get("schema")!="x369.history-discovery.v3" for p in pages):
+            raise ValueError("history discovery page schema")
+    else:
+        pages=[plan]
+    requests=rows=visits=payload=0
+    chart=None
+    for p in pages:
+        validate_history_discovery_packet(p)
+        here=(p["vocab"],p["digits"])
+        if chart is not None and here!=chart:
+            raise ValueError("history discovery mixed charts")
+        chart=here
+        requests+=len(p["requests"]);rows+=len(p["rows"])
+        visits+=sum(q[1] for q in p["requests"])
+        payload+=4*(6*len(p["rows"])+7*len(p["requests"]))
+        if requests>262_140 or visits>400_000_000 or payload>96<<20:
+            raise ValueError("history discovery aggregate page budget")
+    return pages,dict(candidate_count=requests,weighted_rows=rows,discovery_pages=len(pages))
