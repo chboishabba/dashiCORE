@@ -160,22 +160,24 @@ def main(binary,artifact_dir):
         # receiver or any free-running sample. Same input seeds, different
         # terminal targets, same training prefix and checkpoint.
         dev=d/"quality-dev.tokens"
-        dev.write_text("X369PARALLEL2 2048 384 3\n"+"\n".join(row(x) for x in ([0,2,0],[0,1,2],[2047,1024]))+"\n")
+        dev.write_text("X369PARALLEL2 2048 384 4\n"+"\n".join(row(x) for x in ([0,2,0],[0,1,2],[2047,1024],[2,0,1]))+"\n")
         model_path=d/"repeated-model"/fast["checkpoint"]
         audit,quality,joint=call("parallel-quality",repeats,dev,identity,model_path,*limits)
         base=call("parallel-eval",dev,identity,model_path,0,*limits)[0]
-        assert quality["tokens"]==base["tokens"]==5 and quality["native_exact"]==base["exact"]
+        assert quality["tokens"]==base["tokens"]==7 and quality["native_exact"]==base["exact"]
         assert quality["native_invalid"]==base["invalid"] and quality["candidate_invalid"]==0
         assert quality["train_candidate_exact"]>=quality["train_native_exact"]
-        assert quality["candidate_completed"]==quality["prompt_count"]==2
-        assert sum(quality["selection_counts"])==5
-        dev.write_text("X369PARALLEL2 2048 384 3\n"+"\n".join(row(x) for x in ([0,2,2047],[0,1,0],[2047,0]))+"\n")
+        assert quality["candidate_completed"]==quality["prompt_count"]==3
+        assert sum(quality["selection_counts"])==7
+        dev.write_text("X369PARALLEL2 2048 384 4\n"+"\n".join(row(x) for x in ([0,2,2047],[0,1,0],[2047,0],[2,0,2047]))+"\n")
         _,changed,joint_changed=call("parallel-quality",repeats,dev,identity,model_path,*limits)
         assert changed["samples"]==quality["samples"]
         assert joint["train_exact"]>=joint["train_majority_exact"]
         assert joint["train_native_exact"]==fast["exact"]
         assert joint["development_invalid"]==0 and joint["reset_domain_admissible"]
-        assert joint["development_tokens"]==5
+        assert joint["development_tokens"]==7 and joint["development_native_exact"]==base["exact"]
+        assert joint["unseen_context_tokens"]==2
+        assert joint["maximum_reset_output"]<2048 and joint["maximum_two_token_output"]<2048
         assert joint_changed["classes"]==joint["classes"] and joint_changed["samples"]==joint["samples"]
         assert changed["train_candidate_exact"]==quality["train_candidate_exact"]
         # Ordinary source projection remains the correctness reference.

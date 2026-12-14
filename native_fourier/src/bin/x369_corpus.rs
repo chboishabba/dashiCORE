@@ -3,7 +3,7 @@
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank,Solution};
-use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES,reset_admissible,reset_predict};
+use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES,reset_admissible,reset_predict,reset_output_max};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
@@ -529,9 +529,22 @@ fn joint_quality(train:&ParallelCorpus,eval:&ParallelCorpus,prefix:&Corpus,devel
     // Independent actual original TaskModel forward on BOTH partitions.
     let (train_metrics,_,_)=batch_replay_cached(train,bank.windows(),chart,a,&m)?;
     let (dev_metrics,_,_)=batch_replay_cached(eval,eval.rows.len(),chart,a,&m)?;
+    let dev_hist=batch_prefix(eval,eval.rows.len())?;
     if train_metrics.exact!=hits||train_metrics.trit_loss!=loss||train_metrics.invalid!=0||
-        dev_metrics.exact!=joint_hits(&dev,&candidate)||dev_metrics.invalid!=0{
+        dev_metrics.exact!=joint_hits(&dev,&candidate)||dev_metrics.trit_loss!=joint_loss(&dev_hist,&candidate)||
+        dev_metrics.invalid!=0{
         return fail("joint candidate original forward mismatch");
+    }
+    let seen=rows.iter().map(|&(p,x,_,_)|(p,x)).collect::<BTreeSet<_>>();
+    let mut unseen_tokens=0u64;let mut unseen_native=0u64;let mut unseen_joint=0u64;
+    let mut dev_native=0u64;
+    for &(p,x,y,n) in &dev{
+        let base=(reset_predict(&native_classes,p,x)==y) as u64*u64::from(n);
+        dev_native+=base;
+        if !seen.contains(&(p,x)){
+            unseen_tokens+=u64::from(n);unseen_native+=base;
+            unseen_joint+=(reset_predict(&candidate,p,x)==y) as u64*u64::from(n);
+        }
     }
     let reset=a.reset_history()?;let mut seeds=BTreeSet::new();let mut samples=Vec::new();
     let mut repeated=0usize;let mut unique_sum=0usize;
@@ -549,9 +562,11 @@ fn joint_quality(train:&ParallelCorpus,eval:&ParallelCorpus,prefix:&Corpus,devel
         repeated+=cycle as usize;unique_sum+=out.iter().copied().collect::<BTreeSet<_>>().len();
         if samples.len()<8{samples.push(format!("{{\"prompt\":{},\"tokens\":{:?},\"repeated_state\":{}}}",seed,out,cycle));}
     }
-    println!("{{\"schema\":\"x369.joint-quality.v1\",\"train_tokens\":{},\"train_native_exact\":{},\"train_majority_exact\":{},\"train_exact\":{},\"train_trit_loss\":{},\"development_tokens\":{},\"development_exact\":{},\"development_trit_loss\":{},\"development_invalid\":0,\"classes\":{:?},\"native_classes\":{:?},\"reset_domain_admissible\":true,\"global_optimum_claimed\":false,\"prompt_count\":{},\"horizon\":32,\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+    println!("{{\"schema\":\"x369.joint-quality.v1\",\"train_tokens\":{},\"train_native_exact\":{},\"train_majority_exact\":{},\"train_exact\":{},\"train_trit_loss\":{},\"development_tokens\":{},\"development_native_exact\":{},\"development_exact\":{},\"development_trit_loss\":{},\"development_invalid\":0,\"unseen_context_tokens\":{},\"unseen_context_native_exact\":{},\"unseen_context_exact\":{},\"maximum_reset_output\":{},\"maximum_two_token_output\":{},\"classes\":{:?},\"native_classes\":{:?},\"reset_domain_admissible\":true,\"global_optimum_claimed\":false,\"prompt_count\":{},\"horizon\":32,\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
         train_metrics.tokens,joint_hits(&rows,&native_classes),majority_hits,hits,loss,dev_metrics.tokens,
-        dev_metrics.exact,dev_metrics.trit_loss,candidate,native_classes,seeds.len(),repeated,unique_sum,samples.join(","));
+        dev_native,dev_metrics.exact,dev_metrics.trit_loss,unseen_tokens,unseen_native,unseen_joint,
+        reset_output_max(h.vocab,&candidate,false)?,reset_output_max(h.vocab,&candidate,true)?,
+        candidate,native_classes,seeds.len(),repeated,unique_sum,samples.join(","));
     Ok(())
 }
 // The actual ablated V2 source is a bounded exact histogram of the
