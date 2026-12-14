@@ -186,6 +186,23 @@ def main(binary,artifact_dir):
         assert projected_changed["samples"]==projected["samples"]
         assert projected_changed["selected_current_fibres"]==projected["selected_current_fibres"]
         assert projected["internal_validation_selected_exact"]>=projected["internal_validation_backoff_exact"]
+        # A genuinely unseen previous-token fibre with a planted
+        # cross-digit categorical relationship. Selection sees only
+        # internal training groups; the external contexts never fit it.
+        planted=d/"planted.tokens";external=d/"planted-dev.tokens"
+        label=lambda p:p%3+3*(p//9%3)
+        planted.write_text("X369PARALLEL2 2048 384 324\n"+"\n".join(
+            row([p,1000,label(p)]) for p in range(81) for _ in range(4))+"\n")
+        external.write_text("X369PARALLEL2 2048 384 162\n"+"\n".join(
+            row([p,1000,label(p)]) for p in range(81,243))+"\n")
+        packet=call("parallel-credit-plan",planted,324)[0]
+        planted_table=d/"planted.u32";planted_table.write_bytes(quotient(packet).tobytes())
+        z0=call("parallel-credit-commit",planted,identity,324,planted_table,d/"planted-model",*limits)[0]
+        _,_,_,p0=call("parallel-quality",planted,external,identity,d/"planted-model"/z0["checkpoint"],*limits)
+        assert p0["tokens"]==p0["unseen_context_tokens"]==324
+        assert p0["selected_current_fibres"]==1 and p0["refined_predictions"]==162
+        assert p0["exact"]==324 and p0["backoff_exact"]==180
+        assert p0["internal_validation_selected_exact"]==56 and p0["internal_validation_backoff_exact"]==4
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
