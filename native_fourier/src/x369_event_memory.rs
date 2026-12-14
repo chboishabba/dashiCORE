@@ -146,7 +146,7 @@ impl EventCredit{
     }
     pub fn learn_device_local(&mut self,delta:Self,prior:&EventModel,b:Budget,raw:&[u8])
         ->Result<EventModel,&'static str>{
-        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>65_535{return Err("local device discovery table extent");}
+        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS{return Err("local device discovery table extent");}
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
         let out=self.extend_local_with(&delta,prior,b,&mut DiscoveryCredit::replay(&rows))?.0;
@@ -158,7 +158,7 @@ impl EventCredit{
         device.json(self.vocab)
     }
     pub fn learn_device_discovery(&self,b:Budget,raw:&[u8])->Result<EventModel,&'static str>{
-        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>65_535{return Err("device discovery table extent");}
+        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS{return Err("device discovery table extent");}
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
         self.learn_with(b,&mut DiscoveryCredit::replay(&rows))

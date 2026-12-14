@@ -11,6 +11,7 @@ use std::{collections::HashMap,fs,io::{Read,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ARCH:&str="radix-local-v1";
+const DISCOVERY_TABLE_BYTES:usize=12*dashi_native_fourier::x369_history::MAX_DISCOVERY_SCORE_ROWS;
 fn fail<T>(e:&'static str)->R<T>{Err(e.into())}
 fn read(path:&Path,max:usize)->R<String>{
     let mut s=String::new();
@@ -1167,7 +1168,7 @@ fn run()->R<()>{
             let train=load(&args[1])?;let dev=load(&args[2])?;let id=&args[3];let path=Path::new(&args[5]);
             let b=budget(&args[6..9])?;
             if !identity(id){return fail("history discovery identity");}
-            let mut raw=Vec::new();fs::File::open(&args[4])?.take(65_535*12+1).read_to_end(&mut raw)?;
+            let mut raw=Vec::new();fs::File::open(&args[4])?.take((DISCOVERY_TABLE_BYTES+1) as u64).read_to_end(&mut raw)?;
             let credit=EventCredit::from_source(&train)?;
             let m=credit.learn_device_discovery(b,&raw)?;
             let snapshot=m.snapshot(id)?;let reopened=EventModel::restore(&snapshot,id,b)?;
@@ -1199,7 +1200,7 @@ fn run()->R<()>{
             let dev=parse(&bytes(&args[3],64<<20)?)?;let id=&args[5];let path=Path::new(&args[7]);
             let b=budget(&args[8..11])?;
             if !identity(id){return fail("weighted device continuation identity");}
-            let m=credit.learn_device_discovery(b,&bytes(&args[6],65_535*12)?)?;
+            let m=credit.learn_device_discovery(b,&bytes(&args[6],DISCOVERY_TABLE_BYTES)?)?;
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("weighted device continuation parity");}
             for (p,bytes) in [(path.to_path_buf(),raw.into_bytes()),(path.with_extension("credit"),credit.snapshot(id)?)]{
@@ -1231,7 +1232,7 @@ fn run()->R<()>{
             }
             let dev=parse(&bytes(&args[4],64<<20)?)?;let id=&args[6];let path=Path::new(&args[8]);
             if !identity(id){return fail("local device continuation identity");}
-            let m=credit.learn_device_local(delta,&prior,b,&bytes(&args[7],65_535*12)?)?;
+            let m=credit.learn_device_local(delta,&prior,b,&bytes(&args[7],DISCOVERY_TABLE_BYTES)?)?;
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("local device continuation parity");}
             for (p,bytes) in [(path.to_path_buf(),raw.into_bytes()),(path.with_extension("credit"),credit.snapshot(id)?)]{

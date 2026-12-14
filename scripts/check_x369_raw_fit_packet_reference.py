@@ -106,6 +106,23 @@ def validator_check(path):
             continue
         raise AssertionError('invalid raw fit packet admitted')
     print(f'raw validator positive=1; negative={len(invalid)}; PASS')
+    # All new envelope paths consume the exact same preflight-bound validator.
+    pages=dict(schema='x369.history-discovery-pages.v1',pages=[deepcopy(p),deepcopy(p)])
+    returned,extent=mod.history_discovery_pages(pages)
+    assert returned==pages['pages'] and extent==dict(candidate_count=4,weighted_rows=4,discovery_pages=2)
+    assert mod.history_discovery_pages(p)[1]==dict(candidate_count=2,weighted_rows=2,discovery_pages=1)
+    refused=[]
+    for value in ([],[p],[p]*65,[p,{'schema':'x369.history-discovery.v1'}]):
+        refused.append(dict(schema=pages['schema'],pages=value))
+    q=deepcopy(pages);q['pages'][1]['requests'][0][0]=1;refused.append(q)
+    q=deepcopy(pages);q['pages'][1]=dict(schema=p['schema'],vocab=3,digits=1,
+        rows=[[0,1,2,0,1,1]],requests=[[0,1,0,0,1,NIL,NIL]]);refused.append(q)
+    q=deepcopy(pages);q['extra']=1;refused.append(q)
+    for q in refused:
+        try:mod.history_discovery_pages(q)
+        except ValueError:continue
+        raise AssertionError('invalid discovery page envelope admitted')
+    print(f'discovery envelope positive=2; negative={len(refused)}; PASS')
 
 
 if __name__=='__main__':
