@@ -271,18 +271,19 @@ def _validate_history_decision_page(p):
     for r in rows:
         _ints(r,6)
         i,k,y,ordinal,tag,n=r
-        if i>=prior or n!=1 or tag not in (0,10,11,12,13):
+        if i>=prior or n!=1 or tag not in (0,10,11,12,13,14):
             raise ValueError("history decision original score reference")
         if tag==0 and r[1:]!=[0,0,0,0,1]:
             raise ValueError("history signed decision metadata")
         if tag and (y>=vocab or (tag in (10,11) and (k!=0 or ordinal!=0)) or
-            (tag in (12,13) and not 1<=ordinal<=6*(1+d)+d*d)):
+            (tag in (12,13) and not 1<=ordinal<=6*(1+d)+d*d) or
+            (tag==14 and (ordinal!=0 or k>=3))):
             raise ValueError("history geometry decision metadata")
     visits=0;spans=[]
     for q in requests:
         start,count,kind,digit,*leaves=_ints(q,7)
         if (not start<len(rows) or not 1<=count<=min(65535,len(rows)-start) or
-            kind not in (5,6,8,9) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
+            kind not in (5,6,8,9,10) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
             raise ValueError("history decision request")
         subset=rows[start:start+count]
         ids=[r[0] for r in subset]
@@ -305,6 +306,10 @@ def _validate_history_decision_page(p):
                 cursor+=1
                 if cursor<len(groups) and groups[cursor][0]==(ordinal,13):cursor+=1
             if cursor!=len(groups):raise ValueError("history geometry extra feature")
+        elif kind==10:
+            cells=[(r[1],r[2]) for r in subset]
+            if any(r[4]!=14 for r in subset) or any(a>=b for a,b in zip(cells,cells[1:])):
+                raise ValueError("history event mode metadata")
         elif any(r[4] for r in subset):
             raise ValueError("history signed decision metadata")
         visits+=count;spans.append((start,start+count))
@@ -435,6 +440,9 @@ def history_discovery_pages(plan):
                 elif tag in (10,11):
                     if q[2]!=3 or q[3]!=0 or q[4]!=y:
                         raise ValueError("history geometry parent reference")
+                elif tag==14:
+                    if q[2]!=4 or q[3]&3!=1 or (q[3]>>2)&15>=3 or q[4]!=k or q[5]!=y:
+                        raise ValueError("history event mode reference")
                 else:
                     j=ordinal-1
                     if j<6*(1+p["digits"]):
@@ -445,6 +453,9 @@ def history_discovery_pages(plan):
                         code=2|(a<<2)|(b<<6)
                     if q[2]!=4 or q[3]!=code or q[4]!=k or q[5]!=y:
                         raise ValueError("history geometry cell reference")
+            for start,count,kind,*_ in p["requests"]:
+                if kind==10 and len({ordinary[r[0]][3] for r in p["rows"][start:start+count]})!=1:
+                    raise ValueError("mixed event feature mode")
             decision_rows+=len(p["requests"])
         else:
             if decision_rows:raise ValueError("ordinary score after nonlinear decisions")

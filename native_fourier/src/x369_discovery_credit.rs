@@ -132,6 +132,11 @@ impl<'a> DiscoveryCredit<'a>{
         let actual=self.decision_with_rows(9,rows,expected)?;
         Ok(actual[0].checked_sub(1).map(|i|i as usize))
     }
+    pub(super) fn event_modes(&mut self,rows:&[[u32;6]],expected:[Option<u32>;3])
+        ->Result<[Option<u32>;3],&'static str>{
+        let v=self.decision_with_rows(10,rows,expected.map(|x|x.unwrap_or(MISSING)))?;
+        Ok(v.map(|x|if x==MISSING{None}else{Some(x)}))
+    }
     // Strict positive net, original enumeration order wins ties.
     pub(super) fn signed_winner(&mut self,candidates:&[(usize,Signed)])->Result<Option<usize>,&'static str>{
         let mut best=0u32;let mut net=0u32;

@@ -91,6 +91,22 @@ void geometry(uint q,uint start,uint count){
  }
  scores[3u*q]=winner;scores[3u*q+1u]=bestHits;scores[3u*q+2u]=bestGain;
 }
+// Fit the three original event leaves directly from their histogram
+// counts. Missing (bin 3) is deliberately not an event proposal.
+void event_modes(uint q,uint start,uint count){
+ uint best[3]=uint[3](NIL,NIL,NIL);
+ uint hits[3]=uint[3](0u,0u,0u);
+ uint mass[3]=uint[3](0u,0u,0u);
+ bool bad=false;
+ for(uint i=start;i<start+count;i++){
+  uint k=meta(i,1u),n=hist_count(i);
+  if(k>=3u){bad=true;break;}
+  if(!add_mass(mass[k],n)){bad=true;break;}
+  if(n>hits[k]){hits[k]=n;best[k]=meta(i,2u);}
+ }
+ for(uint k=0u;k<3u;k++)
+  scores[3u*q+k]=bad?0xfffffffeu:(mass[k]>=2u?best[k]:NIL);
+}
 void decide(uint q,uint start,uint count,uint kind){
  uint winner=0u,net=0u,g=0u,l=0u,n=0u,pos=0u,neg=0u;
  bool bad=false;
@@ -117,6 +133,7 @@ void main(){
  uint at=6u*p.rows+7u*q;
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
  if(bank==9u){if(lane==0u)geometry(q,start,count);return;}
+ if(bank==10u){if(lane==0u)event_modes(q,start,count);return;}
  if(bank==5u||bank==6u||bank==8u){if(lane==0u)decide(q,start,count,bank);return;}
  uint g=0u,l=0u,n=0u;
  for(uint i=lane;i<count;i+=64u){

@@ -248,7 +248,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
         for bank in 0..BANKS{for digit in 0..d{
             let z=ReadFeature{bank,digit};
             if z==f{continue;}
-            let l=leaves(&fitted_event_table(&fit,z,fit_span,device)?);
+            let l=fitted_event_leaves(&fit,z,fit_span,device)?;
             let mut signed=Signed::default();
             for &(r,suffix) in &discover{
                 let parent=root[i as usize].unwrap_or(suffix);
@@ -287,11 +287,15 @@ fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
 fn event_fit_span(rows:&[&EventObs],device:&mut DiscoveryCredit<'_>)->Result<(usize,usize),&'static str>{
     device.begin_fit(rows.iter().map(|r|([r.state.bank[0],r.state.bank[1],r.state.bank[2],MISSING,MISSING,MISSING],r.y,r.n)))
 }
-fn fitted_event_table(rows:&[&EventObs],f:ReadFeature,span:(usize,usize),device:&mut DiscoveryCredit<'_>)->Result<[Counts;3],&'static str>{
+fn fitted_event_leaves(rows:&[&EventObs],f:ReadFeature,span:(usize,usize),device:&mut DiscoveryCredit<'_>)->Result<[Option<u32>;3],&'static str>{
     let expected=table(rows,f,false);
     let bins=expected.into_iter().enumerate().filter(|(_,c)|!c.is_empty()).map(|(k,c)|(k as u32,c)).collect();
+    let start=device.score_index();
     let mut got=device.raw_histogram(span,1|((f.bank as u32)<<2)|((f.digit as u32)<<6),bins)?;
-    Ok(std::array::from_fn(|i|got.remove(&(i as u32)).unwrap_or_default()))
+    let mut refs=Vec::new();
+    if device.active(){histogram_refs(&mut refs,start,&got,0,14);}
+    let counts=std::array::from_fn(|i|got.remove(&(i as u32)).unwrap_or_default());
+    device.event_modes(&refs,leaves(&counts))
 }
 fn leaves(c:&[Counts;3])->[Option<u32>;3]{
     std::array::from_fn(|i|if c[i].values().sum::<u64>()>=2{mode(&c[i]).map(|v|v.0)}else{None})
@@ -501,7 +505,7 @@ impl EventModel{
             let fit_span=event_fit_span(&fit,device)?;
             let mut candidates=Vec::new();
             for bank in 0..BANKS{for digit in 0..d{
-                let f=ReadFeature{bank,digit};let l=leaves(&fitted_event_table(&fit,f,fit_span,device)?);
+                let f=ReadFeature{bank,digit};let l=fitted_event_leaves(&fit,f,fit_span,device)?;
                 let mut signed=Signed::default();
                 for &(r,y0) in &discovery{signed.add_weight(y0,select(f,&l,r.state,y0),r.y,r.n);}
                 let index=device.score_index();
