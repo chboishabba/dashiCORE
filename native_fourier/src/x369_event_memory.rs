@@ -49,9 +49,25 @@ fn leaves(c:&[Counts;3])->[Option<u32>;3]{
 fn select(f:ReadFeature,l:&[Option<u32>;3],s:EventState,base:u32)->u32{
     l.get(s.digit(f.bank,f.digit) as usize).copied().flatten().unwrap_or(base)
 }
+fn role(g:u32)->usize{match g%5{0=>0,1=>1,_=>2}}
+#[derive(Default)]
+struct Confirmation{
+    asset_counts:[usize;3],tokens:u64,discovered_fibres:usize,proposed_leaves:usize,
+    accepted_leaves:usize,gain:u64,loss:u64,
+}
+fn confirm_leaf(groups:&BTreeMap<u32,Signed>)->(bool,Signed){
+    let mut total=Signed::default();let mut positive=0usize;let mut negative=0usize;
+    for v in groups.values(){
+        total.gain+=v.gain;total.loss+=v.loss;total.disagreements+=v.disagreements;
+        positive+=(v.gain>v.loss) as usize;negative+=(v.loss>v.gain) as usize;
+    }
+    // Fixed conservative group-support guard, not a statistical CI.
+    (total.admits()&&positive>=2&&positive>negative,total)
+}
 pub struct EventModel{
     model:Model,rules:BTreeMap<Key,Rule>,live:[bool;BANKS],
     gate_tokens:u64,gate_gain:u64,gate_loss:u64,work:usize,
+    confirmed:Option<Confirmation>,
 }
 impl EventModel{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
@@ -92,7 +108,77 @@ impl EventModel{
         drop(base);drop(shadow);drop(obs);
         let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("event refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("event final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None})
+    }
+    /// Three disjoint training asset roles: fit, discovery, confirmation.
+    /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
+    /// confirmation outcomes. Fall back to the stronger suffix control.
+    pub fn learn_confirmed(s:&Source,b:Budget)->Result<Self,&'static str>{
+        let obs=event_observations(s)?;
+        let mut d=1usize;while 3u32.pow(d as u32)<s.vocab{d+=1;}
+        if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
+        if obs.len().saturating_mul(12)>b.cells{return Err("confirmed event cells");}
+        let feature_work=obs.len().checked_mul(BANKS*d*4+24).ok_or("confirmed event work")?;
+        let fit_source=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|role(*g)==2).cloned().collect()};
+        let asset_counts:[usize;3]=std::array::from_fn(|i|s.rows.iter().filter(|(g,_)|role(*g)==i)
+            .map(|(g,_)|*g).collect::<BTreeSet<_>>().len());
+        if asset_counts.iter().any(|&n|n<2){return Err("confirmed event needs three disjoint asset roles");}
+        let base=Model::learn(&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b})?;
+        let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
+        for r in &obs{groups.entry(r.state.h.key()).or_default().push(r);}
+        let mut rules=BTreeMap::new();let mut live=[false;BANKS];
+        let mut gate_tokens=0u64;let mut gate_gain=0u64;let mut gate_loss=0u64;
+        let mut audit=Confirmation{asset_counts,..Confirmation::default()};
+        for (key,rs) in groups{
+            let fit=rs.iter().copied().filter(|r|role(r.g)==2).collect::<Vec<_>>();
+            let discovery=rs.iter().copied().filter(|r|role(r.g)==0)
+                .map(|r|(r,base.suffix(r.state.h))).collect::<Vec<_>>();
+            let confirm=rs.iter().copied().filter(|r|role(r.g)==1)
+                .map(|r|(r,base.suffix(r.state.h))).collect::<Vec<_>>();
+            if key.0==MISSING||fit.len()<16||discovery.len()<8||confirm.len()<8||
+                fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
+            gate_tokens+=discovery.len() as u64;audit.tokens+=confirm.len() as u64;
+            let mut best=None;let mut best_net=0i64;
+            for bank in 0..BANKS{for digit in 0..d{
+                let f=ReadFeature{bank,digit};let l=leaves(&table(&fit,f,false));
+                let mut signed=Signed::default();
+                for &(r,y0) in &discovery{signed.add(y0,select(f,&l,r.state,y0),r.y);}
+                let net=signed.gain as i64-signed.loss as i64;
+                if signed.admits()&&net>best_net{best=Some((f,l,signed));best_net=net;}
+            }}
+            if let Some((f,mut l,signed))=best{
+                audit.discovered_fibres+=1;gate_gain+=signed.gain;gate_loss+=signed.loss;
+                // The confirmation partition never proposes another
+                // feature or target. It only accepts/refuses frozen leaves.
+                for i in 0..3{
+                    let Some(y)=l[i] else{continue;};audit.proposed_leaves+=1;
+                    let mut evidence=BTreeMap::<u32,Signed>::new();
+                    for &(r,y0) in &confirm{
+                        if r.state.digit(f.bank,f.digit)==i as u32{
+                            evidence.entry(r.g).or_default().add(y0,y,r.y);
+                        }
+                    }
+                    let (ok,credit)=confirm_leaf(&evidence);
+                    if ok{
+                        audit.accepted_leaves+=1;audit.gain+=credit.gain;audit.loss+=credit.loss;
+                    }else{l[i]=None;}
+                }
+                if l.iter().any(Option::is_some){
+                    live[f.bank]=true;rules.insert(key,Rule{feature:f,leaves:l});
+                }
+            }
+        }
+        let spent=feature_work.checked_add(base.work).ok_or("confirmed event total work")?;
+        drop(base);drop(fit_source);drop(obs);
+        // The fallback may improve/change when fitted on all train.
+        // Frozen event leaves are not recalculated. Independent dev
+        // is still needed for transfer of the signed confirmation.
+        let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b})?;
+        let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit)})
+    }
+    fn fallback(&self,h:History)->u32{
+        if self.confirmed.is_some(){self.model.suffix(h)}else{self.model.predict(h).0}
     }
     // Exact consumer-relative quotient: the full eight-token history
     // plus only the event digits actually read by acquired rules.
@@ -102,7 +188,7 @@ impl EventModel{
         (s.h,used.iter().map(|&(bank,digit)|s.digit(bank,digit)).collect())
     }
     fn reference(&self,s:EventState)->u32{
-        let base=self.model.predict(s.h).0;
+        let base=self.fallback(s.h);
         self.rules.get(&s.h.key()).map_or(base,|r|select(r.feature,&r.leaves,s,base))
     }
     pub fn report(&self,s:&Source)->Result<String,&'static str>{
@@ -137,16 +223,20 @@ impl EventModel{
         let mut baseline_repeat8=0usize;let mut baseline_unique128=0usize;
         let used=self.rules.values().map(|r|(r.feature.bank,r.feature.digit)).collect::<BTreeSet<_>>();
         let mut physical_repeat128=0usize;
+        let mut suffix_repeat128=0usize;let mut suffix_unique128=0usize;let mut suffix_repeat8=0usize;
         for (_,row) in s.rows.iter().take(64){
             let mut live=EventSession::new(self)?;let mut r=EventState::empty();
             let n=row.len().saturating_sub(1).min(4);let prompt=&row[..n];
             let mut y=0;for &x in prompt{r.advance(x);y=live.step(x)?;live.verify(r)?;}
             let mut base=r.h;let mut base_seen=BTreeSet::new();let mut base_repeat=false;let mut base_out=Vec::new();
+            let mut suffix_state=r.h;let mut suffix_seen=BTreeSet::new();let mut suffix_repeat=false;let mut suffix_out=Vec::new();
             let mut seen=BTreeSet::new();let mut physical=BTreeSet::new();let mut windows=BTreeSet::new();
             let mut repeat=false;let mut physical_repeat=false;let mut early=false;let mut out=Vec::new();
             for i in 0..128{
                 if !base_seen.insert(base){base_repeat=true;}
                 let base_y=self.model.predict(base).0;base_out.push(base_y);base.advance(base_y);
+                if !suffix_seen.insert(suffix_state){suffix_repeat=true;}
+                let suffix_y=self.model.suffix(suffix_state);suffix_out.push(suffix_y);suffix_state.advance(suffix_y);
                 if !physical.insert(live.state.as_words().to_vec()){physical_repeat=true;}
                 // The quotient itself is closed under advance, since
                 // every retained event digit either persists or is
@@ -164,16 +254,23 @@ impl EventModel{
             let mut base_windows=BTreeSet::new();
             baseline_repeat8+=base_out.windows(8).any(|w|!base_windows.insert(w.to_vec())) as usize;
             baseline_unique128+=base_out.iter().copied().collect::<BTreeSet<_>>().len();
+            suffix_repeat128+=suffix_repeat as usize;
+            suffix_unique128+=suffix_out.iter().copied().collect::<BTreeSet<_>>().len();
+            let mut sw=BTreeSet::new();suffix_repeat8+=suffix_out.windows(8).any(|w|!sw.insert(w.to_vec())) as usize;
             cycle32+=early as usize;cycle128+=repeat as usize;physical_repeat128+=physical_repeat as usize;
             unique32+=out[..32].iter().copied().collect::<BTreeSet<_>>().len();
             unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],early));}
         }
-        Ok(format!("{{\"schema\":\"x369.history-event-quality.v1\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"consumer_event_digits\":{},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"physical_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
-            tokens,exact,geometry,suffix,backoff,signed.gain,signed.loss,relative_suffix.gain,relative_suffix.loss,
+        let extra=if let Some(a)=&self.confirmed{
+            format!(",\"confirmation_asset_counts\":{:?},\"confirmation_tokens\":{},\"discovered_fibres\":{},\"proposed_leaves\":{},\"confirmed_leaves\":{},\"confirmation_gain\":{},\"confirmation_loss\":{}",a.asset_counts,a.tokens,a.discovered_fibres,a.proposed_leaves,a.accepted_leaves,a.gain,a.loss)
+        }else{String::new()};
+        let schema=if self.confirmed.is_some(){"x369.history-event-confirmed-quality.v1"}else{"x369.history-event-quality.v1"};
+        Ok(format!("{{\"schema\":\"{}\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"consumer_event_digits\":{},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"physical_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"suffix_repeated_state_prompts_128\":{},\"suffix_repeated_output_8gram_prompts_128\":{},\"suffix_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]{}}}",
+            schema,tokens,exact,geometry,suffix,backoff,signed.gain,signed.loss,relative_suffix.gain,relative_suffix.loss,
             old_context_tokens,old_context_exact,old_context_geometry,self.rules.len(),self.live,used.len(),
             self.gate_tokens,self.gate_gain,self.gate_loss,self.work,tokens,reopen,s.rows.len().min(64),
-            cycle32,cycle128,baseline_repeat128,physical_repeat128,repeat8,baseline_repeat8,baseline_unique128,unique32,unique128,samples.join(",")))
+            cycle32,cycle128,baseline_repeat128,physical_repeat128,repeat8,baseline_repeat8,baseline_unique128,suffix_repeat128,suffix_repeat8,suffix_unique128,unique32,unique128,samples.join(","),extra))
     }
 }
 struct EventSession<'a>{
@@ -241,6 +338,9 @@ impl<'a> EventSession<'a>{
     }
     fn port(&self,h:History)->Result<Port,&'static str>{
         let mut f=self.native.program(h)?;
+        if self.model.confirmed.is_some(){
+            f.output=push(&mut f.gates,Gate::Literal(self.native.token_field(self.model.fallback(h))?));
+        }
         if let Some(rule)=self.model.rules.get(&h.key()){
             // Inline the actual T program into F with input order
             // swapped: the selected memory is the post-input memory.
@@ -288,6 +388,17 @@ impl<'a> EventSession<'a>{
 mod tests{
     use super::*;
     #[test]
+    fn x369_event_confirmation_refuses_single_group_and_ties(){
+        let mut e=BTreeMap::new();
+        e.insert(1,Signed{gain:100,loss:0,disagreements:100});
+        assert!(!confirm_leaf(&e).0);
+        e.insert(6,Signed{gain:4,loss:0,disagreements:4});
+        assert!(confirm_leaf(&e).0);
+        e.insert(11,Signed{gain:0,loss:104,disagreements:104});
+        assert!(!confirm_leaf(&e).0);
+        assert_eq!(role(0),0);assert_eq!(role(1),1);assert_eq!(role(2),2);
+    }
+    #[test]
     fn x369_event_memory_older_than_eight(){
         let mut s=Source{vocab:81,rows:Vec::new()};
         // The final eight inputs are identical for all three labels.
@@ -324,5 +435,11 @@ mod tests{
         }
         let report=m.report(&s).unwrap();
         assert!(report.contains("\"packed_ft_parity_tokens\":2160"));
+        let confirmed=EventModel::learn_confirmed(&s,b).unwrap();
+        // For this fixture the exact suffix control can be as strong as
+        // the geometry on some leaves; do not force any unearned gain.
+        let a=confirmed.confirmed.as_ref().unwrap();
+        assert_eq!(a.asset_counts,[4,4,12]);assert!(a.gain>=a.loss);
+        assert!(confirmed.report(&s).unwrap().contains("\"packed_ft_parity_tokens\":2160"));
     }
 }
