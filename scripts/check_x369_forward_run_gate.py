@@ -45,6 +45,7 @@ def main():
               ROOT/"scripts/check_x369_device_repair_reference.py",
               ROOT/"tests/test_x369_packed_queue_policy.py",
               ROOT/"tests/test_x369_resident_fence_policy.py",
+              ROOT/"tests/test_x369_integer_spirv.py",
               ROOT/"gpu_dashi_x369_packet.py",ROOT/"gpu_dashi_x369_resident.py",
               ROOT/"gpu_dashi_fourier_resident.py",ROOT/"gpu_dashi_shader_build.py",
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
@@ -104,6 +105,7 @@ def main():
     step("device-repair-reference",[sys.executable,ROOT/"scripts/check_x369_device_repair_reference.py"])
     step("packed-queue-policy",[sys.executable,"-m","unittest","discover","-s",ROOT/"tests","-p","test_x369_packed_queue_policy.py"])
     step("resident-fence-policy",[sys.executable,"-m","unittest","discover","-s",ROOT/"tests","-p","test_x369_resident_fence_policy.py"])
+    step("x369-integer-carrier-policy",[sys.executable,"-m","unittest","discover","-s",ROOT/"tests","-p","test_x369_integer_spirv.py"])
     step("block-section-functional",[sys.executable,ROOT/"scripts/check_x369_block_section.py",binary,out/"generation-control"])
     receipt["corpus_binary_sha256"]=digest(binary)
     receipt["parallel_corpus_functional"]=True  # native functional check includes frame intervention
@@ -178,7 +180,7 @@ def main():
         receipt["status"]="SOURCE_CHANGED"
         save()
         return 3
-    receipt.update(status="PASS_HOST_PREFLIGHT_ONLY",spv_sha256=digest(spv))
+    receipt.update(status="PASS_HOST_PREFLIGHT_ONLY",spv_sha256=digest(spv),x369_integer_spirv=True)
     save()
     return 0
 

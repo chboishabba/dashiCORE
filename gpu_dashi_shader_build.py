@@ -4,7 +4,7 @@ Never accept an mtime-only cached module or an alternate source shadow.
 Compilation/validation are host-only. Receipt proves build identity, not
 differential acceptance or physical execution.
 """
-import hashlib,json,os,shutil,subprocess,tempfile
+import hashlib,json,os,shutil,struct,subprocess,tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -53,6 +53,27 @@ def source(kind):
     if b"#include" in raw:raise RuntimeError("untracked shader dependency")
     return raw
 
+def require_x369_integer_spirv(code):
+    """Check the exact binary, not shader naming or the precision flag.
+
+    All valid SPIR-V floating arithmetic requires a floating-point type,
+    directly or as a component type. Reject OpTypeFloat anywhere,
+    including dead or unused declarations. spirv-val is still required.
+    This does not prove the algorithm's balanced-ternary semantics.
+    """
+    if len(code)<20 or len(code)%4 or code[:4]!=b"\x03\x02\x23\x07":
+        raise ValueError("invalid SPIR-V header")
+    words=struct.unpack("<"+"I"*(len(code)//4),code)
+    i=5
+    while i<len(words):
+        count=words[i]>>16;opcode=words[i]&65535
+        if not count or i+count>len(words):
+            raise ValueError("invalid SPIR-V instruction extent")
+        if opcode==22:  # OpTypeFloat
+            raise ValueError("floating-point type in X369 native module")
+        i+=count
+    return True
+
 def build(kind,precision,cache=None):
     if precision not in (("f32","f64") if kind in FP else ("u32",)):
         raise ValueError("shader precision contract")
@@ -69,6 +90,7 @@ def build(kind,precision,cache=None):
             raise RuntimeError("shader build receipt mismatch")
         if len(code)<20 or len(code)%4 or code[:4]!=b"\x03\x02\x23\x07":
             raise RuntimeError("invalid SPIR-V header")
+        if kind.startswith("x369_ternary_"):require_x369_integer_spirv(code)
     if receipt.exists():
         code=binary.read_bytes();rec=json.loads(receipt.read_text());check(code,rec)
         # Validate the exact byte snapshot, not a mutable cache path.
