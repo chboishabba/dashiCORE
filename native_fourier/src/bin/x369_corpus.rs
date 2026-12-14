@@ -442,7 +442,8 @@ fn parallel_quality(train:&ParallelCorpus,eval:&ParallelCorpus,id:&str,path:&Pat
         }
     }
     audit(&prefix,&development,&bank,&a,b,true)?;
-    joint_quality(train,eval,&prefix,&development,&bank,&a,&chart,b)
+    joint_quality(train,eval,&prefix,&development,&bank,&a,&chart,b)?;
+    projected_quality(&prefix,&development,&a,chart.lexical_width,b)
 }
 // Weighted whole-token evidence on the original reset domain. IDs are
 // addresses; the selected model has original ternary coefficients.
@@ -455,6 +456,167 @@ fn joint_rows(c:&Corpus)->Vec<JointRow>{
         }
     }
     groups.into_iter().map(|((p,x,y),n)|(p,x,y,n)).collect()
+}
+// Consumer-indexed refinement of a previous-token fibre, with the
+// current token retained exactly. A projection is categorical, not a
+// semantic metric on numeric token IDs. Choose the projection on a
+// train-only held-context split, and refit only after selection.
+// No development labels select a feature, count or fallback.
+type TargetCounts=BTreeMap<u32,u64>;
+fn count_mode(c:&TargetCounts)->Option<u32>{
+    c.iter().max_by_key(|&(&y,&n)|(n,std::cmp::Reverse(y))).map(|(&y,_)|y)
+}
+fn count_add(c:&mut TargetCounts,y:u32,n:u32){*c.entry(y).or_default()+=u64::from(n);}
+type PairRow=(u32,u32,u32); // previous address, target address, multiplicity
+type Projection=(usize,Option<usize>);
+fn packed_address(mut x:u32,digits:usize)->u32{
+    let mut p=0u32;
+    for i in 0..digits{p|=(x%3)<<(2*i);x/=3;}
+    p
+}
+fn projection(p:u32,(i,j):Projection)->u32{
+    let a=(p>>(2*i))&3;
+    if let Some(j)=j{a+3*((p>>(2*j))&3)}else{a}
+}
+fn held_context(p:u32)->bool{
+    // Stable group assignment; every occurrence of a previous address
+    // for this exact current token goes to the same side.
+    let mut x=p.wrapping_add(0x9e3779b9);
+    x=(x^(x>>16)).wrapping_mul(0x85ebca6b);
+    x=(x^(x>>13)).wrapping_mul(0xc2b2ae35);
+    (x^(x>>16))&3==0
+}
+fn fit_projection(rows:&[PairRow],digits:usize,feature:Projection,fit_only:bool)->BTreeMap<u32,TargetCounts>{
+    let mut bins=BTreeMap::<u32,TargetCounts>::new();
+    for &(p,y,n) in rows{
+        if fit_only&&held_context(p){continue;}
+        count_add(bins.entry(projection(packed_address(p,digits),feature)).or_default(),y,n);
+    }
+    bins
+}
+fn bin_mode(bins:&BTreeMap<u32,TargetCounts>,key:u32)->Option<u32>{
+    let c=bins.get(&key)?;
+    if c.values().sum::<u64>()<2{return None;}
+    count_mode(c)
+}
+struct ProjectedReadout{
+    global:TargetCounts,
+    bigram:BTreeMap<u32,TargetCounts>,
+    exact:BTreeMap<Context,TargetCounts>,
+    refined:BTreeMap<u32,(Projection,BTreeMap<u32,TargetCounts>)>,
+    digits:usize,
+    validation_tokens:u64,
+    validation_backoff:u64,
+    validation_refined:u64,
+}
+impl ProjectedReadout{
+    fn learn(rows:&[JointRow],digits:usize,b:Budget)->R<Self>{
+        if digits==0||digits>11||rows.is_empty(){return fail("projected context domain");}
+        let features=(0..digits).flat_map(|i|std::iter::once((i,None))
+            .chain((i+1..digits).map(move |j|(i,Some(j))))).collect::<Vec<_>>();
+        let work=rows.len().checked_mul(features.len()+1).and_then(|n|n.checked_mul(4))
+            .ok_or("projected context work overflow")?;
+        if work>b.work||rows.len().saturating_mul(4)>b.cells{return fail("projected context budget");}
+        let mut m=Self{global:BTreeMap::new(),bigram:BTreeMap::new(),exact:BTreeMap::new(),
+            refined:BTreeMap::new(),digits,validation_tokens:0,validation_backoff:0,validation_refined:0};
+        let mut pairs=BTreeMap::<u32,Vec<PairRow>>::new();
+        let mut reset=BTreeMap::<u32,TargetCounts>::new();
+        for &(p,x,y,n) in rows{
+            count_add(&mut m.global,y,n);count_add(m.bigram.entry(x).or_default(),y,n);
+            count_add(m.exact.entry((p,x)).or_default(),y,n);
+            if let Some(p)=p{pairs.entry(x).or_default().push((p,y,n));}
+            else{count_add(reset.entry(x).or_default(),y,n);}
+        }
+        // Global fitting fallback excludes every validation pair,
+        // including those belonging to other current-token fibres.
+        let mut fit_global=TargetCounts::new();
+        for &(p,_,y,n) in rows{
+            if p.map_or(true,|p|!held_context(p)){count_add(&mut fit_global,y,n);}
+        }
+        let fallback=count_mode(&fit_global).ok_or("empty projected fit evidence")?;
+        let mut retained_cells=0usize;
+        for (x,rs) in pairs{
+            let mut fit=reset.remove(&x).unwrap_or_default();
+            let mut fit_groups=BTreeSet::new();let mut validation_groups=BTreeSet::new();
+            let mut val_mass=0u64;
+            for &(p,y,n) in &rs{
+                if held_context(p){validation_groups.insert(p);val_mass+=u64::from(n);}
+                else{fit_groups.insert(p);count_add(&mut fit,y,n);}
+            }
+            if fit_groups.len()<3||validation_groups.len()<2||val_mass<8{continue;}
+            let base=count_mode(&fit).unwrap_or(fallback);
+            let base_hits=rs.iter().filter(|&&(p,y,_)|held_context(p)&&y==base).map(|&(_,_,n)|u64::from(n)).sum::<u64>();
+            let mut best=None;let mut hits=base_hits;
+            for &feature in &features{
+                let bins=fit_projection(&rs,digits,feature,true);
+                let score=rs.iter().filter(|&&(p,y,_)|held_context(p)&&
+                    bin_mode(&bins,projection(packed_address(p,digits),feature)).unwrap_or(base)==y)
+                    .map(|&(_,_,n)|u64::from(n)).sum::<u64>();
+                if score>hits{hits=score;best=Some(feature);}
+            }
+            m.validation_tokens+=val_mass;m.validation_backoff+=base_hits;m.validation_refined+=hits;
+            if let Some(feature)=best{
+                let bins=fit_projection(&rs,digits,feature,false);
+                retained_cells=retained_cells.checked_add(bins.values().map(|v|v.len()).sum::<usize>())
+                    .ok_or("projected context cells overflow")?;
+                if retained_cells.saturating_add(rows.len().saturating_mul(4))>b.cells{return fail("projected retained cells budget");}
+                m.refined.insert(x,(feature,bins));
+            }
+        }
+        Ok(m)
+    }
+    fn backoff(&self,key:Context)->u32{
+        self.exact.get(&key).and_then(count_mode)
+            .or_else(||self.bigram.get(&key.1).and_then(count_mode))
+            .unwrap_or_else(||count_mode(&self.global).unwrap())
+    }
+    fn select(&self,key:Context)->(u32,bool){
+        if self.exact.contains_key(&key){return (self.backoff(key),false);}
+        if let (Some(p),Some(&(feature,ref bins)))=(key.0,self.refined.get(&key.1)){
+            if let Some(y)=bin_mode(bins,projection(packed_address(p,self.digits),feature)){return (y,true);}
+        }
+        (self.backoff(key),false)
+    }
+}
+fn projected_quality(train:&Corpus,eval:&Corpus,a:&TaskArchitecture,digits:usize,b:Budget)->R<()>{
+    let rows=joint_rows(train);let dev=joint_rows(eval);
+    let m=ProjectedReadout::learn(&rows,digits,b)?;
+    let mut tokens=0u64;let mut exact=0u64;let mut baseline=0u64;let mut used=0u64;
+    let mut unseen=0u64;let mut unseen_exact=0u64;let mut unseen_baseline=0u64;
+    let mut unseen_window_tokens=0u64;let mut unseen_window_exact=0u64;let mut unseen_window_baseline=0u64;
+    let train_windows=train.rows.iter().map(|r|r.as_slice()).collect::<BTreeSet<_>>();
+    for &(p,x,y,n) in &dev{
+        let key=(p,x);let (out,refined)=m.select(key);let base=m.backoff(key);
+        a.output_codes.encode(out)?;let n=u64::from(n);
+        tokens+=n;exact+=(out==y) as u64*n;baseline+=(base==y) as u64*n;used+=refined as u64*n;
+        if !m.exact.contains_key(&key){unseen+=n;unseen_exact+=(out==y) as u64*n;unseen_baseline+=(base==y) as u64*n;}
+    }
+    for row in &eval.rows{
+        if train_windows.contains(row.as_slice()){continue;}
+        for (i,pair) in row.windows(2).enumerate(){
+            let key=(if i==0{None}else{Some(row[i-1])},pair[0]);
+            unseen_window_tokens+=1;
+            unseen_window_exact+=(m.select(key).0==pair[1]) as u64;
+            unseen_window_baseline+=(m.backoff(key)==pair[1]) as u64;
+        }
+    }
+    let mut seeds=BTreeSet::new();let mut samples=Vec::new();let mut cycles=0usize;let mut unique=0usize;
+    for row in &eval.rows{
+        if seeds.len()==64{break;}
+        let seed=row[0];if !seeds.insert(seed){continue;}
+        let mut key=(None,seed);let mut seen=BTreeSet::new();let mut repeat=false;let mut out=Vec::new();
+        for _ in 0..32{
+            if !seen.insert(key){repeat=true;}
+            let y=m.select(key).0;a.output_codes.encode(y)?;out.push(y);key=(Some(key.1),y);
+        }
+        cycles+=repeat as usize;unique+=out.iter().copied().collect::<BTreeSet<_>>().len();
+        if samples.len()<8{samples.push(format!("{{\"prompt\":{},\"tokens\":{:?},\"repeated_state\":{}}}",seed,out,repeat));}
+    }
+    println!("{{\"schema\":\"x369.projected-quality.v1\",\"tokens\":{},\"exact\":{},\"backoff_exact\":{},\"invalid\":0,\"refined_predictions\":{},\"selected_current_fibres\":{},\"internal_validation_tokens\":{},\"internal_validation_backoff_exact\":{},\"internal_validation_selected_exact\":{},\"unseen_context_tokens\":{},\"unseen_context_exact\":{},\"unseen_context_backoff_exact\":{},\"unseen_window_tokens\":{},\"unseen_window_exact\":{},\"unseen_window_backoff_exact\":{},\"prompt_count\":{},\"horizon\":32,\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+        tokens,exact,baseline,used,m.refined.len(),m.validation_tokens,m.validation_backoff,m.validation_refined,
+        unseen,unseen_exact,unseen_baseline,unseen_window_tokens,unseen_window_exact,unseen_window_baseline,
+        seeds.len(),cycles,unique,samples.join(","));
+    Ok(())
 }
 fn joint_hits(rows:&[JointRow],classes:&[usize])->u64{
     rows.iter().map(|&(p,x,y,n)|if reset_predict(classes,p,x)==y{u64::from(n)}else{0}).sum()

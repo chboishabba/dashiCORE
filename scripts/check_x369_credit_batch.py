@@ -162,7 +162,7 @@ def main(binary,artifact_dir):
         dev=d/"quality-dev.tokens"
         dev.write_text("X369PARALLEL2 2048 384 4\n"+"\n".join(row(x) for x in ([0,2,0],[0,1,2],[2047,1024],[2,0,1]))+"\n")
         model_path=d/"repeated-model"/fast["checkpoint"]
-        audit,quality,joint=call("parallel-quality",repeats,dev,identity,model_path,*limits)
+        audit,quality,joint,projected=call("parallel-quality",repeats,dev,identity,model_path,*limits)
         base=call("parallel-eval",dev,identity,model_path,0,*limits)[0]
         assert quality["tokens"]==base["tokens"]==7 and quality["native_exact"]==base["exact"]
         assert quality["native_invalid"]==base["invalid"] and quality["candidate_invalid"]==0
@@ -170,7 +170,7 @@ def main(binary,artifact_dir):
         assert quality["candidate_completed"]==quality["prompt_count"]==3
         assert sum(quality["selection_counts"])==7
         dev.write_text("X369PARALLEL2 2048 384 4\n"+"\n".join(row(x) for x in ([0,2,2047],[0,1,0],[2047,0],[2,0,2047]))+"\n")
-        _,changed,joint_changed=call("parallel-quality",repeats,dev,identity,model_path,*limits)
+        _,changed,joint_changed,projected_changed=call("parallel-quality",repeats,dev,identity,model_path,*limits)
         assert changed["samples"]==quality["samples"]
         assert joint["train_exact"]>=joint["train_majority_exact"]
         assert joint["train_native_exact"]==fast["exact"]
@@ -180,6 +180,12 @@ def main(binary,artifact_dir):
         assert joint["maximum_reset_output"]<2048 and joint["maximum_two_token_output"]<2048
         assert joint_changed["classes"]==joint["classes"] and joint_changed["samples"]==joint["samples"]
         assert changed["train_candidate_exact"]==quality["train_candidate_exact"]
+        assert projected["tokens"]==7 and projected["invalid"]==0
+        assert projected["backoff_exact"]==audit["evaluation"]["two_token_backoff_exact"]
+        assert projected["unseen_context_tokens"]==2
+        assert projected_changed["samples"]==projected["samples"]
+        assert projected_changed["selected_current_fibres"]==projected["selected_current_fibres"]
+        assert projected["internal_validation_selected_exact"]>=projected["internal_validation_backoff_exact"]
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
