@@ -127,6 +127,31 @@ def main(binary,artifact_dir):
         for bad in ("merge\n","plan\nplan\n","plan\nfinish\n","x"*65+"\n"):
             q=subprocess.run(cmd,input=bad,capture_output=True,text=True,timeout=45)
             assert q.returncode!=0
+        # Two ranges in ONE process, with a short final range, must equal
+        # the standalone prefix, not merely each individually valid delta.
+        multi=d/"multi.tokens"
+        multi.write_text("X369PARALLEL2 2048 384 257\n"+(row([0,2,0])+"\n")*256+row([2047,1024])+"\n")
+        multi_root=d/"multi-session";multi_root.mkdir()
+        for lo,hi in ((0,256),(256,257)):
+            sub=multi_root/f"{lo:08d}-{hi:08d}";sub.mkdir()
+            packet=call("parallel-credit-range-plan",multi,lo,hi)[0]
+            (sub/"delta.u32").write_bytes(quotient(packet).tobytes())
+        q=subprocess.run([str(binary),"parallel-credit-session",str(multi),str(multi_root),"0","257","-"],
+            input="plan\nmerge\nplan\nmerge\nfinish\n",capture_output=True,text=True,check=True,timeout=45)
+        ready,p0,m0,p1,m1,finish=map(json.loads,q.stdout.splitlines())
+        assert (m0["start"],m0["end"],m1["start"],m1["end"],finish["cursor"])==(0,256,256,257,257)
+        assert (multi_root/"00000256-00000257"/"cumulative.u32").read_bytes()==quotient(call("parallel-credit-plan",multi,257)[0]).tobytes()
+
+        # Actual codebook counterexample: every supplied target is legal,
+        # yet the unique independent-digit optimum decodes to 2048 (illegal).
+        invalid=d/"invalid-optimum.tokens"
+        invalid.write_text("X369PARALLEL2 2048 384 3\n"+"".join(row([0,y])+"\n" for y in (2046,2045,2030)))
+        bad_table=d/"invalid-optimum.u32"
+        bad_table.write_bytes(quotient(call("parallel-credit-plan",invalid,3)[0]).tobytes())
+        witness=call("parallel-credit-commit",invalid,identity,3,bad_table,d/"invalid-model",*limits)[0]
+        assert (witness["tokens"],witness["trit_loss"],witness["exact"],witness["invalid"])==(3,3,0,3)
+        # Refusal is faithful model execution; do not change the readout
+        # guard to conceal a miss or promote the contextual candidate.
         cp=d/"batch"/z["checkpoint"]
         call("parallel-generation-plan",src,identity,cp,16,artifact_dir,*limits,0,2)
         shutil.copyfile(src,artifact_dir/"block-source.tokens")
