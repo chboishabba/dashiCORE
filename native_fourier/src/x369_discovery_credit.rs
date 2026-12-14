@@ -13,23 +13,23 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn native()->Self{Self{record:false,actual:None,cursor:0,visits:0,rows:Vec::new(),requests:Vec::new()}}
     pub(super) fn record()->Self{Self{record:true,..Self::native()}}
     pub(super) fn replay(actual:&'a [[u32;3]])->Self{Self{actual:Some(actual),..Self::native()}}
-    pub(super) fn begin<'b>(&mut self,rs:impl Iterator<Item=(&'b EventObs,u32)>)
+    pub(super) fn active(&self)->bool{self.record||self.actual.is_some()}
+    pub(super) fn begin_rows(&mut self,rs:impl Iterator<Item=[u32;6]>)
         ->Result<(usize,usize),&'static str>{
         if !self.record{return Ok((0,0));}
         let start=self.rows.len();
-        for (r,base) in rs{
-            if self.rows.len()>=MAX_ROWS||r.n==0||r.n>2_000_000{return Err("discovery row extent");}
-            self.rows.push([r.state.bank[0],r.state.bank[1],r.state.bank[2],base,r.y,r.n as u32]);
+        for r in rs{
+            if self.rows.len()>=MAX_ROWS||r[5]==0||r[5]>2_000_000{return Err("discovery row extent");}
+            self.rows.push(r);
         }
         Ok((start,self.rows.len()-start))
     }
-    pub(super) fn score(&mut self,span:(usize,usize),f:ReadFeature,l:&[Option<u32>;3],expected:Signed)
+    pub(super) fn request(&mut self,span:(usize,usize),tail:[u32;5],expected:Signed)
         ->Result<Signed,&'static str>{
         if self.record{
             if self.requests.len()>=MAX_REQUESTS||span.1==0{return Err("discovery request extent");}
             self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_VISITS).ok_or("discovery visit budget")?;
-            self.requests.push([span.0 as u32,span.1 as u32,f.bank as u32,f.digit as u32,
-                l[0].unwrap_or(MISSING),l[1].unwrap_or(MISSING),l[2].unwrap_or(MISSING)]);
+            self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
         }
         if let Some(actual)=self.actual{
             let row=actual.get(self.cursor).ok_or("missing device discovery score")?;
@@ -40,12 +40,33 @@ impl<'a> DiscoveryCredit<'a>{
         }
         Ok(expected)
     }
+    // One request per occupied (feature address,target) cell.
+    // Input rows contain projected ORIGINAL observations, never counts
+    // precomputed by the oracle. Output = target count, zero, bin mass.
+    pub(super) fn histogram(&mut self,rows:impl Iterator<Item=(u32,u32,u64)>,expected:Bins)
+        ->Result<Bins,&'static str>{
+        if !self.active()||expected.is_empty(){return Ok(expected);}
+        let span=self.begin_rows(rows.map(|(k,y,n)|[k,MISSING,MISSING,MISSING,y,n as u32]))?;
+        let mut result=Bins::new();
+        for (&k,counts) in &expected{
+            let mass=counts.values().sum::<u64>();
+            for (&y,&n) in counts{
+                let v=self.request(span,[3,k,y,MISSING,MISSING],Signed{gain:n,loss:0,disagreements:mass})?;
+                result.entry(k).or_default().insert(y,v.gain);
+            }
+        }
+        Ok(result)
+    }
     #[cfg(test)]
     pub(super) fn reference_table(&self)->Vec<u8>{
         let mut out=Vec::new();
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                if q[2]==3{
+                    if r[0]==q[3]{s.disagreements+=r[5] as u64;if r[4]==q[4]{s.gain+=r[5] as u64;}}
+                    continue;
+                }
                 let a=r[q[2] as usize];
                 if a==MISSING{continue;}
                 let y=q[4+(a/3u32.pow(q[3])%3) as usize];
@@ -61,7 +82,8 @@ impl<'a> DiscoveryCredit<'a>{
     }
     pub(super) fn json(&self,vocab:u32)->Result<String,&'static str>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
+        if 4*(6*self.rows.len()+7*self.requests.len())>24<<20{return Err("device learning payload bytes");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
-        Ok(format!("{{\"schema\":\"x369.history-discovery.v1\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests))
+        Ok(format!("{{\"schema\":\"x369.history-discovery.v2\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests))
     }
 }

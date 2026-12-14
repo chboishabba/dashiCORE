@@ -5,9 +5,7 @@
 use super::*;
 use std::collections::BTreeMap;
 const BANKS:usize=3;
-#[path="x369_discovery_credit.rs"]
-mod discovery_credit;
-use discovery_credit::DiscoveryCredit;
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct EventState{h:History,bank:[u32;BANKS]}
 impl EventState{
@@ -188,6 +186,14 @@ impl EventCredit{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct ReadFeature{bank:usize,digit:usize}
+impl DiscoveryCredit<'_>{
+    fn begin<'b>(&mut self,rs:impl Iterator<Item=(&'b EventObs,u32)>)->Result<(usize,usize),&'static str>{
+        self.begin_rows(rs.map(|(r,base)|[r.state.bank[0],r.state.bank[1],r.state.bank[2],base,r.y,r.n as u32]))
+    }
+    fn score(&mut self,span:(usize,usize),f:ReadFeature,l:&[Option<u32>;3],expected:Signed)->Result<Signed,&'static str>{
+        self.request(span,[f.bank as u32,f.digit as u32,l[0].unwrap_or(MISSING),l[1].unwrap_or(MISSING),l[2].unwrap_or(MISSING)],expected)
+    }
+}
 #[derive(Clone)]
 struct Rule{feature:ReadFeature,leaves:[Option<u32>;3]}
 #[derive(Clone)]
@@ -219,7 +225,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
         for bank in 0..BANKS{for digit in 0..d{
             let z=ReadFeature{bank,digit};
             if z==f{continue;}
-            let l=leaves(&table(&fit,z,false));
+            let l=leaves(&fitted_event_table(&fit,z,device)?);
             let mut signed=Signed::default();
             for &(r,suffix) in &discover{
                 let parent=root[i as usize].unwrap_or(suffix);
@@ -254,6 +260,14 @@ fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
         if digit<3{add_weight(&mut out[digit as usize],r.y,r.n);}
     }
     out
+}
+fn fitted_event_table(rows:&[&EventObs],f:ReadFeature,device:&mut DiscoveryCredit<'_>)->Result<[Counts;3],&'static str>{
+    let expected=table(rows,f,false);
+    let bins=expected.into_iter().enumerate().filter(|(_,c)|!c.is_empty()).map(|(k,c)|(k as u32,c)).collect();
+    let mut got=device.histogram(rows.iter().filter_map(|r|{
+        let k=r.state.digit(f.bank,f.digit);(k<3).then_some((k,r.y,r.n))
+    }),bins)?;
+    Ok(std::array::from_fn(|i|got.remove(&(i as u32)).unwrap_or_default()))
 }
 fn leaves(c:&[Counts;3])->[Option<u32>;3]{
     std::array::from_fn(|i|if c[i].values().sum::<u64>()>=2{mode(&c[i]).map(|v|v.0)}else{None})
@@ -392,7 +406,7 @@ impl EventModel{
             .map(|r|r.g).collect::<BTreeSet<_>>().len());
         if asset_counts.iter().any(|&n|n<2){return Err("confirmed event needs three disjoint asset roles");}
         let shadow_reuse=reuse.and_then(|(old,keys)|old.event_shadow.as_ref().map(|m|(m,keys)));
-        let base=Model::learn_observations_reuse(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse)?;
+        let base=Model::learn_observations_device(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse,device)?;
         let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
         for r in obs{groups.entry(r.state.h.key()).or_default().push(r);}
         let mut rules=BTreeMap::new();let mut live=[false;BANKS];
@@ -435,7 +449,7 @@ impl EventModel{
             let span=device.begin(discovery.iter().copied())?;
             let mut best=None;let mut best_net=0i64;
             for bank in 0..BANKS{for digit in 0..d{
-                let f=ReadFeature{bank,digit};let l=leaves(&table(&fit,f,false));
+                let f=ReadFeature{bank,digit};let l=leaves(&fitted_event_table(&fit,f,device)?);
                 let mut signed=Signed::default();
                 for &(r,y0) in &discovery{signed.add_weight(y0,select(f,&l,r.state,y0),r.y,r.n);}
                 let signed=device.score(span,f,&l,signed)?;
@@ -475,7 +489,7 @@ impl EventModel{
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
-        let model=Model::learn_observations_reuse(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse.map(|(old,keys)|(&old.model,keys)))?;
+        let model=Model::learn_observations_device(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse.map(|(old,keys)|(&old.model,keys)),device)?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
         Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit,event_shadow:Some(base),fusion_shadow:None,fibre_audit,fusion_credits:FibreCredits::new()})
     }
@@ -492,7 +506,7 @@ impl EventModel{
         reuse:Option<(&EventModel,&BTreeSet<Key>)>)->Result<Self,&'static str>{
         let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         let shadow_reuse=reuse.and_then(|(old,keys)|old.fusion_shadow.as_ref().map(|m|(m,keys,&old.fusion_credits)));
-        let (gate,_,_,_,_,_,_,spent,shadow,credits)=Fusion::acquire_gate(vocab,&ordinary,b,shadow_reuse)?;
+        let (gate,_,_,_,_,_,_,spent,shadow,credits)=Fusion::acquire_gate(vocab,&ordinary,b,shadow_reuse,device)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
         let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true,device,reuse)?;
@@ -1010,6 +1024,22 @@ mod weld_device;
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn x369_device_fitting_histogram_replay(){
+        let rows=[(MISSING,2,7u64),(0,1,4),(0,2,4),(0,1,1),(3,0,2)];
+        let mut expected=Bins::new();
+        for &(k,y,n) in &rows{add_weight(expected.entry(k).or_default(),y,n);}
+        let mut plan=DiscoveryCredit::record();
+        assert_eq!(plan.histogram(rows.into_iter(),expected.clone()).unwrap(),expected);
+        let raw=plan.reference_table();
+        let actual=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
+            u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
+        let mut replay=DiscoveryCredit::replay(&actual);
+        assert_eq!(replay.histogram(rows.into_iter(),expected.clone()).unwrap(),expected);
+        replay.finish().unwrap();
+        let mut wrong=actual;wrong[0][0]+=1;
+        assert!(DiscoveryCredit::replay(&wrong).histogram(rows.into_iter(),expected).is_err());
+    }
     #[test]
     fn x369_local_continuation_preserves_untouched_selected_fibre(){
         // Distinct original local fibres in a common lexical chart.

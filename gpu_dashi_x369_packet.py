@@ -258,7 +258,7 @@ def validate_weld_generation_packet(p):
 
 def validate_history_discovery_packet(p):
     """Bounded original weighted candidate inputs; no oracle scores."""
-    if type(p) is not dict or set(p)!={"schema","vocab","digits","rows","requests"} or p["schema"]!="x369.history-discovery.v1":
+    if type(p) is not dict or set(p)!={"schema","vocab","digits","rows","requests"} or p["schema"] not in ("x369.history-discovery.v1","x369.history-discovery.v2"):
         raise ValueError("history discovery schema")
     vocab,d=_ints([p["vocab"],p["digits"]],2)
     if not 2<=vocab<=65536 or not 1<=d<=11 or not 3**(d-1)<vocab<=3**d:
@@ -268,16 +268,27 @@ def validate_history_discovery_packet(p):
         raise ValueError("history discovery extent")
     if 4*(6*len(rows)+7*len(requests))>24<<20:
         raise ValueError("history discovery payload bytes")
-    prefix=[0]
+    prefix=[0]; fit_prefix=[0]
+    def key_ok(x):return x==nil or x<max(vocab,16)
     for row in rows:
         a,b,c,base,target,n=_ints(row,6)
-        if any(x!=nil and (x>=vocab or x%3!=i) for i,x in enumerate((a,b,c))) or base>=vocab or target>=vocab or not 1<=n<=2_000_000:
+        fit=base==nil
+        if fit:
+            if p["schema"]!="x369.history-discovery.v2" or b!=nil or c!=nil or not key_ok(a):
+                raise ValueError("history fitting original projection")
+        elif any(x!=nil and (x>=vocab or x%3!=i) for i,x in enumerate((a,b,c))) or base>=vocab:
             raise ValueError("history discovery original row")
-        prefix.append(prefix[-1]+n)
+        if target>=vocab or not 1<=n<=2_000_000:raise ValueError("history original target/mass")
+        prefix.append(prefix[-1]+n);fit_prefix.append(fit_prefix[-1]+int(fit))
     visits=0
     for row in requests:
         start,count,bank,digit,*leaves=_ints(row,7)
-        if not 0<=start<len(rows) or not 1<=count<=len(rows)-start or bank>=3 or digit>=d or any(x!=nil and x>=vocab for x in leaves):
+        if not 0<=start<len(rows) or not 1<=count<=len(rows)-start:raise ValueError("history discovery span")
+        fit_count=fit_prefix[start+count]-fit_prefix[start]
+        if bank==3:
+            if p["schema"]!="x369.history-discovery.v2" or fit_count!=count or not key_ok(digit) or leaves[0]>=vocab or leaves[1:]!=[nil,nil]:
+                raise ValueError("history fitting request")
+        elif bank>=3 or fit_count or digit>=d or any(x!=nil and x>=vocab for x in leaves):
             raise ValueError("history discovery request")
         if prefix[start+count]-prefix[start]>2_000_000:
             raise ValueError("history discovery weighted mass")

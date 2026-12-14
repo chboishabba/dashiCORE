@@ -1,6 +1,6 @@
 #version 450
 // One workgroup owns one original weighted candidate. Input contains
-// actual causal bank addresses and frozen leaf proposals, not scores.
+// actual causal bank addresses or feature projections and frozen queries, not scores.
 // No float type, atomics across candidates, or host oracle upload.
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Source { uint x[]; };
@@ -15,7 +15,12 @@ void main(){
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
  uint g=0u,l=0u,n=0u;
  for(uint i=lane;i<count;i+=64u){
-  uint j=6u*(start+i),a=x[j+bank],base=x[j+3u],target=x[j+4u],weight=x[j+5u];
+  uint j=6u*(start+i),target=x[j+4u],weight=x[j+5u];
+  if(bank==3u){
+   if(x[j]==digit){n+=weight;g+=target==x[at+4u]?weight:0u;}
+   continue;
+  }
+  uint a=x[j+bank],base=x[j+3u];
   if(a==NIL)continue;
   for(uint b=0u;b<digit;b++)a/=3u;
   uint candidate=x[at+4u+a%3u];

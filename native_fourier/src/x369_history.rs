@@ -105,10 +105,20 @@ impl Feature{
     }
 }
 type Bins=BTreeMap<u32,Counts>;
+#[path="x369_discovery_credit.rs"]
+mod discovery_credit;
+use discovery_credit::DiscoveryCredit;
 fn bins(rows:&[&Obs],feature:Feature,pack:&[u32],fit_only:bool)->Bins{
     let mut b=Bins::new();
     for r in rows{if !fit_only||!held(r.g){add_weight(b.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}}
     b
+}
+fn device_bins(rows:&[&Obs],feature:Feature,pack:&[u32],role:Option<bool>,
+    device:&mut DiscoveryCredit<'_>)->Result<Bins,&'static str>{
+    let selected=||rows.iter().copied().filter(|r|role.map_or(true,|v|held(r.g)==v));
+    let mut expected=Bins::new();
+    for r in selected(){add_weight(expected.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}
+    device.histogram(selected().map(|r|(feature.value(r.h,pack),r.y,r.n)),expected)
 }
 fn predict_bin(b:&Bins,k:u32,base:u32)->u32{
     b.get(&k).filter(|c|c.values().sum::<u64>()>=2).and_then(mode).map_or(base,|v|v.0)
@@ -152,6 +162,10 @@ impl Model{
     // The global/one/two/suffix counts and every audit are rebuilt.
     fn learn_observations_reuse(vocab:u32,rows:&[Obs],b:Budget,
         reuse:Option<(&Model,&BTreeSet<Key>)>)->Result<Self,&'static str>{
+        Self::learn_observations_device(vocab,rows,b,reuse,&mut DiscoveryCredit::native())
+    }
+    fn learn_observations_device(vocab:u32,rows:&[Obs],b:Budget,
+        reuse:Option<(&Model,&BTreeSet<Key>)>,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
         if let Some((old,_))=reuse{if old.pack.len()!=vocab as usize{return Err("local reuse vocabulary");}}
         if rows.is_empty()||rows.iter().any(|r|r.n==0){return Err("empty history observations");}
         let mass=rows.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
@@ -219,10 +233,13 @@ impl Model{
                 None=>features.as_slice(),
             };
             for &f in candidates{
-                let child=bins(&rs,f,&m.pack,true);
+                let child=if cached.is_some(){bins(&rs,f,&m.pack,true)}else{device_bins(&rs,f,&m.pack,Some(false),device)?};
                 let gain=split_gain(&child,&fit)?;
                 if gain==0{continue;}
-                let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>();
+                let hits=if cached.is_none()&&device.active(){
+                    let validation=device_bins(&rs,f,&m.pack,Some(true),device)?;
+                    validation.iter().map(|(&k,c)|c.get(&predict_bin(&child,k,base)).copied().unwrap_or(0)).sum()
+                }else{rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>()};
                 if hits>best_hits{best=Some(f);best_hits=hits;best_gain=gain;}
             }
             if let Some(old)=cached{
@@ -230,7 +247,7 @@ impl Model{
             }
             m.validation_tokens+=val;m.validation_base+=base_hits;m.validation_selected+=best_hits;
             if let Some(f)=best{
-                let child=bins(&rs,f,&m.pack,false);
+                let child=if cached.is_some(){bins(&rs,f,&m.pack,false)}else{device_bins(&rs,f,&m.pack,None,device)?};
                 split_gain(&child,&all)?;
                 if let Some(old)=cached{
                     if old.refined.get(&key).map(|r|&r.bins)!=Some(&child){
@@ -388,7 +405,7 @@ impl Fusion{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
         let rows=observations(s)?;
         let (gate,gate_groups,shadow_groups,gate_tokens,gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,spent,_shadow,_credits)=
-            Self::acquire_gate(s.vocab,&rows,b,None)?;
+            Self::acquire_gate(s.vocab,&rows,b,None,&mut DiscoveryCredit::native())?;
         let gate_fused_exact=gate_suffix_exact+gate_geometry_gain-gate_geometry_loss;
         let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
         let model=Model::learn_observations(s.vocab,&rows,Budget{work:remaining,..b})?;
@@ -396,14 +413,14 @@ impl Fusion{
         Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
             gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact,work})
     }
-    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget,reuse:Option<(&Model,&BTreeSet<Key>,&FibreCredits)>)
+    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget,reuse:Option<(&Model,&BTreeSet<Key>,&FibreCredits)>,device:&mut DiscoveryCredit<'_>)
         ->Result<(BTreeMap<Stratum,Signed>,usize,usize,u64,u64,u64,u64,usize,Model,FibreCredits),&'static str>{
         let shadow=rows.iter().filter(|r|!gate_held(r.g)).copied().collect::<Vec<_>>();
         let gate_rows=rows.iter().filter(|r|gate_held(r.g)).copied().collect::<Vec<_>>();
         if shadow.is_empty()||gate_rows.is_empty(){return Err("fusion needs disjoint training asset groups");}
         let shadow_groups=shadow.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
         let gate_groups=gate_rows.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
-        let shadow_model=Model::learn_observations_reuse(vocab,&shadow,b,reuse.map(|(m,k,_)|(m,k)))?;
+        let shadow_model=Model::learn_observations_device(vocab,&shadow,b,reuse.map(|(m,k,_)|(m,k)),device)?;
         let mut credits=FibreCredits::new();
         let mut reused=BTreeSet::new();
         let mut gate_suffix_exact=0u64;
