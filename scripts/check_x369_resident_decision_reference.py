@@ -107,6 +107,19 @@ def fixture(vocab,fit,val):
         if gain:hist(val,code,i,13,vs)
     decision_requests=[[0,len(meta),9,0,NIL,NIL,NIL]]
     geom_end=len(meta)
+    # Fit three event leaves from weighted original digit cells; missing
+    # is not a proposed event leaf. A singleton must refuse.
+    ef=[([0,NIL,NIL,NIL,NIL,NIL],1,1),([0,NIL,NIL,NIL,NIL,NIL],2,1),([1,NIL,NIL,NIL,NIL,NIL],0,1),([2,NIL,NIL,NIL,NIL,NIL],2,3)]
+    esp=span([pack(*r) for r in ef]);em=Counter()
+    for xs,y,n in ef:em[(feature(xs,1),y)]+=n
+    masses=Counter()
+    for (k,y),n in em.items():masses[k]+=n
+    start=len(meta);best=[NIL]*3;hits=[0]*3
+    for (k,y),n in sorted(em.items()):
+        i=request([*esp,4,1,k,y,NIL],(n,0,masses[k]));meta.append([i,k,y,0,14,1])
+        if n>hits[k]:hits[k]=n;best[k]=y
+    assert [best[k] if masses[k]>=2 else NIL for k in range(3)]==[1,NIL,2]
+    decision_requests.append([start,len(meta)-start,10,0,NIL,NIL,NIL])
     signed=[]
     for a,b in [(8,2),(8,2),(7,1)]:
         sp=span([[0,1,2,0,1,a],[0,1,2,0,0,b]])
@@ -134,7 +147,7 @@ def check(mod):
             fit=observations(18);val=observations(11)
             example,expected,n=fixture(vocab,fit,val)
             _,extent=mod.history_discovery_pages(example)
-            assert extent['decision_rows']==4 and extent['score_rows']+4==extent['candidate_count']
+            assert extent['decision_rows']==5 and extent['score_rows']+5==extent['candidate_count']
             tests+=1;refs+=n;selected+=bool(expected[0])
     # Actual validator refusal paths: prefix/order, wrong histogram
     # identity, wrong target, incomplete coverage, signed-credit extent.
@@ -150,6 +163,7 @@ def check(mod):
     change(lambda p:p['pages'][0]['rows'][-1].__setitem__(2,1))
     change(lambda p:p['pages'][0]['rows'][-2].__setitem__(1,0))
     change(lambda p:p['pages'][1]['requests'][-1].__setitem__(2,9))
+    change(lambda p:p['pages'][1]['rows'][p['pages'][1]['requests'][1][0]].__setitem__(1,3))
     cases.append(example['pages'][1])
     for j,p in enumerate(cases):
         try:mod.history_discovery_pages(p)
