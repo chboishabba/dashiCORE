@@ -104,7 +104,7 @@ fn select4(selector:u32,leaves:[&Field;4])->Result<Field,&'static str>{
 struct Refinement{feature:Feature,bins:Bins,fields:BTreeMap<u32,Field>}
 pub struct Model{
     pack:Vec<u32>,codes:TokenCodebook,global:u32,one:BTreeMap<u32,u32>,two:BTreeMap<Key,u32>,
-    long:HashMap<History,u32>,refined:BTreeMap<Key,Refinement>,
+    long:HashMap<History,(u32,u64)>,refined:BTreeMap<Key,Refinement>,
     pub selected:usize,pub cross_site:usize,pub fit_gain:u64,
     pub validation_tokens:u64,pub validation_base:u64,pub validation_selected:u64,
     pub work:usize,
@@ -151,7 +151,7 @@ impl Model{
         let mut m=Self{pack,codes,global:mode(&g).ok_or("empty history source")?.0,
             one:one.iter().map(|(&k,c)|(k,mode(c).unwrap().0)).collect(),
             two:BTreeMap::new(),long:long.into_iter().filter(|(_,c)|c.values().sum::<u64>()>=2)
-                .map(|(k,c)|(k,mode(&c).unwrap().0)).collect(),refined:BTreeMap::new(),
+                .map(|(k,c)|(k,(mode(&c).unwrap().0,c.values().sum::<u64>()))).collect(),refined:BTreeMap::new(),
             selected:0,cross_site:0,fit_gain:0,validation_tokens:0,validation_base:0,validation_selected:0,work,fit_asset_groups,validation_asset_groups};
         let mut cells=rows.len().saturating_mul(8);
         for (key,rs) in two{
@@ -193,10 +193,17 @@ impl Model{
     pub fn backoff(&self,h:History)->u32{
         self.two.get(&h.key()).or_else(||self.one.get(&h.0[0])).copied().unwrap_or(self.global)
     }
-    pub fn suffix(&self,h:History)->u32{
-        for n in [8,4,3]{if let Some(&y)=self.long.get(&h.suffix(n)){return y;}}
-        self.backoff(h)
+    fn suffix_evidence(&self,h:History)->(u32,usize,u64){
+        for n in [8,4,3]{
+            let k=h.suffix(n);
+            if let Some(&(y,count))=self.long.get(&k){
+                // Actual observed context depth, not the nominal probe.
+                return (y,k.0.iter().take_while(|&&x|x!=MISSING).count(),count);
+            }
+        }
+        (self.backoff(h),0,0)
     }
+    pub fn suffix(&self,h:History)->u32{self.suffix_evidence(h).0}
     pub fn predict(&self,h:History)->(u32,bool){
         let base=self.backoff(h);
         if let Some(r)=self.refined.get(&h.key()){
@@ -264,6 +271,128 @@ impl Model{
     }
 }
 
+// Independent train-only selection of a signed residual between two
+// already admissible consumers. The group reserved for this gate is
+// excluded from BOTH shadow fitting and shadow feature selection.
+fn gate_held(g:u32)->bool{g%5==0}
+type Stratum=(usize,u8,u8,u8); // actual suffix depth, suffix support, feature family, leaf support
+fn support_bucket(n:u64)->u8{match n{0..=1=>0,2..=3=>1,4..=7=>2,8..=15=>3,_=>4}}
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
+struct Signed{gain:u64,loss:u64,disagreements:u64}
+impl Signed{
+    fn add(&mut self,suffix:u32,geometry:u32,y:u32){
+        if suffix==geometry{return;}
+        self.disagreements+=1;
+        self.gain+=(geometry==y&&suffix!=y) as u64;
+        self.loss+=(suffix==y&&geometry!=y) as u64;
+    }
+    fn admits(self)->bool{self.disagreements>=8&&self.gain>self.loss}
+}
+impl Model{
+    fn stratum(&self,h:History,depth:usize,support:u64)->Stratum{
+        let (family,leaf)=self.refined.get(&h.key()).map_or((0,0),|r|{
+            let family=match r.feature{Feature::Token(_)=>1,Feature::Digit(..)=>2,Feature::Pair(..)=>3};
+            let leaf=r.bins.get(&r.feature.value(h,&self.pack)).map_or(0,|c|c.values().sum());
+            (family,leaf)
+        });
+        (depth,support_bucket(support),family,support_bucket(leaf))
+    }
+}
+pub struct Fusion{
+    model:Model,gate:BTreeMap<Stratum,Signed>,
+    gate_groups:usize,shadow_groups:usize,gate_tokens:u64,
+    gate_geometry_gain:u64,gate_geometry_loss:u64,gate_suffix_exact:u64,gate_fused_exact:u64,
+}
+impl Fusion{
+    pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
+        let shadow=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|!gate_held(*g)).cloned().collect()};
+        let gate_source=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|gate_held(*g)).cloned().collect()};
+        if shadow.rows.is_empty()||gate_source.rows.is_empty(){return Err("fusion needs disjoint training asset groups");}
+        let shadow_groups=shadow.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
+        let gate_groups=gate_source.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
+        let shadow_model=Model::learn(&shadow,b)?;
+        let gate_rows=observations(&gate_source)?;
+        let mut gate=BTreeMap::<Stratum,Signed>::new();
+        let mut gate_suffix_exact=0u64;
+        for r in &gate_rows{
+            let (suffix,depth,support)=shadow_model.suffix_evidence(r.h);
+            let geometry=shadow_model.predict_packed(r.h)?;
+            if geometry!=shadow_model.predict(r.h).0{return Err("fusion shadow packed mismatch");}
+            gate_suffix_exact+=(suffix==r.y) as u64;
+            if suffix!=geometry{gate.entry(shadow_model.stratum(r.h,depth,support)).or_default().add(suffix,geometry,r.y);}
+        }
+        let gate_geometry_gain=gate.values().filter(|v|v.admits()).map(|v|v.gain).sum::<u64>();
+        let gate_geometry_loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
+        let gate_fused_exact=gate_suffix_exact+gate_geometry_gain-gate_geometry_loss;
+        let gate_tokens=gate_rows.len() as u64;
+        let spent=shadow_model.work.checked_add(gate_rows.len().saturating_mul(16)).ok_or("fusion work overflow")?;
+        drop(gate_rows);drop(gate_source);drop(shadow_model);drop(shadow);
+        // Refit on all training evidence only after gate selection is
+        // frozen. Refit can change strata/predictions; independent
+        // development, not the selection score, assesses transfer.
+        let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
+        let model=Model::learn(s,Budget{work:remaining,..b})?;
+        Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
+            gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact})
+    }
+    fn choose(&self,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
+        if suffix!=geometry&&self.gate.get(&self.model.stratum(h,depth,support)).map_or(false,|v|v.admits()){
+            geometry
+        }else{suffix}
+    }
+    pub fn predict(&self,h:History)->Result<u32,&'static str>{
+        let (suffix,depth,support)=self.model.suffix_evidence(h);
+        let geometry=self.model.predict_packed(h)?;
+        let reference=self.model.predict(h).0;
+        if geometry!=reference{return Err("fusion packed geometry mismatch");}
+        let chosen=self.choose(h,suffix,depth,support,geometry);
+        // Both branches are original admissible codewords. The
+        // consumer choice is lowered through the same packed selector.
+        let a=self.model.codes.encode(suffix)?;let z=self.model.codes.encode(geometry)?;
+        let out=Field::constant(a.width(),if chosen==geometry{1}else{-1})?.choose(&a,&a,&z)?;
+        let id=self.model.codes.decode(&out)?;
+        if id!=chosen{return Err("fusion packed choice mismatch");}
+        Ok(id)
+    }
+    pub fn report(&self,s:&Source)->Result<String,&'static str>{
+        if s.vocab as usize!=self.model.pack.len(){return Err("fusion evaluation vocabulary");}
+        let rows=observations(s)?;
+        let mut exact=0u64;let mut baseline=0u64;let mut geometry=0u64;let mut suffix=0u64;
+        let mut sg=Signed::default();let mut fg=Signed::default();
+        let mut unseen=0u64;let mut unseen_exact=0u64;let mut unseen_suffix=0u64;let mut unseen_geometry=0u64;
+        for r in &rows{
+            let a=self.model.suffix(r.h);let z=self.model.predict(r.h).0;let y=self.predict(r.h)?;
+            exact+=(y==r.y) as u64;baseline+=(self.model.backoff(r.h)==r.y) as u64;
+            geometry+=(z==r.y) as u64;suffix+=(a==r.y) as u64;
+            sg.add(a,z,r.y);fg.add(a,y,r.y);
+            if !self.model.long.contains_key(&r.h.suffix(8)){
+                unseen+=1;unseen_exact+=(y==r.y) as u64;
+                unseen_suffix+=(a==r.y) as u64;unseen_geometry+=(z==r.y) as u64;
+            }
+        }
+        if exact+fg.loss!=suffix+fg.gain||geometry+sg.loss!=suffix+sg.gain{
+            return Err("fusion signed gain identity");
+        }
+        let mut samples=Vec::new();let mut cycles=0usize;let mut unique=0usize;
+        for (_,r) in s.rows.iter().take(64){
+            let mut h=History::empty();let n=r.len().saturating_sub(1).min(4);
+            let prompt=&r[..n];for &x in prompt{h.advance(x);}
+            let mut seen=BTreeSet::new();let mut out=Vec::new();let mut cycle=false;
+            for _ in 0..32{
+                if !seen.insert(h){cycle=true;}
+                let y=self.predict(h)?;out.push(y);h.advance(y);
+            }
+            cycles+=cycle as usize;unique+=out.iter().copied().collect::<BTreeSet<_>>().len();
+            if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,out,cycle));}
+        }
+        Ok(format!("{{\"schema\":\"x369.history-fusion-quality.v1\",\"tokens\":{},\"two_token_exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"exact\":{},\"geometry_vs_suffix_gain\":{},\"geometry_vs_suffix_loss\":{},\"geometry_suffix_disagreements\":{},\"fusion_vs_suffix_gain\":{},\"fusion_vs_suffix_loss\":{},\"fusion_suffix_disagreements\":{},\"unretained_suffix_tokens\":{},\"unretained_suffix_exact\":{},\"unretained_suffix_control_exact\":{},\"unretained_suffix_geometry_exact\":{},\"gate_groups\":{},\"shadow_groups\":{},\"gate_tokens\":{},\"gate_suffix_exact\":{},\"gate_selected_exact\":{},\"gate_gain\":{},\"gate_loss\":{},\"selected_strata\":{},\"observed_strata\":{},\"packed_parity_tokens\":{},\"prompt_count\":{},\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+            rows.len(),baseline,geometry,suffix,exact,sg.gain,sg.loss,sg.disagreements,fg.gain,fg.loss,fg.disagreements,
+            unseen,unseen_exact,unseen_suffix,unseen_geometry,self.gate_groups,self.shadow_groups,self.gate_tokens,
+            self.gate_suffix_exact,self.gate_fused_exact,self.gate_geometry_gain,self.gate_geometry_loss,
+            self.gate.values().filter(|v|v.admits()).count(),self.gate.len(),rows.len(),s.rows.len().min(64),cycles,unique,samples.join(",")))
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -294,6 +423,33 @@ mod tests{
         assert_eq!(r[4].h.0[1],MISSING); // new original row resets
         let mut wrong=Counts::new();wrong.insert(1,3);
         assert!(split_gain(&Bins::new(),&wrong).is_err());
+    }
+    #[test]
+    fn x369_history_signed_fusion_gate(){
+        let mut signed=Signed::default();
+        for _ in 0..7{signed.add(1,2,2);}
+        assert!(!signed.admits());signed.add(1,2,1);
+        assert!(signed.admits());
+        for _ in 0..6{signed.add(1,2,1);}
+        assert!(!signed.admits()); // tie refuses
+        signed.add(2,2,2);assert_eq!(signed.disagreements,14);
+        let mut train=Source{vocab:81,rows:Vec::new()};
+        // Each original group has distinct older addresses but shares
+        // their two relevant categorical trits. Exact suffix lookup on
+        // gate groups cannot recover the relation from unseen addresses.
+        for g in 0..20{for a in 0..3{for z in 0..3{
+            let p=3*(g%10)+a;let q=3*(g/10)+z;
+            train.rows.push((g,vec![p,q,70,71,10+a+3*z]));
+        }}}
+        let b=Budget{cells:100_000,work:10_000_000,scope:24};
+        let m=Fusion::learn(&train,b).unwrap();
+        assert_eq!(m.gate_groups,4);assert_eq!(m.shadow_groups,16);
+        assert!(m.gate_fused_exact>=m.gate_suffix_exact);
+        for a in 0..3{for z in 0..3{
+            let mut h=History::empty();for x in [60+a,60+z,70,71]{h.advance(x);}
+            let y=m.predict(h).unwrap();assert!(y<81);
+        }}
+        assert!(m.report(&train).unwrap().contains("\"schema\":\"x369.history-fusion-quality.v1\""));
     }
     #[test]
     fn x369_history_wire_exact_extent(){

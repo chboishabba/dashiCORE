@@ -1078,15 +1078,22 @@ fn run()->R<()>{
             if !identity(id){return fail("parallel corpus identity");}
             parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8])
         },
-        Some("history-quality") if args.len()==6=>{
+        Some("history-quality"|"history-fusion-quality") if args.len()==6=>{
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
                 let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
                 if raw.len()>64<<20{return fail("history bytes");}
                 Ok(dashi_native_fourier::x369_history::parse(&raw)?)
             };
             let train=load(&args[1])?;let dev=load(&args[2])?;
-            let m=dashi_native_fourier::x369_history::Model::learn(&train,budget(&args[3..6])?)?;
-            println!("{}",m.report(&dev)?);Ok(())
+            let b=budget(&args[3..6])?;
+            if args[0]=="history-fusion-quality"{
+                let m=dashi_native_fourier::x369_history::Fusion::learn(&train,b)?;
+                println!("{}",m.report(&dev)?);
+            }else{
+                let m=dashi_native_fourier::x369_history::Model::learn(&train,b)?;
+                println!("{}",m.report(&dev)?);
+            }
+            Ok(())
         },
         Some("parallel-quality") if args.len()==8=>{
             let train=parallel_corpus(Path::new(&args[1]))?;
@@ -1179,7 +1186,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|history-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|history-quality|history-fusion-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
