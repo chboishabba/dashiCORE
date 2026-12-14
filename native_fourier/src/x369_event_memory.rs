@@ -20,16 +20,21 @@ impl EventState{
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-struct EventObs{state:EventState,y:u32,g:u32}
-fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
+struct EventObs{state:EventState,y:u32,g:u32,n:u64}
+fn visit_events(s:&Source,mut visit:impl FnMut(EventObs)->Result<(),&'static str>)->Result<(),&'static str>{
     if !(2..=65536).contains(&s.vocab)||s.rows.is_empty(){return Err("event source domain");}
-    let mut rows=Vec::new();
+    let mut mass=0usize;
     for (g,r) in &s.rows{
         if r.len()<2||r.iter().any(|&x|x>=s.vocab){return Err("event source row");}
+        mass=mass.checked_add(r.len()-1).filter(|&v|v<=2_000_000).ok_or("event source mass")?;
         let mut state=EventState::empty();
-        for p in r.windows(2){state.advance(p[0]);rows.push(EventObs{state,y:p[1],g:*g});}
+        for p in r.windows(2){state.advance(p[0]);visit(EventObs{state,y:p[1],g:*g,n:1})?;}
     }
-    Ok(rows)
+    Ok(())
+}
+fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
+    let mut rows=Vec::new();
+    visit_events(s,|r|{rows.push(r);Ok(())})?;Ok(rows)
 }
 /// Exact additive sufficient evidence for the CURRENT bounded history,
 /// event and gate families. It does not retain arbitrary new historical
@@ -40,10 +45,10 @@ pub struct EventCredit{
 }
 impl EventCredit{
     pub fn from_source(s:&Source)->Result<Self,&'static str>{
-        let rows=event_observations(s)?;
-        let mass=rows.len();if mass==0||mass>2_000_000{return Err("event credit mass");}
+        let mut mass=0usize;
         let mut counts=BTreeMap::<EventObs,u32>::new();
-        for r in rows{*counts.entry(r).or_default()+=1;}
+        visit_events(s,|r|{mass+=1;*counts.entry(r).or_default()+=1;Ok(())})?;
+        if mass==0{return Err("event credit mass");}
         Ok(Self{vocab:s.vocab,counts,mass})
     }
     pub fn extend(&mut self,delta:Self)->Result<(),&'static str>{
@@ -55,12 +60,12 @@ impl EventCredit{
     }
     pub fn learn(&self,b:Budget)->Result<EventModel,&'static str>{
         if self.mass.saturating_mul(12)>b.cells{return Err("event credit cell budget");}
-        // Existing learner's unweighted observation API is reused
-        // exactly. This expansion is bounded; weighted streaming
-        // acquisition remains a separate optimization.
-        let mut rows=Vec::with_capacity(self.mass);
-        for (&r,&n) in &self.counts{rows.extend(std::iter::repeat(r).take(n as usize));}
-        if rows.len()!=self.mass{return Err("event credit mass mismatch");}
+        // Count keys retain n=1; each working row carries its exact
+        // multiplicity. Every fitted count and signed gate is weighted.
+        // Keep logical mass charging for canonical checkpoint equality
+        // with the expanded reference; no resource limit is relaxed.
+        let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
+        if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("event credit mass mismatch");}
         EventModel::learn_weld_observations(self.vocab,&rows,b)
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
@@ -94,7 +99,7 @@ impl EventCredit{
                 state.h.0[depth..].iter().any(|&x|x!=MISSING)||
                 state.bank.iter().enumerate().any(|(i,&x)|x!=MISSING&&(x>=vocab||x%3!=i as u32))||
                 (depth<H&&state.bank.iter().any(|&x|x!=MISSING))||y>=vocab||count==0||
-                counts.insert(EventObs{state,y,g},count).is_some(){return Err("event credit row");}
+                counts.insert(EventObs{state,y,g,n:1},count).is_some(){return Err("event credit row");}
             total=total.checked_add(count as usize).ok_or("event credit overflow")?;
         }
         if total!=mass{return Err("event credit total");}
@@ -125,7 +130,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
         let fit=fit.iter().copied().filter(|r|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
         let discover=discovery.iter().copied().filter(|(r,_)|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
         let verify=confirm.iter().copied().filter(|(r,_)|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
-        if fit.len()<16||discover.len()<8||verify.len()<8||
+        if fit.iter().map(|r|r.n).sum::<u64>()<16||discover.iter().map(|(r,_)|r.n).sum::<u64>()<8||verify.iter().map(|(r,_)|r.n).sum::<u64>()<8||
             fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
         let mut best=None;let mut best_net=0i64;
         for bank in 0..BANKS{for digit in 0..d{
@@ -135,7 +140,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
             let mut signed=Signed::default();
             for &(r,suffix) in &discover{
                 let parent=root[i as usize].unwrap_or(suffix);
-                signed.add(parent,select(z,&l,r.state,parent),r.y);
+                signed.add_weight(parent,select(z,&l,r.state,parent),r.y,r.n);
             }
             let net=signed.gain as i64-signed.loss as i64;
             if signed.admits()&&net>best_net{best=Some((z,l));best_net=net;}
@@ -149,8 +154,8 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
                 let mut parent_credit=BTreeMap::<u32,Signed>::new();
                 for &(r,suffix) in &verify{
                     if r.state.digit(z.bank,z.digit)==j as u32{
-                        suffix_credit.entry(r.g).or_default().add(suffix,y,r.y);
-                        parent_credit.entry(r.g).or_default().add(root[i as usize].unwrap_or(suffix),y,r.y);
+                        suffix_credit.entry(r.g).or_default().add_weight(suffix,y,r.y,r.n);
+                        parent_credit.entry(r.g).or_default().add_weight(root[i as usize].unwrap_or(suffix),y,r.y,r.n);
                     }
                 }
                 let (a,credit)=confirm_leaf(&suffix_credit);
@@ -168,7 +173,7 @@ fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
     for r in rows{
         if fit_only&&gate_held(r.g){continue;}
         let digit=r.state.digit(f.bank,f.digit);
-        if digit<3{add(&mut out[digit as usize],r.y);}
+        if digit<3{add_weight(&mut out[digit as usize],r.y,r.n);}
     }
     out
 }
@@ -250,10 +255,12 @@ impl EventModel{
     fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool)->Result<Self,&'static str>{
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
-        if obs.len().saturating_mul(12)>b.cells{return Err("confirmed event cells");}
-        let feature_work=obs.len().checked_mul(BANKS*d*(if recursive{8}else{4})+24).ok_or("confirmed event work")?;
+        let mass=obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
+            .filter(|&n|n<=2_000_000).ok_or("confirmed event weighted mass")?;
+        if mass.saturating_mul(12)>b.cells{return Err("confirmed event cells");}
+        let feature_work=mass.checked_mul(BANKS*d*(if recursive{8}else{4})+24).ok_or("confirmed event work")?;
         let fit_source=obs.iter().filter(|r|role(r.g)==2)
-            .map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
+            .map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         let asset_counts:[usize;3]=std::array::from_fn(|i|obs.iter().filter(|r|role(r.g)==i)
             .map(|r|r.g).collect::<BTreeSet<_>>().len());
         if asset_counts.iter().any(|&n|n<2){return Err("confirmed event needs three disjoint asset roles");}
@@ -270,14 +277,14 @@ impl EventModel{
                 .map(|r|(r,base.suffix(r.state.h))).collect::<Vec<_>>();
             let confirm=rs.iter().copied().filter(|r|role(r.g)==1)
                 .map(|r|(r,base.suffix(r.state.h))).collect::<Vec<_>>();
-            if key.0==MISSING||fit.len()<16||discovery.len()<8||confirm.len()<8||
+            if key.0==MISSING||fit.iter().map(|r|r.n).sum::<u64>()<16||discovery.iter().map(|(r,_)|r.n).sum::<u64>()<8||confirm.iter().map(|(r,_)|r.n).sum::<u64>()<8||
                 fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
-            gate_tokens+=discovery.len() as u64;audit.tokens+=confirm.len() as u64;
+            gate_tokens+=discovery.iter().map(|(r,_)|r.n).sum::<u64>();audit.tokens+=confirm.iter().map(|(r,_)|r.n).sum::<u64>();
             let mut best=None;let mut best_net=0i64;
             for bank in 0..BANKS{for digit in 0..d{
                 let f=ReadFeature{bank,digit};let l=leaves(&table(&fit,f,false));
                 let mut signed=Signed::default();
-                for &(r,y0) in &discovery{signed.add(y0,select(f,&l,r.state,y0),r.y);}
+                for &(r,y0) in &discovery{signed.add_weight(y0,select(f,&l,r.state,y0),r.y,r.n);}
                 let net=signed.gain as i64-signed.loss as i64;
                 if signed.admits()&&net>best_net{best=Some((f,l,signed));best_net=net;}
             }}
@@ -297,7 +304,7 @@ impl EventModel{
                     let mut evidence=BTreeMap::<u32,Signed>::new();
                     for &(r,y0) in &confirm{
                         if r.state.digit(f.bank,f.digit)==i as u32{
-                            evidence.entry(r.g).or_default().add(y0,y,r.y);
+                            evidence.entry(r.g).or_default().add_weight(y0,y,r.y,r.n);
                         }
                     }
                     let (ok,credit)=confirm_leaf(&evidence);
@@ -312,7 +319,7 @@ impl EventModel{
         }
         let spent=feature_work.checked_add(base.work).ok_or("confirmed event total work")?;
         drop(base);drop(fit_source);
-        let full=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
+        let full=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
@@ -327,7 +334,7 @@ impl EventModel{
         Self::learn_weld_observations(s.vocab,&event_observations(s)?,b)
     }
     fn learn_weld_observations(vocab:u32,obs:&[EventObs],b:Budget)->Result<Self,&'static str>{
-        let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
+        let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         let (gate,_,_,_,_,_,_,spent)=Fusion::acquire_gate(vocab,&ordinary,b)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
@@ -917,6 +924,7 @@ mod tests{
         assert!(credit.extend(EventCredit::from_source(&old).unwrap()).is_err());
         credit.extend(EventCredit::from_source(&new).unwrap()).unwrap();
         assert_eq!(credit.snapshot(&id).unwrap(),EventCredit::from_source(&s).unwrap().snapshot(&id).unwrap());
+        assert!(credit.counts.len()<credit.mass);
         assert_eq!(credit.learn(b).unwrap().snapshot(&id).unwrap(),raw);
         // Same fitting/discovery evidence; reverse only confirmation
         // targets to the suffix fallback. No alternative leaf search.

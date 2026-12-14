@@ -73,19 +73,19 @@ pub fn extend_source(old:&Source,new:&Source)->Result<Source,&'static str>{
     Ok(out)
 }
 #[derive(Clone,Copy)]
-struct Obs{h:History,y:u32,g:u32}
+struct Obs{h:History,y:u32,g:u32,n:u64}
 fn observations(s:&Source)->Result<Vec<Obs>,&'static str>{
     if !(2..=65536).contains(&s.vocab)||s.rows.is_empty(){return Err("history domain");}
     let mut out=Vec::new();
     for (g,r) in &s.rows{
         if r.len()<2||r.iter().any(|&x|x>=s.vocab){return Err("history original row");}
         let mut h=History::empty();
-        for p in r.windows(2){h.advance(p[0]);out.push(Obs{h,y:p[1],g:*g});}
+        for p in r.windows(2){h.advance(p[0]);out.push(Obs{h,y:p[1],g:*g,n:1});}
     }
     Ok(out)
 }
 fn held(g:u32)->bool{g%4==0}
-fn add(c:&mut Counts,y:u32){*c.entry(y).or_default()+=1;}
+fn add_weight(c:&mut Counts,y:u32,n:u64){*c.entry(y).or_default()+=n;}
 fn mode(c:&Counts)->Option<(u32,u64)>{
     c.iter().map(|(&y,&n)|(y,n)).max_by_key(|&(y,n)|(n,std::cmp::Reverse(y)))
 }
@@ -107,7 +107,7 @@ impl Feature{
 type Bins=BTreeMap<u32,Counts>;
 fn bins(rows:&[&Obs],feature:Feature,pack:&[u32],fit_only:bool)->Bins{
     let mut b=Bins::new();
-    for r in rows{if !fit_only||!held(r.g){add(b.entry(feature.value(r.h,pack)).or_default(),r.y);}}
+    for r in rows{if !fit_only||!held(r.g){add_weight(b.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}}
     b
 }
 fn predict_bin(b:&Bins,k:u32,base:u32)->u32{
@@ -145,7 +145,9 @@ impl Model{
         Self::learn_observations(s.vocab,&observations(s)?,b)
     }
     fn learn_observations(vocab:u32,rows:&[Obs],b:Budget)->Result<Self,&'static str>{
-        if rows.is_empty(){return Err("empty history observations");}
+        if rows.is_empty()||rows.iter().any(|r|r.n==0){return Err("empty history observations");}
+        let mass=rows.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
+            .filter(|&n|n<=2_000_000).ok_or("history weighted mass")?;
         let mut d=1;while 3u32.pow(d as u32)<vocab{d+=1;}
         let pack=(0..vocab).map(|x|packed(x,d)).collect::<Vec<_>>();
         // Same original lexical codebook as the existing native learner.
@@ -164,21 +166,21 @@ impl Model{
             .chain((0..d).flat_map(|i|(0..d).map(move |j|Feature::Pair(i,j)))).collect::<Vec<_>>();
         // Counts, chronological observations, suffix keys and retained
         // bins have explicit finite bounds; no unrestricted complexity claim.
-        if rows.len().saturating_mul(8)>b.cells||b.scope<2{return Err("history cell/scope budget");}
-        let work=rows.len().checked_mul(features.len()*4+12).ok_or("history work overflow")?;
+        if mass.saturating_mul(8)>b.cells||b.scope<2{return Err("history cell/scope budget");}
+        let work=mass.checked_mul(features.len()*4+12).ok_or("history work overflow")?;
         if work>b.work{return Err("history work budget");}
         let mut g=Counts::new();let mut one=BTreeMap::<u32,Counts>::new();
         let mut two=BTreeMap::<Key,Vec<&Obs>>::new();
         let mut long=HashMap::<History,Counts>::new();
         for r in rows{
-            add(&mut g,r.y);add(one.entry(r.h.0[0]).or_default(),r.y);
+            add_weight(&mut g,r.y,r.n);add_weight(one.entry(r.h.0[0]).or_default(),r.y,r.n);
             two.entry(r.h.key()).or_default().push(r);
             // Exact suffix control. Do not count an identical truncated
             // history more than once when fewer than eight inputs exist.
             let mut previous=None;
             for n in [3,4,8]{
                 let k=r.h.suffix(n);
-                if k.0[2]!=MISSING&&previous!=Some(k){add(long.entry(k).or_default(),r.y);previous=Some(k);}
+                if k.0[2]!=MISSING&&previous!=Some(k){add_weight(long.entry(k).or_default(),r.y,r.n);previous=Some(k);}
             }
         }
         let mut m=Self{pack,codes,global:mode(&g).ok_or("empty history source")?.0,
@@ -186,25 +188,25 @@ impl Model{
             two:BTreeMap::new(),long:long.into_iter().filter(|(_,c)|c.values().sum::<u64>()>=2)
                 .map(|(k,c)|(k,(mode(&c).unwrap().0,c.values().sum::<u64>()))).collect(),refined:BTreeMap::new(),
             selected:0,cross_site:0,fit_gain:0,validation_tokens:0,validation_base:0,validation_selected:0,work,fit_asset_groups,validation_asset_groups};
-        let mut cells=rows.len().saturating_mul(8);
+        let mut cells=mass.saturating_mul(8);
         for (key,rs) in two{
             let mut all=Counts::new();let mut fit=Counts::new();
             let mut fit_groups=BTreeSet::new();let mut val_groups=BTreeSet::new();
             for r in &rs{
-                add(&mut all,r.y);
-                if held(r.g){val_groups.insert(r.g);}else{fit_groups.insert(r.g);add(&mut fit,r.y);}
+                add_weight(&mut all,r.y,r.n);
+                if held(r.g){val_groups.insert(r.g);}else{fit_groups.insert(r.g);add_weight(&mut fit,r.y,r.n);}
             }
             m.two.insert(key,mode(&all).unwrap().0);
-            let val=rs.iter().filter(|r|held(r.g)).count() as u64;
+            let val=rs.iter().filter(|r|held(r.g)).map(|r|r.n).sum::<u64>();
             if key.0==MISSING||fit_groups.len()<2||val_groups.is_empty()||fit.values().sum::<u64>()<16||val<8{continue;}
             let base=mode(&fit).unwrap().0;
-            let base_hits=rs.iter().filter(|r|held(r.g)&&r.y==base).count() as u64;
+            let base_hits=rs.iter().filter(|r|held(r.g)&&r.y==base).map(|r|r.n).sum::<u64>();
             let mut best=None;let mut best_hits=base_hits;let mut best_gain=0;
             for &f in &features{
                 let child=bins(&rs,f,&m.pack,true);
                 let gain=split_gain(&child,&fit)?;
                 if gain==0{continue;}
-                let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).count() as u64;
+                let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>();
                 if hits>best_hits{best=Some(f);best_hits=hits;best_gain=gain;}
             }
             m.validation_tokens+=val;m.validation_base+=base_hits;m.validation_selected+=best_hits;
@@ -314,10 +316,13 @@ fn support_bucket(n:u64)->u8{match n{0..=1=>0,2..=3=>1,4..=7=>2,8..=15=>3,_=>4}}
 struct Signed{gain:u64,loss:u64,disagreements:u64}
 impl Signed{
     fn add(&mut self,suffix:u32,geometry:u32,y:u32){
+        self.add_weight(suffix,geometry,y,1)
+    }
+    fn add_weight(&mut self,suffix:u32,geometry:u32,y:u32,n:u64){
         if suffix==geometry{return;}
-        self.disagreements+=1;
-        self.gain+=(geometry==y&&suffix!=y) as u64;
-        self.loss+=(suffix==y&&geometry!=y) as u64;
+        self.disagreements+=n;
+        self.gain+=n*((geometry==y&&suffix!=y) as u64);
+        self.loss+=n*((suffix==y&&geometry!=y) as u64);
     }
     fn admits(self)->bool{self.disagreements>=8&&self.gain>self.loss}
 }
@@ -370,13 +375,14 @@ impl Fusion{
             let (suffix,depth,support)=shadow_model.suffix_evidence(r.h);
             let geometry=shadow_model.predict_packed(r.h)?;
             if geometry!=shadow_model.predict(r.h).0{return Err("fusion shadow packed mismatch");}
-            gate_suffix_exact+=(suffix==r.y) as u64;
-            if suffix!=geometry{gate.entry(shadow_model.stratum(r.h,depth,support)).or_default().add(suffix,geometry,r.y);}
+            gate_suffix_exact+=r.n*((suffix==r.y) as u64);
+            if suffix!=geometry{gate.entry(shadow_model.stratum(r.h,depth,support)).or_default().add_weight(suffix,geometry,r.y,r.n);}
         }
         let gain=gate.values().filter(|v|v.admits()).map(|v|v.gain).sum::<u64>();
         let loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
-        let spent=shadow_model.work.checked_add(gate_rows.len().saturating_mul(16)).ok_or("fusion work overflow")?;
-        Ok((gate,gate_groups,shadow_groups,gate_rows.len() as u64,gain,loss,gate_suffix_exact,spent))
+        let gate_mass=gate_rows.iter().map(|r|r.n).sum::<u64>();
+        let spent=shadow_model.work.checked_add((gate_mass as usize).saturating_mul(16)).ok_or("fusion work overflow")?;
+        Ok((gate,gate_groups,shadow_groups,gate_mass,gain,loss,gate_suffix_exact,spent))
     }
     fn choose(&self,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
         self.model.fusion_choice(&self.gate,h,suffix,depth,support,geometry)
