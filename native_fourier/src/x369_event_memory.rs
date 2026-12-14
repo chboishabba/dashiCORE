@@ -146,10 +146,10 @@ impl EventCredit{
     }
     pub fn learn_device_local(&mut self,delta:Self,prior:&EventModel,b:Budget,raw:&[u8])
         ->Result<EventModel,&'static str>{
-        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS{return Err("local device discovery table extent");}
+        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS+1{return Err("local device discovery table extent");}
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
-        let out=self.extend_local_with(&delta,prior,b,&mut DiscoveryCredit::replay(&rows))?.0;
+        let out=self.extend_local_with(&delta,prior,b,&mut DiscoveryCredit::replay_program(&rows)?)?.0;
         self.extend(delta)?;Ok(out)
     }
     pub fn discovery_plan(&self,b:Budget)->Result<String,&'static str>{
@@ -158,10 +158,10 @@ impl EventCredit{
         device.json(self.vocab)
     }
     pub fn learn_device_discovery(&self,b:Budget,raw:&[u8])->Result<EventModel,&'static str>{
-        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS{return Err("device discovery table extent");}
+        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS+1{return Err("device discovery table extent");}
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
-        self.learn_with(b,&mut DiscoveryCredit::replay(&rows))
+        self.learn_with(b,&mut DiscoveryCredit::replay_program(&rows)?)
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
         if !snapshot_identity(id){return Err("event credit identity");}
@@ -244,7 +244,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
             fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
         let span=device.begin(discover.iter().map(|&(r,suffix)|(r,root[i as usize].unwrap_or(suffix))))?;
         let fit_span=event_fit_span(&fit,device)?;
-        let mut best=None;let mut best_net=0i64;
+        let mut candidates=Vec::new();
         for bank in 0..BANKS{for digit in 0..d{
             let z=ReadFeature{bank,digit};
             if z==f{continue;}
@@ -254,19 +254,19 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
                 let parent=root[i as usize].unwrap_or(suffix);
                 signed.add_weight(parent,select(z,&l,r.state,parent),r.y,r.n);
             }
+            let index=device.score_index();
             let signed=device.score(span,z,&l,signed)?;
-            let net=signed.gain as i64-signed.loss as i64;
-            if signed.admits()&&net>best_net{best=Some((z,l));best_net=net;}
+            candidates.push((z,l,(index,signed)));
         }}
-        if let Some((z,mut l))=best{
+        let scores=candidates.iter().map(|c|c.2).collect::<Vec<_>>();
+        if let Some(i)=device.signed_winner(&scores)?{
+            let (z,mut l,_)=candidates[i];
             for j in 0..3{
                 let Some(y)=l[j] else{continue;};
                 if root[i as usize]==Some(y){l[j]=None;continue;}
                 audit.proposed+=1;
-                let suffix_credit=confirmation_credit(&verify,z,j,y,None,device)?;
-                let parent_credit=confirmation_credit(&verify,z,j,y,root[i as usize],device)?;
-                let (a,credit)=confirm_leaf(&suffix_credit);
-                let (b,_)=confirm_leaf(&parent_credit);
+                let (a,credit)=confirmation_credit(&verify,z,j,y,None,device)?;
+                let (b,_)=confirmation_credit(&verify,z,j,y,root[i as usize],device)?;
                 if a&&b{audit.accepted+=1;audit.gain+=credit.gain;audit.loss+=credit.loss;}
                 else{l[j]=None;}
             }
@@ -311,7 +311,7 @@ struct Confirmation{
 // request two independent baselines. The native score remains an oracle.
 fn confirmation_credit(rows:&[(&EventObs,u32)],f:ReadFeature,leaf:usize,y:u32,
     parent:Option<u32>,device:&mut DiscoveryCredit<'_>)
-    ->Result<BTreeMap<u32,Signed>,&'static str>{
+    ->Result<(bool,Signed),&'static str>{
     let mut groups=BTreeMap::<u32,Vec<(&EventObs,u32)>>::new();
     for &(r,base) in rows{
         if r.state.digit(f.bank,f.digit)==leaf as u32{
@@ -319,14 +319,16 @@ fn confirmation_credit(rows:&[(&EventObs,u32)],f:ReadFeature,leaf:usize,y:u32,
         }
     }
     let mut proposal=[None;3];proposal[leaf]=Some(y);
-    let mut out=BTreeMap::new();
+    let mut out=BTreeMap::new();let mut ids=Vec::new();
     for (g,rs) in groups{
         let mut expected=Signed::default();
         for &(r,base) in &rs{expected.add_weight(base,y,r.y,r.n);}
         let span=device.begin(rs.iter().copied())?;
+        ids.push(device.score_index());
         out.insert(g,device.score(span,f,&proposal,expected)?);
     }
-    Ok(out)
+    let (ok,total)=confirm_leaf(&out);
+    Ok((device.confirmed(&ids,ok,total)?,total))
 }
 fn confirm_leaf(groups:&BTreeMap<u32,Signed>)->(bool,Signed){
     let mut total=Signed::default();let mut positive=0usize;let mut negative=0usize;
@@ -497,16 +499,18 @@ impl EventModel{
             gate_tokens+=discovery.iter().map(|(r,_)|r.n).sum::<u64>();audit.tokens+=confirm.iter().map(|(r,_)|r.n).sum::<u64>();
             let span=device.begin(discovery.iter().copied())?;
             let fit_span=event_fit_span(&fit,device)?;
-            let mut best=None;let mut best_net=0i64;
+            let mut candidates=Vec::new();
             for bank in 0..BANKS{for digit in 0..d{
                 let f=ReadFeature{bank,digit};let l=leaves(&fitted_event_table(&fit,f,fit_span,device)?);
                 let mut signed=Signed::default();
                 for &(r,y0) in &discovery{signed.add_weight(y0,select(f,&l,r.state,y0),r.y,r.n);}
+                let index=device.score_index();
                 let signed=device.score(span,f,&l,signed)?;
-                let net=signed.gain as i64-signed.loss as i64;
-                if signed.admits()&&net>best_net{best=Some((f,l,signed));best_net=net;}
+                candidates.push((f,l,(index,signed)));
             }}
-            if let Some((f,mut l,signed))=best{
+            let scores=candidates.iter().map(|c|c.2).collect::<Vec<_>>();
+            if let Some(i)=device.signed_winner(&scores)?{
+                let (f,mut l,(_,signed))=candidates[i];
                 audit.discovered_fibres+=1;gate_gain+=signed.gain;gate_loss+=signed.loss;
                 if recursive{
                     if let Some(r)=recursive_rule(f,&l,&fit,&discovery,&confirm,d,&mut deep_audit,device)?{
@@ -519,8 +523,7 @@ impl EventModel{
                 // feature or target. It only accepts/refuses frozen leaves.
                 for i in 0..3{
                     let Some(y)=l[i] else{continue;};audit.proposed_leaves+=1;
-                    let evidence=confirmation_credit(&confirm,f,i,y,None,device)?;
-                    let (ok,credit)=confirm_leaf(&evidence);
+                    let (ok,credit)=confirmation_credit(&confirm,f,i,y,None,device)?;
                     if ok{
                         audit.accepted_leaves+=1;audit.gain+=credit.gain;audit.loss+=credit.loss;
                     }else{l[i]=None;}

@@ -69,18 +69,78 @@ fn discovery_pages(source:&[[u32;6]],queries:&[[u32;7]],caps:[usize;4])
 pub(super) struct DiscoveryCredit<'a>{
     record:bool,actual:Option<&'a [[u32;3]]>,cursor:usize,visits:usize,
     rows:Vec<[u32;6]>,requests:Vec<[u32;7]>,
+    decision_rows:Vec<[u32;6]>,decision_requests:Vec<[u32;7]>,
+    decision_expected:Vec<[u32;3]>,decision_actual:Option<&'a [[u32;3]]>,decision_cursor:usize,
 }
 impl<'a> DiscoveryCredit<'a>{
-    pub(super) fn native()->Self{Self{record:false,actual:None,cursor:0,visits:0,rows:Vec::new(),requests:Vec::new()}}
+    pub(super) fn native()->Self{Self{record:false,actual:None,cursor:0,visits:0,rows:Vec::new(),requests:Vec::new(),
+        decision_rows:Vec::new(),decision_requests:Vec::new(),decision_expected:Vec::new(),decision_actual:None,decision_cursor:0}}
     pub(super) fn record()->Self{Self{record:true,..Self::native()}}
     pub(super) fn replay(actual:&'a [[u32;3]])->Self{Self{actual:Some(actual),..Self::native()}}
     pub(super) fn active(&self)->bool{self.record||self.actual.is_some()}
+    pub(super) fn replay_program(actual:&'a [[u32;3]])->Result<Self,&'static str>{
+        if let Some(&[0x58334450,score,decision])=actual.first(){
+            let n=score as usize;let m=decision as usize;
+            if n==0||n.checked_add(m)!=Some(actual.len()-1)||n+m>MAX_PLAN_REQUESTS{
+                return Err("device discovery program extent");
+            }
+            let (scores,decisions)=actual[1..].split_at(n);
+            Ok(Self{actual:Some(scores),decision_actual:Some(decisions),..Self::native()})
+        }else{
+            // Legacy score-only packets are retained for non-decision
+            // test fixtures; a requested decision cannot be omitted.
+            if actual.len()>MAX_PLAN_REQUESTS{return Err("legacy discovery table extent");}
+            Ok(Self::replay(actual))
+        }
+    }
+    pub(super) fn score_index(&self)->usize{
+        if self.record{self.requests.len()}else{self.cursor}
+    }
+    // All referenced ordinary scores precede this second device stage.
+    // No native winner/acceptance bit is present in the device packet.
+    fn decision(&mut self,kind:u32,indices:&[usize],expected:[u32;3])->Result<[u32;3],&'static str>{
+        if indices.is_empty()||!self.active(){return Ok(expected);}
+        if indices.windows(2).any(|w|w[0]>=w[1])||indices.iter().any(|&i|i>=self.score_index()){
+            return Err("discovery decision source indices");
+        }
+        if self.record{
+            if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||
+                self.rows.len()+self.decision_rows.len()+indices.len()>MAX_PLAN_ROWS{
+                return Err("discovery decision extent");
+            }
+            self.visits=self.visits.checked_add(indices.len()).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery decision visit budget")?;
+            let start=self.decision_rows.len();
+            self.decision_rows.extend(indices.iter().map(|&i|[i as u32,0,0,0,0,1]));
+            self.decision_requests.push([start as u32,indices.len() as u32,kind,0,MISSING,MISSING,MISSING]);
+            self.decision_expected.push(expected);
+        }
+        if self.actual.is_some(){
+            let got=*self.decision_actual.and_then(|a|a.get(self.decision_cursor)).ok_or("missing device decision")?;
+            if got!=expected{return Err("device nonlinear decision mismatch");}
+            self.decision_cursor+=1;return Ok(got);
+        }
+        Ok(expected)
+    }
+    // Strict positive net, original enumeration order wins ties.
+    pub(super) fn signed_winner(&mut self,candidates:&[(usize,Signed)])->Result<Option<usize>,&'static str>{
+        let mut best=0u32;let mut net=0u32;
+        for (i,(_,v)) in candidates.iter().enumerate(){
+            if v.admits()&&v.gain-v.loss>net as u64{best=i as u32+1;net=(v.gain-v.loss) as u32;}
+        }
+        let ids=candidates.iter().map(|(i,_)|*i).collect::<Vec<_>>();
+        let actual=self.decision(5,&ids,[best,net,0])?;
+        Ok(actual[0].checked_sub(1).map(|i|i as usize))
+    }
+    pub(super) fn confirmed(&mut self,ids:&[usize],accepted:bool,total:Signed)->Result<bool,&'static str>{
+        let actual=self.decision(6,ids,[accepted as u32,total.gain as u32,total.loss as u32])?;
+        Ok(actual[0]==1)
+    }
     pub(super) fn begin_rows(&mut self,rs:impl Iterator<Item=[u32;6]>)
         ->Result<(usize,usize),&'static str>{
         if !self.record{return Ok((0,0));}
         let start=self.rows.len();
         for r in rs{
-            if self.rows.len()>=MAX_PLAN_ROWS||r[5]==0||r[5]>2_000_000{return Err("discovery row extent");}
+            if self.rows.len()+self.decision_rows.len()>=MAX_PLAN_ROWS||r[5]==0||r[5]>2_000_000{return Err("discovery row extent");}
             self.rows.push(r);
         }
         Ok((start,self.rows.len()-start))
@@ -88,7 +148,7 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn request(&mut self,span:(usize,usize),tail:[u32;5],expected:Signed)
         ->Result<Signed,&'static str>{
         if self.record{
-            if self.requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err("discovery request extent");}
+            if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err("discovery request extent");}
             self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery visit budget")?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
         }
@@ -175,19 +235,40 @@ impl<'a> DiscoveryCredit<'a>{
             }
             for x in [s.gain,s.loss,s.disagreements]{out.extend((x as u32).to_le_bytes());}
         }
-        out
+        if self.decision_expected.is_empty(){return out;}
+        let mut program=Vec::new();
+        for v in [0x58334450,self.requests.len() as u32,self.decision_expected.len() as u32]{
+            program.extend(v.to_le_bytes());
+        }
+        program.extend(out);
+        for row in &self.decision_expected{for v in row{program.extend(v.to_le_bytes());}}
+        program
     }
     pub(super) fn finish(&self)->Result<(),&'static str>{
         if let Some(a)=self.actual{if self.cursor!=a.len(){return Err("extra device discovery scores");}}
+        if let Some(a)=self.decision_actual{if self.decision_cursor!=a.len(){return Err("extra device decisions");}}
         Ok(())
     }
     pub(super) fn json(&self,vocab:u32)->Result<String,&'static str>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
         let pages=discovery_pages(&self.rows,&self.requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
-        if pages.len()==1{return Ok(pages[0].json(vocab,d));}
-        let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
-        Ok(format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}"))
+        if self.decision_requests.is_empty(){
+            if pages.len()==1{return Ok(pages[0].json(vocab,d));}
+            let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
+            return Ok(format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}"));
+        }
+        let decisions=discovery_pages(&self.decision_rows,&self.decision_requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
+        if pages.len()+decisions.len()>MAX_PAGES||
+            pages.iter().chain(&decisions).map(|p|p.bytes()).sum::<usize>()>MAX_PLAN_BYTES{
+            return Err("discovery program page budget");
+        }
+        let mut payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>();
+        for p in decisions{
+            payload.push(format!("{{\"schema\":\"x369.history-discovery-decisions.v1\",\"vocab\":{vocab},\"digits\":{d},\"prior_scores\":{},\"rows\":{:?},\"requests\":{:?}}}",self.requests.len(),p.rows,p.requests));
+        }
+        let payload=payload.join(",");
+        Ok(format!("{{\"schema\":\"x369.history-discovery-program.v1\",\"pages\":[{payload}]}}"))
     }
 }
 

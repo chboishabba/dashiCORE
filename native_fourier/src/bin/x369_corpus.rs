@@ -11,7 +11,7 @@ use std::{collections::HashMap,fs,io::{Read,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ARCH:&str="radix-local-v1";
-const DISCOVERY_TABLE_BYTES:usize=12*dashi_native_fourier::x369_history::MAX_DISCOVERY_SCORE_ROWS;
+const DISCOVERY_TABLE_BYTES:usize=12*(dashi_native_fourier::x369_history::MAX_DISCOVERY_SCORE_ROWS+1);
 fn fail<T>(e:&'static str)->R<T>{Err(e.into())}
 fn read(path:&Path,max:usize)->R<String>{
     let mut s=String::new();
