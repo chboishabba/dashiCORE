@@ -7,7 +7,7 @@ use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
-use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
+use std::{collections::HashMap,fs,io::{Read,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ARCH:&str="radix-local-v1";
@@ -315,6 +315,77 @@ fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
         start,end,h.windows,h.transitions,n);
     Ok(())
 }
+// Cache the ORIGINAL lowered program's predictions, not the GPU
+// credit chart. This preserves the independent native replay.
+// For the admitted all-missing reset domain the first input is the
+// full context at step one; (first, second) is the full context at
+// step two. Labels never choose a cached prediction.
+#[derive(Clone,Copy)]
+struct ReplayReadout{token:Option<u32>,word:[u32;2]}
+fn replay_readout(p:&dashi_native_fourier::x369_task::TaskPrediction)->R<ReplayReadout>{
+    if p.readout.as_words().len()!=1{return fail("packed replay readout extent");}
+    Ok(ReplayReadout{token:p.token,word:p.readout.as_words()[0]})
+}
+fn replay_score(total:&mut TokenMetrics,p:ReplayReadout,target:u32,y:[u32;2]){
+    total.tokens+=1;
+    total.exact+=(p.token==Some(target)) as u64;
+    total.invalid+=p.token.is_none() as u64;
+    // The canonical nonzero/positive masks encode each trit uniquely.
+    // One bit is charged even when BOTH mask planes differ.
+    total.trit_loss+=((p.word[0]^y[0])|(p.word[1]^y[1])).count_ones() as u64;
+}
+fn batch_replay_cached(c:&ParallelCorpus,windows:usize,chart:&ParallelChart,
+                       a:&TaskArchitecture,m:&TaskModel)->R<(TokenMetrics,usize,usize)>{
+    use std::collections::hash_map::Entry;
+    // Recheck the narrow cache domain. Never key a nonmissing or
+    // longer recurrent history by lexical IDs alone.
+    if !c.transported||windows==0||windows>c.rows.len()||chart.lexical_width>32{
+        return fail("cached original replay domain");
+    }
+    let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+    let reset=a.reset_history()?;
+    let mut targets=Vec::with_capacity(c.vocab as usize);
+    for id in 0..c.vocab{
+        let y=m.output_codes.encode(id)?;
+        if y.width()!=chart.lexical_width||y.as_words().len()!=1{
+            return fail("packed replay target extent");
+        }
+        targets.push(y.as_words()[0]);
+    }
+    let mut first=HashMap::<u32,(ReplayReadout,Vec<dashi_native_fourier::x369::Field>)>::new();
+    let mut second=HashMap::<(u32,u32),ReplayReadout>::new();
+    let mut total=TokenMetrics::default();
+    for row in &c.rows[..windows]{
+        if row.is_empty()||row.len()>2||row.iter().any(|s|
+            s.token>=c.vocab||s.target>=c.vocab||s.axes.iter().any(|a|*a!=zero)){
+            return fail("cached replay requires original one/two-step missing-support source");
+        }
+        let s=&row[0];
+        let (p,h)=match first.entry(s.token){
+            Entry::Occupied(e)=>e.into_mut(),
+            Entry::Vacant(e)=>{
+                let x=chart.frame(a,s.token,&s.axes)?;
+                let p=m.predict_field(&x,&reset)?;
+                let y=replay_readout(&p)?;
+                e.insert((y,p.next_history))
+            }
+        };
+        replay_score(&mut total,*p,s.target,targets[s.target as usize]);
+        if let Some(t)=row.get(1){
+            if s.target!=t.token{return fail("cached replay lexical continuity");}
+            let p=match second.entry((s.token,t.token)){
+                Entry::Occupied(e)=>*e.get(),
+                Entry::Vacant(e)=>{
+                    let x=chart.frame(a,t.token,&t.axes)?;
+                    let p=m.predict_field(&x,h)?;
+                    *e.insert(replay_readout(&p)?)
+                }
+            };
+            replay_score(&mut total,p,t.target,targets[t.target as usize]);
+        }
+    }
+    Ok((total,first.len(),second.len()))
+}
 fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget)->R<()>{
     let start=std::time::Instant::now();
     let h=batch_prefix(c,windows)?;
@@ -326,20 +397,19 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
     let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.transported_architecture(c.vocab)?;
     if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
     let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
-    let mut total=TokenMetrics::default();
-    for row in &c.rows[..windows]{
-        let ep=parallel_episode(&chart,&a,row)?;let z=m.evaluate_fields(&[ep])?;
-        total.tokens+=z.tokens;total.exact+=z.exact;total.invalid+=z.invalid;total.trit_loss+=z.trit_loss;
-    }
+    let replay_start=std::time::Instant::now();
+    let (total,first_contexts,second_contexts)=batch_replay_cached(c,windows,&chart,&a,&m)?;
+    let replay_ns=replay_start.elapsed().as_nanos();
     if total.tokens!=h.transitions as u64||total.trit_loss!=s.optimum.loss{
         return fail("GPU credit original native replay mismatch");
     }
     fs::create_dir_all(dir)?;
     let arch=format!("parallel-panel-v2-w{}",c.width);
     let dst=save_arch(dir,id,c.vocab,&arch,&bank)?;
-    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
+    println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"original_replay_ns\":{},\"first_contexts\":{},\"second_contexts\":{},\"original_forward_calls\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
         windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,h.digits*MEMBERS,s.work.peak_scope,
-        verified_ns,start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
+        verified_ns,replay_ns,first_contexts,second_contexts,first_contexts+second_contexts,
+        start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
     Ok(())
 }
 // Block completion uses the learned RESET-window law, not the

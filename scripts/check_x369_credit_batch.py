@@ -109,7 +109,24 @@ def main(binary,artifact_dir):
         shutil.copyfile(src,artifact_dir/"block-source.tokens")
         shutil.copyfile(cp,artifact_dir/"block-model.x369")
         e=call("parallel-eval",src,identity,cp,0,*limits)[0]
-        assert e["trit_loss"]==z["trit_loss"]
+        for key in ("tokens","trit_loss","exact","invalid"):
+            assert e[key]==z[key]
+        assert z["original_forward_calls"]==3
+        # Distinct labels on the same recurrent input must not enter
+        # the cache key. First and second predictions still come from
+        # the original lowered model and are independently replayed.
+        repeats=d/"repeated.tokens"
+        episodes=[[0,2,0],[0,2,1],[0,1,2],[0,1,2047],[2047,1024]]
+        repeats.write_text("X369PARALLEL2 2048 384 100\n"+"\n".join(row(x) for x in episodes*20)+"\n")
+        repeated_packet=call("parallel-credit-plan",repeats,100)[0]
+        repeated_table=d/"repeated.u32"
+        repeated_table.write_bytes(quotient(repeated_packet).tobytes())
+        fast=call("parallel-credit-commit",repeats,identity,100,repeated_table,d/"repeated-model",*limits)[0]
+        slow=call("parallel-eval",repeats,identity,d/"repeated-model"/fast["checkpoint"],0,*limits)[0]
+        for key in ("tokens","trit_loss","exact","invalid"):
+            assert fast[key]==slow[key]
+        assert fast["tokens"]==180 and fast["first_contexts"]==2 and fast["second_contexts"]==2
+        assert fast["original_forward_calls"]==4
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
