@@ -43,20 +43,20 @@ impl DiscoveryPage {
         // Large compact summaries additionally reference a packed
         // permutation span. Both original source and permutation stay
         // together and are rebased independently inside the same page.
-        let permutation=if q[2]==13{
+        let permutation=if matches!(q[2],13|15){
             let a=q[5] as usize;let n=q[6] as usize;
             let b=a.checked_add(n).filter(|&n|n<=source.len()).ok_or("discovery permutation span")?;
             if n==0||a<end&&start<b{return Err("overlapping discovery permutation");}
             Some((a,n))
         }else{None};
         let extra=permutation.filter(|k|!self.spans.contains_key(k)).map_or(0,|k|k.1);
-        let rows=self.rows.len()+if old.is_some(){0}else{count}+extra;
+        let rows=self.rows.len()+(if old.is_some(){0}else{count})+extra;
         let requests=self.requests.len()+1;
         let visits=self.visits+count+permutation.map_or(0,|k|k.1);
         let log=count.next_power_of_two().trailing_zeros() as usize;
-        let sort_work=self.sort_work+if q[2]==11{count.next_power_of_two()*(1+log*(log+1)/2)}else{0};
-        let sort_requests=self.sort_requests+usize::from(q[2]==11);
-        let ordered_work=self.ordered_work+if q[2]==13{count}else{0};
+        let sort_work=self.sort_work+if matches!(q[2],11|14){count.next_power_of_two()*(1+log*(log+1)/2)}else{0};
+        let sort_requests=self.sort_requests+(matches!(q[2],11|14) as usize);
+        let ordered_work=self.ordered_work+if matches!(q[2],13|15){count}else{0};
         if sort_work>32_000_000||sort_requests>8192||ordered_work>8_000_000||
             rows>caps[0]||requests>caps[1]||visits>caps[2]||
             4*(6*rows+7*requests)>caps[3]{return Ok(false);}
@@ -209,21 +209,33 @@ impl<'a> DiscoveryCredit<'a>{
     }
     pub(super) fn geometry_summary(&mut self,span:(usize,usize),code:u32,base:u32,
         order:Option<&[u32]>,expected:[u32;3])->Result<(),&'static str>{
-        let tail=if let Some(order)=order{
-            if self.record&&order.len()!=span.1{return Err("compact geometry permutation extent");}
-            let perm=self.begin_rows(order.chunks(4).map(|c|{
-                let mut r=[MISSING,MISSING,MISSING,0x20000000,MISSING,1];
-                for (i,&v) in c.iter().enumerate(){r[[0,1,2,4][i]]=v;}
-                r
-            }))?;
-            [13,code,base,perm.0 as u32,perm.1 as u32]
-        }else{[11,code,base,MISSING,MISSING]};
+        let tail=self.compact_tail(span,code,base,order,false)?;
         let got=self.request(span,tail,
             Signed{gain:expected[0] as u64,loss:expected[1] as u64,disagreements:expected[2] as u64})?;
         if [got.gain as u32,got.loss as u32,got.disagreements as u32]!=expected{
             return Err("compact geometry summary mismatch");
         }
         Ok(())
+    }
+    fn compact_tail(&mut self,span:(usize,usize),code:u32,base:u32,order:Option<&[u32]>,event:bool)
+        ->Result<[u32;5],&'static str>{
+        Ok(if let Some(order)=order{
+            if self.record&&order.len()!=span.1{return Err("compact permutation extent");}
+            let perm=self.begin_rows(order.chunks(4).map(|c|{
+                let mut r=[MISSING,MISSING,MISSING,0x20000000,MISSING,1];
+                for (i,&v) in c.iter().enumerate(){r[[0,1,2,4][i]]=v;}
+                r
+            }))?;
+            [if event{15}else{13},code,base,perm.0 as u32,perm.1 as u32]
+        }else{[if event{14}else{11},code,base,MISSING,MISSING]})
+    }
+    pub(super) fn compact_event_modes(&mut self,span:(usize,usize),code:u32,order:Option<&[u32]>,
+        expected:[Option<u32>;3])->Result<[Option<u32>;3],&'static str>{
+        if !self.active(){return Ok(expected);}
+        let tail=self.compact_tail(span,code,MISSING,order,true)?;
+        let e=expected.map(|x|x.unwrap_or(MISSING));
+        let got=self.request(span,tail,Signed{gain:e[0] as u64,loss:e[1] as u64,disagreements:e[2] as u64})?;
+        Ok([got.gain,got.loss,got.disagreements].map(|v|if v==MISSING as u64{None}else{Some(v as u32)}))
     }
     pub(super) fn compact_geometry_winner(&mut self,ids:&[usize],winner:Option<usize>,hits:u64,gain:u64)
         ->Result<Option<usize>,&'static str>{
@@ -283,7 +295,7 @@ impl<'a> DiscoveryCredit<'a>{
         ->Result<Signed,&'static str>{
         if self.record{
             if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err(self.extent_refusal("discovery request extent"));}
-            self.visits=self.visits.checked_add(span.1+if tail[0]==13{tail[4] as usize}else{0}).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
+            self.visits=self.visits.checked_add(span.1+if matches!(tail[0],13|15){tail[4] as usize}else{0}).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
         }
         if let Some(actual)=self.actual{
@@ -344,7 +356,7 @@ impl<'a> DiscoveryCredit<'a>{
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
-                if q[2]==11||q[2]==13{
+                if matches!(q[2],11|13|14|15){
                     // Independent reference by sparse target/feature counts.
                     // Process the complete span once, below this row loop.
                     continue;
@@ -378,7 +390,7 @@ impl<'a> DiscoveryCredit<'a>{
                 let y=q[4+(a/3u32.pow(q[3])%3) as usize];
                 if y!=MISSING{s.add_weight(r[3],y,r[4],r[5] as u64);}
             }
-            if q[2]==11||q[2]==13{
+            if matches!(q[2],11|13|14|15){
                 let mut fit=Bins::new();let mut val=Bins::new();
                 for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
                     let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
@@ -391,10 +403,16 @@ impl<'a> DiscoveryCredit<'a>{
                     }};
                     add_weight((if r[3]&64!=0{&mut val}else{&mut fit}).entry(k).or_default(),r[4],r[5] as u64);
                 }
-                let base=if q[3]==MISSING{mode(&fit[&0]).unwrap().0}else{q[4]};
-                s.gain=fit.values().map(|c|mode(c).unwrap().1).sum();
-                s.loss=val.iter().map(|(&k,c)|c.get(&predict_bin(&fit,k,base)).copied().unwrap_or(0)).sum();
-                s.disagreements=base as u64;
+                if matches!(q[2],14|15){
+                    let v=[0,1,2].map(|k|fit.get(&k).filter(|c|c.values().sum::<u64>()>=2)
+                        .and_then(mode).map_or(MISSING,|x|x.0) as u64);
+                    s=Signed{gain:v[0],loss:v[1],disagreements:v[2]};
+                }else{
+                    let base=if q[3]==MISSING{mode(&fit[&0]).unwrap().0}else{q[4]};
+                    s.gain=fit.values().map(|c|mode(c).unwrap().1).sum();
+                    s.loss=val.iter().map(|(&k,c)|c.get(&predict_bin(&fit,k,base)).copied().unwrap_or(0)).sum();
+                    s.disagreements=base as u64;
+                }
             }
             for x in [s.gain,s.loss,s.disagreements]{out.extend((x as u32).to_le_bytes());}
         }
@@ -418,7 +436,7 @@ impl<'a> DiscoveryCredit<'a>{
         let dh=lasts.partition_point(|&end|end<=hi);
         if hi-lo+dh-dl>limit{return Err("resident shard request budget");}
         let visits=self.requests[lo..hi].iter().chain(&self.decision_requests[dl..dh])
-            .map(|q|q[1] as usize+if q[2]==13{q[6] as usize}else{0}).sum::<usize>();
+            .map(|q|q[1] as usize+if matches!(q[2],13|15){q[6] as usize}else{0}).sum::<usize>();
         if visits>MAX_SHARD_VISITS{return Err("resident shard visit budget");}
         let pages=discovery_pages(&self.rows,&self.requests[lo..hi],[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
         let mut page_count=pages.len();let mut bytes=pages.iter().map(|p|p.bytes()).sum::<usize>();

@@ -361,10 +361,10 @@ def _validate_compact_permutation(data,start,count,code,perm,words):
         raise ValueError("history compact permutation order")
 
 def discovery_request_visits(q):
-    return q[1]+(q[6] if q[2]==13 else 0)
+    return q[1]+(q[6] if q[2] in (13,15) else 0)
 
 def discovery_sort_work(q):
-    if q[2]!=11:return 0
+    if q[2] not in (11,14):return 0
     log=(q[1]-1).bit_length()
     return (1<<log)*(1+log*(log+1)//2)
 
@@ -432,15 +432,18 @@ def validate_history_discovery_packet(p):
         fusion_count=fusion_prefix[start+count]-fusion_prefix[start]
         compact_count=compact_prefix[start+count]-compact_prefix[start]
         permutation_count=perm_prefix[start+count]-perm_prefix[start]
-        if bank in (11,13):
+        if bank in (11,13,14,15):
             kind=digit&3;a=(digit>>2)&15;b=(digit>>6)&15
             valid=(digit==nil and leaves[0]==nil) or (digit<1024 and leaves[0]<vocab and (
                 (kind==0 and a<6 and b==0) or (kind==1 and a<6 and b<d) or (kind==2 and a<d and b<d)))
             v=val_prefix[start+count]-val_prefix[start]
-            if (p["schema"]!="x369.history-discovery.v3" or compact_count!=count or not 0<v<count or
-                not valid):
-                raise ValueError("history compact geometry request")
-            if bank==11:
+            if bank in (14,15):
+                valid=(raw_count==count and not compact_count and digit<1024 and kind==1 and a<3 and b<d and leaves[0]==nil)
+            else:
+                valid=valid and compact_count==count and 0<v<count
+            if p["schema"]!="x369.history-discovery.v3" or not valid:
+                raise ValueError("history compact fitting request")
+            if bank in (11,14):
                 if count>1024 or leaves[1:]!=[nil,nil]:
                     raise ValueError("history compact workgroup extent")
                 sort_work+=discovery_sort_work(row);sort_requests+=1

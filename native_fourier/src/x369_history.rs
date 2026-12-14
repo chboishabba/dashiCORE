@@ -269,7 +269,6 @@ impl Model{
             let base=mode(&fit).unwrap().0;
             let base_hits=rs.iter().filter(|r|held(r.g)&&r.y==base).map(|r|r.n).sum::<u64>();
             let mut best=None;let mut best_ordinal=None;let mut best_hits=base_hits;let mut best_gain=0;
-            let mut fit_decision=Vec::new();
             let cached=reuse.filter(|(_,affected)|!affected.contains(&key)).map(|(old,_)|old);
             if let Some(old)=cached{
                 if old.two.get(&key)!=m.two.get(&key){return Err("unchanged fibre prior mode mismatch");}
@@ -292,56 +291,32 @@ impl Model{
                 });
                 Some(order)
             };
-            let (fit_span,val_span,all_span)=if device_select{
-                (if compact{(0,0)}else{history_fit_span(&rs,Some(false),device)?},
-                 if compact{(0,0)}else{history_fit_span(&rs,Some(true),device)?},
-                 history_fit_span(&rs,None,device)?)
-            }else{((0,0),(0,0),(0,0))};
+            let all_span=if device_select{history_fit_span(&rs,None,device)?}else{(0,0)};
             let mut compact_ids=Vec::new();
+            let parent_hits=mode(&fit).unwrap().1;
             let compact_span=if compact{
                 let span=device.geometry_rows(rs.iter().map(|r|
                     (std::array::from_fn(|i|r.h.0[i+2]),r.y,r.n,held(r.g))))?;
                 compact_ids.push(device.score_index());
                 device.geometry_summary(span,MISSING,MISSING,sorted_order(None).as_deref(),
-                    [mode(&fit).unwrap().1 as u32,base_hits as u32,base])?;
+                    [parent_hits as u32,base_hits as u32,base])?;
                 span
             }else{(0,0)};
-            if device_select&&!compact{
-                for (partition,tag) in [(false,10),(true,11)]{
-                    let mut c=Counts::new();
-                    for r in rs.iter().filter(|r|held(r.g)==partition){add_weight(&mut c,r.y,r.n);}
-                    let expected=Bins::from([(0,c)]);
-                    let start=device.score_index();
-                    let got=device.histogram(rs.iter().filter(|r|held(r.g)==partition).map(|r|(0,r.y,r.n)),expected)?;
-                    histogram_refs(&mut fit_decision,start,&got,0,tag);
-                }
-            }
             for (ordinal,&f) in candidates.iter().enumerate(){
-                let start=device.score_index();
-                let child=if cached.is_some()||compact{bins(&rs,f,&m.pack,true)}else{device_bins(&rs,f,&m.pack,Some(false),fit_span,device)?};
-                if device_select&&!compact{histogram_refs(&mut fit_decision,start,&child,ordinal+1,12);}
+                let child=bins(&rs,f,&m.pack,true);
                 let gain=split_gain(&child,&fit)?;
+                if gain==0&&!compact{continue;}
+                let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y)
+                    .map(|r|r.n).sum::<u64>();
                 if compact{
-                    let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y)
-                        .map(|r|r.n).sum::<u64>();
                     compact_ids.push(device.score_index());
                     device.geometry_summary(compact_span,f.fit_code(),base,sorted_order(Some(f)).as_deref(),
-                        [(mode(&fit).unwrap().1+gain) as u32,hits as u32,base])?;
-                    if gain>0&&hits>best_hits{best=Some(f);best_ordinal=Some(ordinal);best_hits=hits;best_gain=gain;}
-                    continue;
+                        [(parent_hits+gain) as u32,hits as u32,base])?;
                 }
-                if gain==0{continue;}
-                let hits=if cached.is_none()&&device.active(){
-                    let start=device.score_index();
-                    let validation=device_bins(&rs,f,&m.pack,Some(true),val_span,device)?;
-                    histogram_refs(&mut fit_decision,start,&validation,ordinal+1,13);
-                    validation.iter().map(|(&k,c)|c.get(&predict_bin(&child,k,base)).copied().unwrap_or(0)).sum()
-                }else{rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>()};
-                if hits>best_hits{best=Some(f);best_ordinal=Some(ordinal);best_hits=hits;best_gain=gain;}
+                if gain>0&&hits>best_hits{best=Some(f);best_ordinal=Some(ordinal);best_hits=hits;best_gain=gain;}
             }
             if device_select{
-                let chosen=if compact{device.compact_geometry_winner(&compact_ids,best_ordinal,best_hits,best_gain)?}
-                    else{device.geometry_winner(&fit_decision,best_ordinal,best_hits,best_gain)?};
+                let chosen=device.compact_geometry_winner(&compact_ids,best_ordinal,best_hits,best_gain)?;
                 best=chosen.map(|i|candidates[i]);
             }
             if let Some(old)=cached{

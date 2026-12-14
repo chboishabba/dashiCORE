@@ -288,14 +288,15 @@ fn event_fit_span(rows:&[&EventObs],device:&mut DiscoveryCredit<'_>)->Result<(us
     device.begin_fit(rows.iter().map(|r|([r.state.bank[0],r.state.bank[1],r.state.bank[2],MISSING,MISSING,MISSING],r.y,r.n)))
 }
 fn fitted_event_leaves(rows:&[&EventObs],f:ReadFeature,span:(usize,usize),device:&mut DiscoveryCredit<'_>)->Result<[Option<u32>;3],&'static str>{
-    let expected=table(rows,f,false);
-    let bins=expected.into_iter().enumerate().filter(|(_,c)|!c.is_empty()).map(|(k,c)|(k as u32,c)).collect();
-    let start=device.score_index();
-    let mut got=device.raw_histogram(span,1|((f.bank as u32)<<2)|((f.digit as u32)<<6),bins)?;
-    let mut refs=Vec::new();
-    if device.active(){histogram_refs(&mut refs,start,&got,0,14);}
-    let counts=std::array::from_fn(|i|got.remove(&(i as u32)).unwrap_or_default());
-    device.event_modes(&refs,leaves(&counts))
+    let expected=leaves(&table(rows,f,false));
+    if !device.active(){return Ok(expected);}
+    let order=if rows.len()>1024{
+        let mut order=(0..rows.len() as u32).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&i|{
+            let r=rows[i as usize];(r.state.digit(f.bank,f.digit),r.y,i)
+        });Some(order)
+    }else{None};
+    device.compact_event_modes(span,1|((f.bank as u32)<<2)|((f.digit as u32)<<6),order.as_deref(),expected)
 }
 fn leaves(c:&[Counts;3])->[Option<u32>;3]{
     std::array::from_fn(|i|if c[i].values().sum::<u64>()>=2{mode(&c[i]).map(|v|v.0)}else{None})

@@ -198,6 +198,41 @@ void ordered_summary(uint q,uint start,uint count,uint code,uint base,uint perm)
  }
  scores[3u*q]=fitHits;scores[3u*q+1u]=valHits;scores[3u*q+2u]=base;
 }
+// Direct event modes: count the original three digit bins and refuse
+// singleton/missing leaves. The same sorting machinery is reused.
+void compact_event(uint q,uint start,uint count,uint code,uint lane){
+ if(count>1024u||count==0u){if(lane==0u)bad_decision(q);return;}
+ compact_sort(count,start,code,lane);
+ if(lane!=0u)return;
+ uint best[3]=uint[3](NIL,NIL,NIL);uint at=0u;
+ while(at<count){
+  uint k=compactKeys[at],mass=0u,hits=0u,y0=NIL;
+  while(at<count&&compactKeys[at]==k){
+   uint y=compactTargets[at],n=0u;
+   while(at<count&&compactKeys[at]==k&&compactTargets[at]==y)n+=compactWeights[at++];
+   mass+=n;if(n>hits){hits=n;y0=y;}
+  }
+  if(k<3u&&mass>=2u)best[k]=y0;
+ }
+ for(uint i=0u;i<3u;i++)scores[3u*q+i]=best[i];
+}
+void ordered_event(uint q,uint start,uint count,uint code,uint perm){
+ uint best[3]=uint[3](NIL,NIL,NIL);uint at=0u;
+ while(at<count){
+  uint j=6u*(start+perm_index(perm,at)),k=raw_key(j,code),mass=0u,hits=0u,y0=NIL;
+  while(at<count){
+   j=6u*(start+perm_index(perm,at));if(raw_key(j,code)!=k)break;
+   uint y=x[j+4u],n=0u;
+   while(at<count){
+    j=6u*(start+perm_index(perm,at));if(raw_key(j,code)!=k||x[j+4u]!=y)break;
+    n+=x[j+5u];at++;
+   }
+   mass+=n;if(n>hits){hits=n;y0=y;}
+  }
+  if(k<3u&&mass>=2u)best[k]=y0;
+ }
+ for(uint i=0u;i<3u;i++)scores[3u*q+i]=best[i];
+}
 void compact_winner(uint q,uint start,uint count){
  if(count<2u){bad_decision(q);return;}
  uint p0=meta(start,0u),parent=prior[3u*p0],baseline=prior[3u*p0+1u],base=prior[3u*p0+2u];
@@ -237,6 +272,8 @@ void main(){
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
  if(bank==11u){compact_summary(q,start,count,digit,x[at+4u],lane);return;}
  if(bank==13u){if(lane==0u)ordered_summary(q,start,count,digit,x[at+4u],x[at+5u]);return;}
+ if(bank==14u){compact_event(q,start,count,digit,lane);return;}
+ if(bank==15u){if(lane==0u)ordered_event(q,start,count,digit,x[at+5u]);return;}
  if(bank==12u){if(lane==0u)compact_winner(q,start,count);return;}
  if(bank==9u){if(lane==0u)geometry(q,start,count);return;}
  if(bank==10u){if(lane==0u)event_modes(q,start,count);return;}
