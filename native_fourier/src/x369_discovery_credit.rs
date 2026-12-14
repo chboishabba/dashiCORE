@@ -100,6 +100,7 @@ impl<'a> DiscoveryCredit<'a>{
     // No native winner/acceptance bit is present in the device packet.
     fn decision(&mut self,kind:u32,indices:&[usize],expected:[u32;3])->Result<[u32;3],&'static str>{
         if indices.is_empty()||!self.active(){return Ok(expected);}
+        if indices.len()>65_535{return Err("discovery decision span budget");}
         if indices.windows(2).any(|w|w[0]>=w[1])||indices.iter().any(|&i|i>=self.score_index()){
             return Err("discovery decision source indices");
         }

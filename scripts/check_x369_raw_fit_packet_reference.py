@@ -109,8 +109,8 @@ def validator_check(path):
     # All new envelope paths consume the exact same preflight-bound validator.
     pages=dict(schema='x369.history-discovery-pages.v1',pages=[deepcopy(p),deepcopy(p)])
     returned,extent=mod.history_discovery_pages(pages)
-    assert returned==pages['pages'] and extent==dict(candidate_count=4,weighted_rows=4,discovery_pages=2)
-    assert mod.history_discovery_pages(p)[1]==dict(candidate_count=2,weighted_rows=2,discovery_pages=1)
+    assert returned==pages['pages'] and extent==dict(candidate_count=4,weighted_rows=4,discovery_pages=2,score_rows=4,decision_rows=0)
+    assert mod.history_discovery_pages(p)[1]==dict(candidate_count=2,weighted_rows=2,discovery_pages=1,score_rows=2,decision_rows=0)
     refused=[]
     for value in ([],[p],[p]*65,[p,{'schema':'x369.history-discovery.v1'}]):
         refused.append(dict(schema=pages['schema'],pages=value))

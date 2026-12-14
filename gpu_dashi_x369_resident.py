@@ -27,7 +27,7 @@ class ResidentX369(ResidentFourier):
         self.generation=self.weld_generation or (isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1')
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
         self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
-        self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3','x369.history-discovery-pages.v1')
+        self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3','x369.history-discovery-pages.v1','x369.history-discovery-program.v1')
         self.table=self.credit or self.block or self.repair or self.discovery
         if self.discovery:
             pages,extent=history_discovery_pages(packet)
@@ -35,6 +35,7 @@ class ResidentX369(ResidentFourier):
             # Native scores are never included in these arrays.
             self._discovery_steps=tuple(validate_history_discovery_packet(p)[2][0] for p in pages)
             self._discovery_extent=extent
+            self._discovery_prior=tuple(p.get("prior_scores",0) for p in pages)
         else:
             bank,h,steps=(validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_weld_generation_packet if self.weld_generation else validate_generation_packet if self.generation else validate_packet)(packet)
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
@@ -195,7 +196,7 @@ class ResidentX369(ResidentFourier):
         self._page_score_prefix=Prefix(generation,owner,total_bytes//4)
         self._page_cmd=self._command()
 
-    def _record_discovery_page(self,step,offset,final):
+    def _record_discovery_page(self,step,offset,final,prior=0):
         # This command buffer and descriptor set are reused only after
         # confirmed retirement, not merely a returned queue submission.
         if self._pending or self._poisoned or self._closed:
@@ -223,10 +224,13 @@ class ResidentX369(ResidentFourier):
         self._copy(cmd,self._page_upload[0],self._page_source[0],n)
         self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
-        # Only bindings 0 and 6 are accessed by the discovery shader.
-        # The remaining bindings satisfy the existing eight-binding layout.
+        # Decision pages additionally consume the original retired score
+        # prefix, never their own output. Bind only the declared span.
         infos=[(self._page_dummy,4)]*8
         infos[0]=(self._page_source,n);infos[6]=(self._page_scratch,size)
+        if prior:
+            if 12*prior>offset:raise ValueError("discovery decision before source prefix")
+            infos[1]=(self._page_scores,12*prior)
         writes=[vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             dstSet=self._page_set,dstBinding=j,descriptorCount=1,
             descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -247,6 +251,7 @@ class ResidentX369(ResidentFourier):
             (self._page_y_prefix,"replace",0,size//4),
             (self._page_y_prefix,"read",0,size//4),
             (self._page_score_prefix,"extend",offset//4,(offset+size)//4)]
+        if prior:effects.insert(-1,(self._page_score_prefix,"read",0,3*prior))
         if final:
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT)
@@ -262,7 +267,7 @@ class ResidentX369(ResidentFourier):
         start=time.perf_counter();submit_ms=0;offset=0
         steps=self._discovery_steps
         for i,step in enumerate(steps):
-            self._record_discovery_page(step,offset,i+1==len(steps))
+            self._record_discovery_page(step,offset,i+1==len(steps),self._discovery_prior[i])
             try:
                 submit_ms+=self._submit(self._page_cmd,timeout_ns=self._fence_timeout_ns)
             except BaseException:

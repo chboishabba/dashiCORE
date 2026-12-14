@@ -4,6 +4,8 @@
 // No float type, atomics across candidates, or host oracle upload.
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Source { uint x[]; };
+// Only the nonlinear decision stage reads the already retired score prefix.
+layout(std430,binding=1) readonly buffer RetainedScores { uint prior[]; };
 layout(std430,binding=6) writeonly buffer Scores { uint scores[]; };
 layout(push_constant) uniform Params { uint width; uint words; uint rows; uint k; } p;
 shared uint gain[64];shared uint loss[64];shared uint disagreements[64];
@@ -25,11 +27,32 @@ uint raw_key(uint j,uint code){
  if(kind==1u)return trit(address(j,a),b);
  return trit(address(j,0u),a)+4u*trit(address(j,1u),b);
 }
+void decide(uint q,uint start,uint count,uint kind){
+ uint winner=0u,net=0u,g=0u,l=0u,n=0u,pos=0u,neg=0u;
+ bool bad=false;
+ for(uint i=0u;i<count;i++){
+  uint index=x[6u*(start+i)],a=prior[3u*index],b=prior[3u*index+1u],c=prior[3u*index+2u];
+  if(a>2000000u||b>2000000u||c>2000000u||a+b>c){bad=true;break;}
+  if(kind==5u){
+   if(c>=8u&&a>b&&a-b>net){winner=i+1u;net=a-b;}
+  }else{
+   g+=a;l+=b;n+=c;pos+=a>b?1u:0u;neg+=b>a?1u:0u;
+   if(n>2000000u){bad=true;break;}
+  }
+ }
+ if(bad){scores[3u*q]=NIL;scores[3u*q+1u]=NIL;scores[3u*q+2u]=NIL;return;}
+ if(kind==5u){scores[3u*q]=winner;scores[3u*q+1u]=net;scores[3u*q+2u]=0u;}
+ else{
+  scores[3u*q]=(n>=8u&&g>l&&pos>=2u&&pos>neg)?1u:0u;
+  scores[3u*q+1u]=g;scores[3u*q+2u]=l;
+ }
+}
 void main(){
  uint q=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
  if(q>=p.width||p.words!=3u||p.k!=p.width)return;
  uint at=6u*p.rows+7u*q;
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
+ if(bank==5u||bank==6u){if(lane==0u)decide(q,start,count,bank);return;}
  uint g=0u,l=0u,n=0u;
  for(uint i=lane;i<count;i+=64u){
   uint j=6u*(start+i),target=x[j+4u],weight=x[j+5u];

@@ -256,8 +256,43 @@ def validate_weld_generation_packet(p):
         offsets[3],len(deep),offsets[4],offsets[5]],dtype=np.uint32)
     return bank,h,[(flat(p["prompt"]),meta,(384,12,1,1))]
 
+def _validate_history_decision_page(p):
+    """A selector may refer only to the original, earlier signed-score prefix."""
+    if type(p) is not dict or set(p)!={"schema","vocab","digits","prior_scores","rows","requests"}:
+        raise ValueError("history decision schema")
+    vocab,d,prior=_ints([p["vocab"],p["digits"],p["prior_scores"]],3)
+    if not 2<=vocab<=65536 or not 1<=d<=11 or not 3**(d-1)<vocab<=3**d or not 1<=prior<=262140:
+        raise ValueError("history decision chart/prefix")
+    rows,requests=p["rows"],p["requests"];nil=0xffffffff
+    if type(rows) is not list or type(requests) is not list or not 1<=len(rows)<=1_000_000 or not 1<=len(requests)<=65535:
+        raise ValueError("history decision extent")
+    if 4*(6*len(rows)+7*len(requests))>24<<20:
+        raise ValueError("history decision payload")
+    for r in rows:
+        _ints(r,6)
+        if not r[0]<prior or r[1:]!=[0,0,0,0,1]:
+            raise ValueError("history decision original score reference")
+    visits=0
+    for q in requests:
+        start,count,kind,digit,*leaves=_ints(q,7)
+        if (not start<len(rows) or not 1<=count<=min(65535,len(rows)-start) or
+            kind not in (5,6) or (kind==5 and count>3*d) or digit or leaves!=[nil]*3):
+            raise ValueError("history decision request")
+        ids=[r[0] for r in rows[start:start+count]]
+        if any(a>=b for a,b in zip(ids,ids[1:])):
+            raise ValueError("history decision order/duplicate")
+        visits+=count
+        if visits>100_000_000:raise ValueError("history decision visit budget")
+    bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
+    h=np.zeros((1,2),dtype=np.uint32)
+    data=np.concatenate((np.asarray(rows,dtype=np.uint32).reshape(-1),
+        np.asarray(requests,dtype=np.uint32).reshape(-1)))
+    return bank,h,[(data,np.zeros(1,dtype=np.int32),(len(requests),3,len(rows),len(requests)))]
+
 def validate_history_discovery_packet(p):
     """Bounded original weighted candidate inputs; no oracle scores."""
+    if type(p) is dict and p.get("schema")=="x369.history-discovery-decisions.v1":
+        return _validate_history_decision_page(p)
     if type(p) is not dict or set(p)!={"schema","vocab","digits","rows","requests"} or p["schema"] not in ("x369.history-discovery.v1","x369.history-discovery.v2","x369.history-discovery.v3"):
         raise ValueError("history discovery schema")
     vocab,d=_ints([p["vocab"],p["digits"]],2)
@@ -316,33 +351,47 @@ def validate_history_discovery_packet(p):
 
 
 def history_discovery_pages(plan):
-    """Validate every physical page before admission; retain logical request order.
-
-    No score arithmetic, candidate selection or device execution here.
-    Each page is an ordinary independently bounded packet. The enclosing
-    manifest is sealed by the existing registered dispatch digest.
+    """Validate the complete ordinary-score -> nonlinear-decision program.
+    All scores are retained device-side until the complete ordered readback.
+    No score arithmetic, decision or device execution occurs here.
     """
     if type(plan) is not dict:
         raise ValueError("history discovery plan")
-    if plan.get("schema")=="x369.history-discovery-pages.v1":
+    program=plan.get("schema")=="x369.history-discovery-program.v1"
+    if program or plan.get("schema")=="x369.history-discovery-pages.v1":
         if set(plan)!={"schema","pages"} or type(plan["pages"]) is not list or not 2<=len(plan["pages"])<=64:
             raise ValueError("history discovery page envelope")
         pages=plan["pages"]
-        if any(type(p) is not dict or p.get("schema")!="x369.history-discovery.v3" for p in pages):
+        allowed=("x369.history-discovery.v3","x369.history-discovery-decisions.v1") if program else ("x369.history-discovery.v3",)
+        if any(type(p) is not dict or p.get("schema") not in allowed for p in pages):
             raise ValueError("history discovery page schema")
     else:
+        if plan.get("schema")=="x369.history-discovery-decisions.v1":
+            raise ValueError("unbound history decision prefix")
         pages=[plan]
-    requests=rows=visits=payload=0
-    chart=None
+    requests=rows=visits=payload=score_rows=decision_rows=0
+    chart=None;signed=[]
     for p in pages:
         validate_history_discovery_packet(p)
         here=(p["vocab"],p["digits"])
         if chart is not None and here!=chart:
             raise ValueError("history discovery mixed charts")
         chart=here
+        if p["schema"]=="x369.history-discovery-decisions.v1":
+            if not program or p["prior_scores"]!=score_rows or not score_rows:
+                raise ValueError("history decision prefix not bound")
+            if any(not signed[r[0]] for r in p["rows"]):
+                raise ValueError("history decision references non-signed score")
+            decision_rows+=len(p["requests"])
+        else:
+            if decision_rows:raise ValueError("ordinary score after nonlinear decisions")
+            signed.extend(q[2]<3 for q in p["requests"])
+            score_rows+=len(p["requests"])
         requests+=len(p["requests"]);rows+=len(p["rows"])
         visits+=sum(q[1] for q in p["requests"])
         payload+=4*(6*len(p["rows"])+7*len(p["requests"]))
         if requests>262_140 or visits>400_000_000 or payload>96<<20:
             raise ValueError("history discovery aggregate page budget")
-    return pages,dict(candidate_count=requests,weighted_rows=rows,discovery_pages=len(pages))
+    if program and not decision_rows:raise ValueError("empty nonlinear decision stage")
+    return pages,dict(candidate_count=requests,weighted_rows=rows,discovery_pages=len(pages),
+        score_rows=score_rows,decision_rows=decision_rows)
