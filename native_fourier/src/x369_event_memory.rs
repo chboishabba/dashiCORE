@@ -105,6 +105,64 @@ impl EventCredit{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct ReadFeature{bank:usize,digit:usize}
 struct Rule{feature:ReadFeature,leaves:[Option<u32>;3]}
+struct DeepRule{root:ReadFeature,children:BTreeMap<u32,Rule>}
+#[derive(Default)]
+struct DeepAudit{proposed:usize,accepted:usize,gain:u64,loss:u64}
+fn recursive_readout(r:&DeepRule,s:EventState,base:u32)->u32{
+    r.children.get(&s.digit(r.root.bank,r.root.digit))
+        .map_or(base,|c|select(c.feature,&c.leaves,s,base))
+}
+// Fit and discover a second coordinate inside each first-coordinate
+// fibre. Confirmation never searches an alternative. Each accepted
+// leaf must beat both possible parent outputs (suffix and frozen root)
+// on independent original asset groups, so refusal of the root cannot
+// manufacture confirmation credit. This is a depth-two bound.
+fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
+    discovery:&[(&EventObs,u32)],confirm:&[(&EventObs,u32)],d:usize,audit:&mut DeepAudit)
+    ->Option<DeepRule>{
+    let mut children=BTreeMap::new();
+    for i in 0..3u32{
+        let fit=fit.iter().copied().filter(|r|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
+        let discover=discovery.iter().copied().filter(|(r,_)|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
+        let verify=confirm.iter().copied().filter(|(r,_)|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
+        if fit.len()<16||discover.len()<8||verify.len()<8||
+            fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
+        let mut best=None;let mut best_net=0i64;
+        for bank in 0..BANKS{for digit in 0..d{
+            let z=ReadFeature{bank,digit};
+            if z==f{continue;}
+            let l=leaves(&table(&fit,z,false));
+            let mut signed=Signed::default();
+            for &(r,suffix) in &discover{
+                let parent=root[i as usize].unwrap_or(suffix);
+                signed.add(parent,select(z,&l,r.state,parent),r.y);
+            }
+            let net=signed.gain as i64-signed.loss as i64;
+            if signed.admits()&&net>best_net{best=Some((z,l));best_net=net;}
+        }}
+        if let Some((z,mut l))=best{
+            for j in 0..3{
+                let Some(y)=l[j] else{continue;};
+                if root[i as usize]==Some(y){l[j]=None;continue;}
+                audit.proposed+=1;
+                let mut suffix_credit=BTreeMap::<u32,Signed>::new();
+                let mut parent_credit=BTreeMap::<u32,Signed>::new();
+                for &(r,suffix) in &verify{
+                    if r.state.digit(z.bank,z.digit)==j as u32{
+                        suffix_credit.entry(r.g).or_default().add(suffix,y,r.y);
+                        parent_credit.entry(r.g).or_default().add(root[i as usize].unwrap_or(suffix),y,r.y);
+                    }
+                }
+                let (a,credit)=confirm_leaf(&suffix_credit);
+                let (b,_)=confirm_leaf(&parent_credit);
+                if a&&b{audit.accepted+=1;audit.gain+=credit.gain;audit.loss+=credit.loss;}
+                else{l[j]=None;}
+            }
+            if l.iter().any(Option::is_some){children.insert(i,Rule{feature:z,leaves:l});}
+        }
+    }
+    if children.is_empty(){None}else{Some(DeepRule{root:f,children})}
+}
 fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
     let mut out:[Counts;3]=std::array::from_fn(|_|Counts::new());
     for r in rows{
@@ -140,6 +198,7 @@ pub struct EventModel{
     gate_tokens:u64,gate_gain:u64,gate_loss:u64,work:usize,
     confirmed:Option<Confirmation>,
     fusion:Option<BTreeMap<Stratum,Signed>>,
+    deep:BTreeMap<Key,DeepRule>,deep_audit:DeepAudit,
 }
 impl EventModel{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
@@ -180,19 +239,19 @@ impl EventModel{
         drop(base);drop(shadow);drop(obs);
         let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("event refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("event final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None,deep:BTreeMap::new(),deep_audit:DeepAudit::default()})
     }
     /// Three disjoint training asset roles: fit, discovery, confirmation.
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
     /// confirmation outcomes. Fall back to the stronger suffix control.
     pub fn learn_confirmed(s:&Source,b:Budget)->Result<Self,&'static str>{
-        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b)
+        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b,false)
     }
-    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget)->Result<Self,&'static str>{
+    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool)->Result<Self,&'static str>{
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
         if obs.len().saturating_mul(12)>b.cells{return Err("confirmed event cells");}
-        let feature_work=obs.len().checked_mul(BANKS*d*4+24).ok_or("confirmed event work")?;
+        let feature_work=obs.len().checked_mul(BANKS*d*(if recursive{8}else{4})+24).ok_or("confirmed event work")?;
         let fit_source=obs.iter().filter(|r|role(r.g)==2)
             .map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
         let asset_counts:[usize;3]=std::array::from_fn(|i|obs.iter().filter(|r|role(r.g)==i)
@@ -204,6 +263,7 @@ impl EventModel{
         let mut rules=BTreeMap::new();let mut live=[false;BANKS];
         let mut gate_tokens=0u64;let mut gate_gain=0u64;let mut gate_loss=0u64;
         let mut audit=Confirmation{asset_counts,..Confirmation::default()};
+        let mut deep=BTreeMap::new();let mut deep_audit=DeepAudit::default();
         for (key,rs) in groups{
             let fit=rs.iter().copied().filter(|r|role(r.g)==2).collect::<Vec<_>>();
             let discovery=rs.iter().copied().filter(|r|role(r.g)==0)
@@ -223,6 +283,13 @@ impl EventModel{
             }}
             if let Some((f,mut l,signed))=best{
                 audit.discovered_fibres+=1;gate_gain+=signed.gain;gate_loss+=signed.loss;
+                if recursive{
+                    if let Some(r)=recursive_rule(f,&l,&fit,&discovery,&confirm,d,&mut deep_audit){
+                        live[r.root.bank]=true;
+                        for child in r.children.values(){live[child.feature.bank]=true;}
+                        deep.insert(key,r);
+                    }
+                }
                 // The confirmation partition never proposes another
                 // feature or target. It only accepts/refuses frozen leaves.
                 for i in 0..3{
@@ -251,7 +318,7 @@ impl EventModel{
         // is still needed for transfer of the signed confirmation.
         let model=Model::learn_observations(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit})
     }
     /// Weld the two existing independently acquired consumers without
     /// selecting a new policy on development labels. Full-train model
@@ -264,7 +331,7 @@ impl EventModel{
         let (gate,_,_,_,_,_,_,spent)=Fusion::acquire_gate(vocab,&ordinary,b)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
-        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b})?;
+        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true)?;
         // Both consumers share the same full-training geometry by
         // construction. The independent standalone fusion remains a
         // regression oracle; it need not fit a second full model here.
@@ -279,7 +346,7 @@ impl EventModel{
         let a=self.confirmed.as_ref().ok_or("weld snapshot requires confirmed event")?;
         let gate=self.fusion.as_ref().ok_or("weld snapshot requires fusion")?;
         let base=self.model.snapshot(id)?;
-        let mut out=format!("X369WELD1 {id} {}\n",base.len());
+        let mut out=format!("X369WELD2 {id} {}\n",base.len());
         out.push_str(&base);
         writeln!(out,"{} {} {} {}",self.gate_tokens,self.gate_gain,self.gate_loss,self.work).unwrap();
         writeln!(out,"{} {} {} {} {} {} {} {} {}",a.asset_counts[0],a.asset_counts[1],a.asset_counts[2],
@@ -293,6 +360,16 @@ impl EventModel{
         for (&(depth,support,family,leaf),v) in gate{
             writeln!(out,"{depth} {support} {family} {leaf} {} {} {}",v.gain,v.loss,v.disagreements).unwrap();
         }
+        let a=&self.deep_audit;
+        writeln!(out,"{} {} {} {}",a.proposed,a.accepted,a.gain,a.loss).unwrap();
+        writeln!(out,"{}",self.deep.len()).unwrap();
+        for (&(p,x),r) in &self.deep{
+            writeln!(out,"{p} {x} {} {} {}",r.root.bank,r.root.digit,r.children.len()).unwrap();
+            for (&i,c) in &r.children{
+                writeln!(out,"{i} {} {} {} {} {}",c.feature.bank,c.feature.digit,
+                    c.leaves[0].unwrap_or(MISSING),c.leaves[1].unwrap_or(MISSING),c.leaves[2].unwrap_or(MISSING)).unwrap();
+            }
+        }
         if out.len()>128<<20{return Err("weld snapshot bytes");}
         Ok(out)
     }
@@ -300,7 +377,7 @@ impl EventModel{
         if raw.len()>128<<20||!snapshot_identity(id){return Err("weld snapshot extent/identity");}
         let (header,rest)=raw.split_once('\n').ok_or("weld header")?;
         let mut it=header.split_whitespace();
-        if it.next()!=Some("X369WELD1")||it.next()!=Some(id){return Err("weld checkpoint identity");}
+        if it.next()!=Some("X369WELD2")||it.next()!=Some(id){return Err("weld checkpoint identity");}
         let n:usize=number(&mut it)?;
         if it.next().is_some()||n>rest.len()||!rest.is_char_boundary(n){return Err("weld base extent");}
         let model=Model::restore(&rest[..n],id,b)?;
@@ -345,8 +422,41 @@ impl EventModel{
                 v.gain.checked_add(v.loss).filter(|&n|n<=v.disagreements).is_none()||
                 gate.insert((depth,support,family,leaf),v).is_some(){return Err("weld checkpoint gate");}
         }
-        if it.next().is_some(){return Err("weld trailing data");}
-        let out=Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(a),fusion:Some(gate)};
+        let deep_audit=DeepAudit{proposed:number(&mut it)?,accepted:number(&mut it)?,gain:number(&mut it)?,loss:number(&mut it)?};
+        if deep_audit.accepted>deep_audit.proposed||deep_audit.gain<deep_audit.loss||
+            deep_audit.gain.checked_add(deep_audit.loss).filter(|&n|n<=a.tokens).is_none(){
+            return Err("recursive checkpoint accounting");
+        }
+        let mut deep=BTreeMap::new();let mut count=0usize;
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let p:u32=number(&mut it)?;let x:u32=number(&mut it)?;
+            let bank:usize=number(&mut it)?;let digit:usize=number(&mut it)?;
+            let root=ReadFeature{bank,digit};
+            if p>=vocab||x>=vocab||bank>=BANKS||digit>=d||!model.two.contains_key(&(p,x)){
+                return Err("recursive checkpoint root");
+            }
+            let n=extent(&mut it,&mut cells,b.cells)?;
+            if !(1..=3).contains(&n){return Err("recursive checkpoint extent");}
+            let mut children=BTreeMap::new();
+            for _ in 0..n{
+                let i:u32=number(&mut it)?;let bank:usize=number(&mut it)?;let digit:usize=number(&mut it)?;
+                let feature=ReadFeature{bank,digit};
+                if i>=3||bank>=BANKS||digit>=d||feature==root{return Err("recursive checkpoint feature");}
+                let mut leaves=[None;3];
+                for l in &mut leaves{
+                    let y:u32=number(&mut it)?;
+                    if y!=MISSING{if y>=vocab{return Err("recursive checkpoint leaf");}*l=Some(y);count+=1;}
+                }
+                if leaves.iter().all(Option::is_none)||children.insert(i,Rule{feature,leaves}).is_some(){
+                    return Err("recursive checkpoint child");
+                }
+                live[bank]=true;
+            }
+            live[root.bank]=true;
+            if deep.insert((p,x),DeepRule{root,children}).is_some(){return Err("recursive duplicate root");}
+        }
+        if count!=deep_audit.accepted||it.next().is_some(){return Err("recursive checkpoint accounting/trailing");}
+        let out=Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(a),fusion:Some(gate),deep,deep_audit};
         if out.snapshot(id)?!=raw{return Err("noncanonical weld checkpoint");}
         Ok(out)
     }
@@ -368,7 +478,7 @@ impl EventModel{
     fn cycle_key(&self,s:EventState,used:&BTreeSet<(usize,usize)>)->(History,Vec<u32>){
         (s.h,used.iter().map(|&(bank,digit)|s.digit(bank,digit)).collect())
     }
-    fn reference(&self,s:EventState)->u32{
+    fn base_weld(&self,s:EventState)->u32{
         let event=self.event_readout(s);
         if self.fusion.is_some(){
             // Preserve every confirmed event intervention. Fusion may
@@ -377,13 +487,26 @@ impl EventModel{
             if event==self.model.suffix(s.h){self.fusion_readout(s.h)}else{event}
         }else{event}
     }
+    fn reference(&self,s:EventState)->u32{
+        let base=self.base_weld(s);
+        self.deep.get(&s.h.key()).map_or(base,|r|recursive_readout(r,s,base))
+    }
+    fn used_event_digits(&self,recursive:bool)->BTreeSet<(usize,usize)>{
+        let mut used=self.rules.values().map(|r|(r.feature.bank,r.feature.digit)).collect::<BTreeSet<_>>();
+        if recursive{for r in self.deep.values(){
+            used.insert((r.root.bank,r.root.digit));
+            used.extend(r.children.values().map(|c|(c.feature.bank,c.feature.digit)));
+        }}
+        used
+    }
     pub fn report(&self,s:&Source)->Result<String,&'static str>{
         if s.vocab as usize!=self.model.pack.len(){return Err("event evaluation vocabulary");}
         let mut exact=0u64;let mut geometry=0u64;let mut suffix=0u64;let mut backoff=0u64;let mut tokens=0u64;
         let mut signed=Signed::default();let mut relative_suffix=Signed::default();
         let mut old_context_tokens=0u64;let mut old_context_exact=0u64;let mut old_context_geometry=0u64;
         let mut reopen=0usize;
-        let mut event_exact=0u64;let mut fusion_exact=0u64;
+        let mut event_exact=0u64;let mut fusion_exact=0u64;let mut base_weld_exact=0u64;
+        let mut recursion=Signed::default();let mut base_vs_event=Signed::default();
         let mut event_relative=Signed::default();let mut fusion_relative=Signed::default();
         let mut overlap=0u64;let mut conflicts=0u64;let mut fusion_on_event_idle=0u64;
         let mut event_relative_suffix=Signed::default();let mut fusion_relative_suffix=Signed::default();
@@ -403,6 +526,8 @@ impl EventModel{
                 let e=self.event_readout(r);let f=self.fusion_readout(r.h);
                 event_exact+=(e==p[1]) as u64;fusion_exact+=(f==p[1]) as u64;
                 event_relative.add(e,y,p[1]);fusion_relative.add(f,y,p[1]);
+                let w=self.base_weld(r);base_weld_exact+=(w==p[1]) as u64;
+                recursion.add(w,y,p[1]);base_vs_event.add(e,w,p[1]);
                 event_relative_suffix.add(a,e,p[1]);fusion_relative_suffix.add(a,f,p[1]);
                 overlap+=(e!=a&&f!=a) as u64;
                 conflicts+=(e!=a&&f!=a&&e!=f) as u64;
@@ -421,13 +546,14 @@ impl EventModel{
             fusion_exact+fusion_relative_suffix.loss!=suffix+fusion_relative_suffix.gain{
             return Err("weld signed composition identity");
         }
-        if self.fusion.is_some()&&event_relative.disagreements!=fusion_on_event_idle{
+        if self.fusion.is_some()&&base_vs_event.disagreements!=fusion_on_event_idle{
             return Err("weld nonoverlap intervention identity");
         }
+        if exact+recursion.loss!=base_weld_exact+recursion.gain||base_weld_exact+base_vs_event.loss!=event_exact+base_vs_event.gain{return Err("recursive signed identity");}
         let mut samples=Vec::new();let mut cycle32=0usize;let mut cycle128=0usize;
         let mut unique32=0usize;let mut unique128=0usize;let mut repeat8=0usize;let mut baseline_repeat128=0usize;
         let mut baseline_repeat8=0usize;let mut baseline_unique128=0usize;
-        let used=self.rules.values().map(|r|(r.feature.bank,r.feature.digit)).collect::<BTreeSet<_>>();
+        let used=self.used_event_digits(true);let event_used=self.used_event_digits(false);
         let mut physical_repeat128=0usize;
         let mut suffix_repeat128=0usize;let mut suffix_unique128=0usize;let mut suffix_repeat8=0usize;
         let mut event_repeat128=0usize;let mut event_unique128=0usize;let mut event_repeat8=0usize;
@@ -447,7 +573,7 @@ impl EventModel{
                 let base_y=self.model.predict(base).0;base_out.push(base_y);base.advance(base_y);
                 if !suffix_seen.insert(suffix_state){suffix_repeat=true;}
                 let suffix_y=self.model.suffix(suffix_state);suffix_out.push(suffix_y);suffix_state.advance(suffix_y);
-                if !event_seen.insert(self.cycle_key(event_state,&used)){event_repeat=true;}
+                if !event_seen.insert(self.cycle_key(event_state,&event_used)){event_repeat=true;}
                 let event_y=self.event_readout(event_state);event_out.push(event_y);event_state.advance(event_y);
                 if !fusion_seen.insert(fusion_state){fusion_repeat=true;}
                 let fusion_y=self.fusion_readout(fusion_state);fusion_out.push(fusion_y);fusion_state.advance(fusion_y);
@@ -490,6 +616,7 @@ impl EventModel{
                 event_exact,fusion_exact,event_relative.gain,event_relative.loss,fusion_relative.gain,fusion_relative.loss,
                 overlap,conflicts,fusion_on_event_idle,event_repeat128,event_repeat8,event_unique128,
                 fusion_repeat128,fusion_repeat8,fusion_unique128).unwrap();
+            write!(&mut extra,",\"base_weld_exact\":{},\"base_weld_vs_event_gain\":{},\"base_weld_vs_event_loss\":{},\"recursive_fibres\":{},\"recursive_proposed_leaves\":{},\"recursive_confirmed_leaves\":{},\"recursive_confirmation_gain\":{},\"recursive_confirmation_loss\":{},\"recursive_gain\":{},\"recursive_loss\":{},\"recursive_disagreements\":{}",base_weld_exact,base_vs_event.gain,base_vs_event.loss,self.deep.len(),self.deep_audit.proposed,self.deep_audit.accepted,self.deep_audit.gain,self.deep_audit.loss,recursion.gain,recursion.loss,recursion.disagreements).unwrap();
         }
         let schema=if self.fusion.is_some(){"x369.history-weld-quality.v1"}else if self.confirmed.is_some(){"x369.history-event-confirmed-quality.v1"}else{"x369.history-event-quality.v1"};
         Ok(format!("{{\"schema\":\"{}\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"consumer_event_digits\":{},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"physical_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"suffix_repeated_state_prompts_128\":{},\"suffix_repeated_output_8gram_prompts_128\":{},\"suffix_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]{}}}",
@@ -580,7 +707,8 @@ impl<'a> EventSession<'a>{
                 f.output=geometry.output;
             }else{f.output=suffix_output;}
         }
-        if let Some(rule)=self.model.rules.get(&h.key()){
+        let ordinary=self.model.rules.get(&h.key());let deep=self.model.deep.get(&h.key());
+        if ordinary.is_some()||deep.is_some(){
             // Inline the actual T program into F with input order
             // swapped: the selected memory is the post-input memory.
             // No target, counter or future lexical address enters it.
@@ -599,6 +727,7 @@ impl<'a> EventSession<'a>{
                 f.gates.push(g);
             }
             let updated=offset+self.transition.output;
+            if let Some(rule)=ordinary{
             let at=(H+rule.feature.bank)*(self.native.d+1);
             let digit=push(&mut f.gates,Gate::Gather{source:updated,map:vec![at+rule.feature.digit;NATIVE_WIDTH]});
             let present=push(&mut f.gates,Gate::Gather{source:updated,map:vec![at+self.native.d;NATIVE_WIDTH]});
@@ -614,6 +743,29 @@ impl<'a> EventSession<'a>{
             }
             let out=choose(&mut f.gates,digit,l[0],l[1],l[2]);
             f.output=choose(&mut f.gates,present,base,base,out);
+            }
+            if let Some(r)=deep{
+                let base=f.output;
+                let mut branches=[base;3];
+                let selectors=|g:&mut Vec<Gate>,feature:ReadFeature|{
+                    let at=(H+feature.bank)*(self.native.d+1);
+                    let digit=push(g,Gate::Gather{source:updated,map:vec![at+feature.digit;NATIVE_WIDTH]});
+                    let present=push(g,Gate::Gather{source:updated,map:vec![at+self.native.d;NATIVE_WIDTH]});
+                    (digit,present)
+                };
+                for (&i,child) in &r.children{
+                    let (digit,present)=selectors(&mut f.gates,child.feature);
+                    let mut l=[base;3];
+                    for (j,y) in child.leaves.iter().enumerate(){
+                        if let Some(y)=y{l[j]=push(&mut f.gates,Gate::Literal(self.native.token_field(*y)?));}
+                    }
+                    let out=choose(&mut f.gates,digit,l[0],l[1],l[2]);
+                    branches[i as usize]=choose(&mut f.gates,present,base,base,out);
+                }
+                let (digit,present)=selectors(&mut f.gates,r.root);
+                let out=choose(&mut f.gates,digit,branches[0],branches[1],branches[2]);
+                f.output=choose(&mut f.gates,present,base,base,out);
+            }
         }
         Ok(Port{output:f,history:self.transition.clone()})
     }
