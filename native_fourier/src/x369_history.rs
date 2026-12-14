@@ -141,7 +141,29 @@ fn select4(selector:u32,leaves:[&Field;4])->Result<Field,&'static str>{
     if selector>3{return Err("history selector address");}
     Field::constant(leaves[0].width(),selector as i8-1)?.choose(leaves[0],leaves[1],leaves[2])
 }
+#[derive(Clone)]
 struct Refinement{feature:Feature,bins:Bins,fields:BTreeMap<u32,Field>}
+// Exact additive marginals needed by cross-fibre backoff. All other
+// history fits are local to the pair, including suffix keys and audits.
+#[derive(Clone,Default,Debug,PartialEq,Eq)]
+struct HistoryMarginal{
+    mass:usize,global:Counts,one:BTreeMap<u32,Counts>,groups:BTreeSet<u32>,
+}
+impl HistoryMarginal{
+    fn add(&mut self,r:Obs){
+        self.mass+=r.n as usize;
+        add_weight(&mut self.global,r.y,r.n);
+        add_weight(self.one.entry(r.h.0[0]).or_default(),r.y,r.n);
+        self.groups.insert(r.g);
+    }
+    fn merge(&mut self,delta:&Self){
+        self.mass+=delta.mass;
+        for (&y,&n) in &delta.global{add_weight(&mut self.global,y,n);}
+        for (&k,c) in &delta.one{for (&y,&n) in c{add_weight(self.one.entry(k).or_default(),y,n);}}
+        self.groups.extend(delta.groups.iter().copied());
+    }
+}
+#[derive(Clone)]
 pub struct Model{
     pack:Vec<u32>,codes:TokenCodebook,global:u32,one:BTreeMap<u32,u32>,two:BTreeMap<Key,u32>,
     long:HashMap<History,(u32,u64)>,refined:BTreeMap<Key,Refinement>,
@@ -265,6 +287,67 @@ impl Model{
             }
         }
         Ok(m)
+    }
+    // The admitted old model is bound to the exact old credit by the
+    // continuation owner. Reopen only pair fibres touched by the delta.
+    // Remove their old local audits, replace them with the new audits,
+    // and use the additive global/one-token marginals for backoff.
+    fn extend_from_fibres(&self,old:&[Obs],new:&[Obs],affected:&BTreeSet<Key>,stats:&HistoryMarginal,
+        b:Budget,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
+        if stats.mass==0||stats.mass>2_000_000||stats.mass.saturating_mul(8)>b.cells||b.scope<2{
+            return Err("incremental history cell/scope budget");
+        }
+        let vocab=self.pack.len() as u32;
+        let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
+        let feature_count=(H-2)*(1+d)+d*d;
+        let work=stats.mass.checked_mul(feature_count*4+12).ok_or("incremental history work overflow")?;
+        if work>b.work{return Err("incremental history work budget");}
+        if old.iter().chain(new.iter()).any(|r|!affected.contains(&r.h.key())){
+            return Err("incremental history fibre domain");
+        }
+        let untouched=BTreeSet::new();
+        let before=if old.is_empty(){None}else{Some(Self::learn_observations_reuse(vocab,old,b,Some((self,&untouched)))?)};
+        let after=if new.is_empty(){None}else{Some(Self::learn_observations_device(vocab,new,b,None,device)?)};
+        let mut out=self.clone();
+        let mut audits=[self.fit_gain,self.validation_tokens,self.validation_base,self.validation_selected];
+        if let Some(m)=&before{
+            for (a,v) in audits.iter_mut().zip([m.fit_gain,m.validation_tokens,m.validation_base,m.validation_selected]){
+                *a=a.checked_sub(v).ok_or("incremental old audit subtraction")?;
+            }
+            for (k,y) in &m.two{if self.two.get(k)!=Some(y){return Err("incremental old pair mismatch");}}
+            for (k,y) in &m.long{if self.long.get(k)!=Some(y){return Err("incremental old suffix mismatch");}}
+            for (k,r) in &m.refined{
+                if self.refined.get(k).map(|x|(x.feature,&x.bins))!=Some((r.feature,&r.bins)){
+                    return Err("incremental old refinement mismatch");
+                }
+            }
+        }
+        // Validate completeness of the touched old fibre domain.
+        for k in affected{
+            if self.two.contains_key(k)!=before.as_ref().is_some_and(|m|m.two.contains_key(k)){
+                return Err("incremental old fibre missing");
+            }
+        }
+        out.two.retain(|k,_|!affected.contains(k));
+        out.long.retain(|h,_|!affected.contains(&h.key()));
+        out.refined.retain(|k,_|!affected.contains(k));
+        if let Some(m)=after{
+            for (a,v) in audits.iter_mut().zip([m.fit_gain,m.validation_tokens,m.validation_base,m.validation_selected]){
+                *a=a.checked_add(v).ok_or("incremental new audit addition")?;
+            }
+            out.two.extend(m.two);out.long.extend(m.long);out.refined.extend(m.refined);
+        }
+        out.global=mode(&stats.global).ok_or("incremental empty global marginal")?.0;
+        out.one=stats.one.iter().map(|(&k,c)|(k,mode(c).unwrap().0)).collect();
+        [out.fit_gain,out.validation_tokens,out.validation_base,out.validation_selected]=audits;
+        out.selected=out.refined.len();
+        out.cross_site=out.refined.values().filter(|r|matches!(r.feature,Feature::Pair(..))).count();
+        out.fit_asset_groups=stats.groups.iter().filter(|&&g|!held(g)).count();
+        out.validation_asset_groups=stats.groups.len()-out.fit_asset_groups;
+        out.work=work;
+        let cells=out.refined.values().flat_map(|r|r.bins.values()).try_fold(stats.mass*8,|a,c|a.checked_add(c.len())).ok_or("incremental history cells overflow")?;
+        if cells>b.cells{return Err("incremental history retained cells budget");}
+        Ok(out)
     }
     pub fn backoff(&self,h:History)->u32{
         self.two.get(&h.key()).or_else(||self.one.get(&h.0[0])).copied().unwrap_or(self.global)

@@ -44,6 +44,21 @@ fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
 pub struct EventCredit{
     vocab:u32,counts:BTreeMap<EventObs,u32>,mass:usize,
     groups:BTreeSet<u32>,fibres:BTreeSet<Key>,
+    // Full, event-fit and fusion-shadow additive backoff marginals.
+    marginals:[HistoryMarginal;3],
+}
+fn marginal_add(stats:&mut [HistoryMarginal;3],r:EventObs){
+    let obs=Obs{h:r.state.h,y:r.y,g:r.g,n:r.n};
+    stats[0].add(obs);
+    if role(r.g)==2{stats[1].add(obs);}
+    if !gate_held(r.g){stats[2].add(obs);}
+}
+fn fibre_bounds((p,x):Key)->(EventObs,EventObs){
+    let bound=|v:u32|{
+        let mut h=[v;H];h[0]=x;h[1]=p;
+        EventObs{state:EventState{h:History(h),bank:[v;BANKS]},y:v,g:v,n:v as u64}
+    };
+    (bound(0),EventObs{n:u64::MAX,..bound(u32::MAX)})
 }
 impl EventCredit{
     pub fn from_source(s:&Source)->Result<Self,&'static str>{
@@ -52,7 +67,9 @@ impl EventCredit{
         let mut groups=BTreeSet::new();let mut fibres=BTreeSet::new();
         visit_events(s,|r|{mass+=1;groups.insert(r.g);fibres.insert(r.state.h.key());*counts.entry(r).or_default()+=1;Ok(())})?;
         if mass==0{return Err("event credit mass");}
-        Ok(Self{vocab:s.vocab,counts,mass,groups,fibres})
+        let mut marginals=std::array::from_fn(|_|HistoryMarginal::default());
+        for (&r,&n) in &counts{marginal_add(&mut marginals,EventObs{n:n as u64,..r});}
+        Ok(Self{vocab:s.vocab,counts,mass,groups,fibres,marginals})
     }
     fn extension_mass(&self,delta:&Self)->Result<usize,&'static str>{
         if self.vocab!=delta.vocab{return Err("event credit vocabulary");}
@@ -61,6 +78,7 @@ impl EventCredit{
     }
     pub fn extend(&mut self,delta:Self)->Result<(),&'static str>{
         let mass=self.extension_mass(&delta)?;
+        for (a,z) in self.marginals.iter_mut().zip(&delta.marginals){a.merge(z);}
         self.counts.extend(delta.counts);self.groups.extend(delta.groups);
         self.fibres.extend(delta.fibres);self.mass=mass;Ok(())
     }
@@ -81,7 +99,7 @@ impl EventCredit{
     }
     /// Exact incremental full-model feature selection, conditional on
     /// the prior checkpoint being admitted against this exact credit.
-    /// Only affected selections are reopened; aggregate counts still scan.
+    /// Only affected original pair ranges and additive marginals reopen.
     /// Do not mutate retained evidence until all native/device checks pass.
     pub fn extend_local(&mut self,delta:Self,prior:&EventModel,b:Budget)
         ->Result<(EventModel,usize,usize),&'static str>{
@@ -101,20 +119,22 @@ impl EventCredit{
         let reused=self.fibres.len()-affected.iter().filter(|k|self.fibres.contains(*k)).count();
         let mass=self.extension_mass(delta)?;
         if mass.saturating_mul(12)>b.cells{return Err("local continuation cell budget");}
-        // Preserve the exact one-shot ordered relation without mutating it.
-        let mut old=self.counts.iter().peekable();let mut new=delta.counts.iter().peekable();
-        let mut rows=Vec::with_capacity(self.counts.len()+delta.counts.len());
-        while old.peek().is_some()||new.peek().is_some(){
-            let next=match (old.peek(),new.peek()){
-                (Some((a,_)),Some((z,_))) if a<z=>old.next(),
-                (Some(_),Some(_))=>new.next(),
-                (Some(_),None)=>old.next(),(None,Some(_))=>new.next(),
-                (None,None)=>unreachable!(),
-            };
-            let (&r,&n)=next.unwrap();rows.push(EventObs{n:n as u64,..r});
+        // EventObs order begins with (latest,previous). Each original
+        // pair is a contiguous BTreeMap range, including missing.
+        let mut old_rows=Vec::new();let mut new_rows=Vec::new();
+        for &key in affected{
+            let (lo,hi)=fibre_bounds(key);
+            for (&r,&n) in self.counts.range(lo..=hi){
+                let row=EventObs{n:n as u64,..r};old_rows.push(row);new_rows.push(row);
+            }
+            for (&r,&n) in delta.counts.range(lo..=hi){new_rows.push(EventObs{n:n as u64,..r});}
         }
-        if rows.iter().map(|r|r.n).sum::<u64>()!=mass as u64{return Err("local continuation mass");}
-        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device,Some((prior,affected)))?;
+        let mut stats=self.marginals.clone();
+        for (a,z) in stats.iter_mut().zip(&delta.marginals){a.merge(z);}
+        if stats[0].mass!=mass{return Err("incremental marginal mass");}
+        let mut asset_counts=[0usize;3];
+        for &g in self.groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
+        let model=EventModel::extend_weld_fibres(prior,&old_rows,&new_rows,affected,&stats,asset_counts,b,device)?;
         device.finish()?;
         Ok((model,affected.len(),reused))
     }
@@ -180,7 +200,9 @@ impl EventCredit{
         if total!=mass{return Err("event credit total");}
         let groups=counts.keys().map(|r|r.g).collect();
         let fibres=counts.keys().map(|r|r.state.h.key()).collect();
-        let out=Self{vocab,counts,mass,groups,fibres};
+        let mut marginals=std::array::from_fn(|_|HistoryMarginal::default());
+        for (&r,&n) in &counts{marginal_add(&mut marginals,EventObs{n:n as u64,..r});}
+        let out=Self{vocab,counts,mass,groups,fibres,marginals};
         if out.snapshot(id)?!=raw{return Err("noncanonical event credit");}Ok(out)
     }
 }
@@ -394,25 +416,50 @@ impl EventModel{
     }
     fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>,
         reuse:Option<(&EventModel,&BTreeSet<Key>)>)->Result<Self,&'static str>{
+        Self::learn_confirmed_fibres(vocab,obs,b,recursive,device,reuse,None)
+    }
+    fn learn_confirmed_fibres(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>,
+        reuse:Option<(&EventModel,&BTreeSet<Key>)>,prepared:Option<(Model,Model,usize,[usize;3])>)->Result<Self,&'static str>{
+        let local=prepared.is_some();
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
-        let mass=obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
-            .filter(|&n|n<=2_000_000).ok_or("confirmed event weighted mass")?;
+        let mass=if let Some((_,_,mass,_))=&prepared{*mass}else{
+            obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?)).ok_or("confirmed event weighted mass")?
+        };
+        if mass==0||mass>2_000_000{return Err("confirmed event weighted mass");}
         if mass.saturating_mul(12)>b.cells{return Err("confirmed event cells");}
         let feature_work=mass.checked_mul(BANKS*d*(if recursive{8}else{4})+24).ok_or("confirmed event work")?;
         let fit_source=obs.iter().filter(|r|role(r.g)==2)
             .map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
-        let asset_counts:[usize;3]=std::array::from_fn(|i|obs.iter().filter(|r|role(r.g)==i)
-            .map(|r|r.g).collect::<BTreeSet<_>>().len());
+        let asset_counts:[usize;3]=if let Some((_,_,_,a))=&prepared{*a}else{
+            std::array::from_fn(|i|obs.iter().filter(|r|role(r.g)==i).map(|r|r.g).collect::<BTreeSet<_>>().len())
+        };
         if asset_counts.iter().any(|&n|n<2){return Err("confirmed event needs three disjoint asset roles");}
         let shadow_reuse=reuse.and_then(|(old,keys)|old.event_shadow.as_ref().map(|m|(m,keys)));
-        let base=Model::learn_observations_device(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse,device)?;
+        let (base,prepared_full)=match prepared{
+            Some((base,full,_,_))=>(base,Some(full)),
+            None=>(Model::learn_observations_device(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse,device)?,None),
+        };
         let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
         for r in obs{groups.entry(r.state.h.key()).or_default().push(r);}
         let mut rules=BTreeMap::new();let mut live=[false;BANKS];
         let mut gate_tokens=0u64;let mut gate_gain=0u64;let mut gate_loss=0u64;
         let mut audit=Confirmation{asset_counts,..Confirmation::default()};
         let mut deep=BTreeMap::new();let mut deep_audit=DeepAudit::default();let mut fibre_audit=BTreeMap::new();
+        if local{
+            let (old,affected)=reuse.ok_or("missing local event predecessor")?;
+            for (&key,&a) in &old.fibre_audit{
+                if affected.contains(&key){continue;}
+                if !a.valid(old.rules.get(&key),old.deep.get(&key)){return Err("prior event fibre audit");}
+                a.add_to(&mut gate_tokens,&mut gate_gain,&mut gate_loss,&mut audit,&mut deep_audit);
+                if let Some(r)=old.rules.get(&key){live[r.feature.bank]=true;rules.insert(key,r.clone());}
+                if let Some(r)=old.deep.get(&key){
+                    live[r.root.bank]=true;for c in r.children.values(){live[c.feature.bank]=true;}
+                    deep.insert(key,r.clone());
+                }
+                fibre_audit.insert(key,a);
+            }
+        }
         for (key,rs) in groups{
             let fit=rs.iter().copied().filter(|r|role(r.g)==2).collect::<Vec<_>>();
             let discovery=rs.iter().copied().filter(|r|role(r.g)==0)
@@ -489,7 +536,12 @@ impl EventModel{
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
-        let model=Model::learn_observations_device(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse.map(|(old,keys)|(&old.model,keys)),device)?;
+        let remaining=b.work.checked_sub(spent).ok_or("confirmed refit budget")?;
+        let model=match prepared_full{
+            Some(model)=>model,
+            None=>Model::learn_observations_device(vocab,&full,Budget{work:remaining,..b},reuse.map(|(old,keys)|(&old.model,keys)),device)?,
+        };
+        if model.work>remaining{return Err("confirmed refit budget");}
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
         Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit,event_shadow:Some(base),fusion_shadow:None,fibre_audit,fusion_credits:FibreCredits::new()})
     }
@@ -516,6 +568,45 @@ impl EventModel{
         e.work=e.work.checked_add(spent).ok_or("weld work overflow")?;
         e.fusion=Some(gate);e.fusion_shadow=Some(shadow);e.fusion_credits=credits;
         Ok(e)
+    }
+    // BIDI locality: pair support fixes each eligible event fallback;
+    // unsupported fusion pairs have identical suffix/geometry fallback.
+    // Untouched evidence therefore never needs to be revisited. The
+    // global admission is still calculated from all signed fibre sums.
+    fn extend_weld_fibres(prior:&Self,old:&[EventObs],new:&[EventObs],affected:&BTreeSet<Key>,
+        stats:&[HistoryMarginal;3],asset_counts:[usize;3],b:Budget,device:&mut DiscoveryCredit<'_>)
+        ->Result<Self,&'static str>{
+        fn project(rows:&[EventObs],kind:usize)->Vec<Obs>{
+            rows.iter().filter(|r|match kind{0=>true,1=>role(r.g)==2,_=>!gate_held(r.g)})
+                .map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect()
+        }
+        let old_fusion=prior.fusion_shadow.as_ref().ok_or("local fusion predecessor")?;
+        let fusion=old_fusion.extend_from_fibres(&project(old,2),&project(new,2),affected,&stats[2],b,device)?;
+        let gate_mass=stats[0].mass.checked_sub(stats[2].mass).ok_or("local fusion mass")?;
+        if gate_mass==0{return Err("fusion needs disjoint training asset groups");}
+        let spent=fusion.work.checked_add(gate_mass.saturating_mul(16)).ok_or("local fusion work overflow")?;
+        let mut credits=prior.fusion_credits.clone();
+        credits.retain(|key,_|!affected.contains(key));
+        for r in new.iter().filter(|r|gate_held(r.g)){
+            let h=r.state.h;let (suffix,depth,support)=fusion.suffix_evidence(h);
+            let geometry=fusion.predict_packed(h)?;
+            if geometry!=fusion.predict(h).0{return Err("local fusion packed mismatch");}
+            if suffix!=geometry{
+                credits.entry(h.key()).or_default().entry(fusion.stratum(h,depth,support)).or_default()
+                    .add_weight(suffix,geometry,r.y,r.n);
+            }
+        }
+        let gate=aggregate_fusion(&credits)?;
+        let remaining=b.work.checked_sub(spent).ok_or("local weld fusion work budget")?;
+        let budget=Budget{work:remaining,..b};
+        let base=prior.event_shadow.as_ref().ok_or("local event predecessor")?
+            .extend_from_fibres(&project(old,1),&project(new,1),affected,&stats[1],budget,device)?;
+        let full=prior.model.extend_from_fibres(&project(old,0),&project(new,0),affected,&stats[0],budget,device)?;
+        let mut out=Self::learn_confirmed_fibres(prior.model.pack.len() as u32,new,budget,true,device,
+            Some((prior,affected)),Some((base,full,stats[0].mass,asset_counts)))?;
+        out.work=out.work.checked_add(spent).ok_or("local weld work overflow")?;
+        out.fusion=Some(gate);out.fusion_shadow=Some(fusion);out.fusion_credits=credits;
+        Ok(out)
     }
     /// Complete combined inference checkpoint. No train data is
     /// consulted to restore either the event policy or fusion policy.
