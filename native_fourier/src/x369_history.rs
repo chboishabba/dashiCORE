@@ -5,6 +5,8 @@
 //! not the original continuous native TaskModel or a GPU speed claim.
 use std::collections::{BTreeMap,BTreeSet,HashMap};
 use crate::x369_junction_learning::Budget;
+use crate::x369::Field;
+use crate::x369_task::{corpus_architecture,TokenCodebook};
 
 const H:usize=8;
 const MISSING:u32=u32::MAX;
@@ -92,19 +94,38 @@ fn split_gain(b:&Bins,parent:&Counts)->Result<u64,&'static str>{
     if &recovered!=parent{return Err("history backward mass mismatch");}
     hits.checked_sub(mode(parent).ok_or("empty history parent")?.1).ok_or("negative split gain")
 }
-struct Refinement{feature:Feature,bins:Bins}
+// Lower an admitted categorical trit to the original whole-field SWAR
+// selector. Missing is a distinct fourth branch, never the neutral trit.
+fn select4(selector:u32,leaves:[&Field;4])->Result<Field,&'static str>{
+    if selector==3{return Ok(leaves[3].clone());}
+    if selector>3{return Err("history selector address");}
+    Field::constant(leaves[0].width(),selector as i8-1)?.choose(leaves[0],leaves[1],leaves[2])
+}
+struct Refinement{feature:Feature,bins:Bins,fields:BTreeMap<u32,Field>}
 pub struct Model{
-    pack:Vec<u32>,global:u32,one:BTreeMap<u32,u32>,two:BTreeMap<Key,u32>,
+    pack:Vec<u32>,codes:TokenCodebook,global:u32,one:BTreeMap<u32,u32>,two:BTreeMap<Key,u32>,
     long:HashMap<History,u32>,refined:BTreeMap<Key,Refinement>,
     pub selected:usize,pub cross_site:usize,pub fit_gain:u64,
     pub validation_tokens:u64,pub validation_base:u64,pub validation_selected:u64,
     pub work:usize,
+    pub fit_asset_groups:usize,pub validation_asset_groups:usize,
 }
 impl Model{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
         let rows=observations(s)?;
         let mut d=1;while 3u32.pow(d as u32)<s.vocab{d+=1;}
         let pack=(0..s.vocab).map(|x|packed(x,d)).collect::<Vec<_>>();
+        // Same original lexical codebook as the existing native learner.
+        let codes=corpus_architecture(s.vocab)?.output_codes;
+        for id in 0..s.vocab{
+            let actual=codes.encode(id)?.trits();
+            if actual.len()!=d||actual.iter().enumerate().any(|(i,&t)|
+                t!=(((pack[id as usize]>>(2*i))&3) as i8)-1){
+                return Err("history codebook projection mismatch");
+            }
+        }
+        let fit_asset_groups=s.rows.iter().filter(|(g,_)|!held(*g)).map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
+        let validation_asset_groups=s.rows.iter().filter(|(g,_)|held(*g)).map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
         let features=(2..H).flat_map(|l|std::iter::once(Feature::Token(l))
             .chain((0..d).map(move |i|Feature::Digit(l,i))))
             .chain((0..d).flat_map(|i|(0..d).map(move |j|Feature::Pair(i,j)))).collect::<Vec<_>>();
@@ -127,11 +148,11 @@ impl Model{
                 if k.0[2]!=MISSING&&previous!=Some(k){add(long.entry(k).or_default(),r.y);previous=Some(k);}
             }
         }
-        let mut m=Self{pack,global:mode(&g).ok_or("empty history source")?.0,
+        let mut m=Self{pack,codes,global:mode(&g).ok_or("empty history source")?.0,
             one:one.iter().map(|(&k,c)|(k,mode(c).unwrap().0)).collect(),
             two:BTreeMap::new(),long:long.into_iter().filter(|(_,c)|c.values().sum::<u64>()>=2)
                 .map(|(k,c)|(k,mode(&c).unwrap().0)).collect(),refined:BTreeMap::new(),
-            selected:0,cross_site:0,fit_gain:0,validation_tokens:0,validation_base:0,validation_selected:0,work};
+            selected:0,cross_site:0,fit_gain:0,validation_tokens:0,validation_base:0,validation_selected:0,work,fit_asset_groups,validation_asset_groups};
         let mut cells=rows.len().saturating_mul(8);
         for (key,rs) in two{
             let mut all=Counts::new();let mut fit=Counts::new();
@@ -160,7 +181,11 @@ impl Model{
                 cells=cells.checked_add(child.values().map(|c|c.len()).sum::<usize>()).ok_or("history cells overflow")?;
                 if cells>b.cells{return Err("history retained cells budget");}
                 m.selected+=1;m.cross_site+=matches!(f,Feature::Pair(..)) as usize;m.fit_gain+=best_gain;
-                m.refined.insert(key,Refinement{feature:f,bins:child});
+                let mut fields=BTreeMap::new();
+                for (&k,c) in &child{
+                    if c.values().sum::<u64>()>=2{fields.insert(k,m.codes.encode(mode(c).unwrap().0)?);}
+                }
+                m.refined.insert(key,Refinement{feature:f,bins:child,fields});
             }
         }
         Ok(m)
@@ -179,6 +204,27 @@ impl Model{
         }
         (base,false)
     }
+    // Independently execute the same selected categorical relation on
+    // original codewords using the existing packed Field::choose owner.
+    // Full-address features use their exact leaf; trits use native
+    // three-way selection, and two-trit features compose those selectors.
+    pub fn predict_packed(&self,h:History)->Result<u32,&'static str>{
+        let base=self.codes.encode(self.backoff(h))?;
+        let Some(r)=self.refined.get(&h.key()) else{return self.codes.decode(&base);};
+        let leaf=|k:u32|r.fields.get(&k).unwrap_or(&base);
+        let v=r.feature.value(h,&self.pack);
+        let f=match r.feature{
+            Feature::Token(_)=>leaf(v).clone(),
+            Feature::Digit(..)=>select4(v,[leaf(0),leaf(1),leaf(2),leaf(3)])?,
+            Feature::Pair(..)=>{
+                let z=v/4;let x=v%4;
+                let inner=(0..4u32).map(|a|select4(z,[leaf(a),leaf(a+4),leaf(a+8),leaf(a+12)]))
+                    .collect::<Result<Vec<_>,_>>()?;
+                select4(x,[&inner[0],&inner[1],&inner[2],&inner[3]])?
+            }
+        };
+        self.codes.decode(&f)
+    }
     pub fn report(&self,s:&Source)->Result<String,&'static str>{
         if s.vocab as usize!=self.pack.len(){return Err("history evaluation vocabulary");}
         let rows=observations(s)?;
@@ -186,13 +232,16 @@ impl Model{
         let mut unseen=0;let mut unseen_exact=0;let mut unseen_base=0;
         let mut paired_gain=0;let mut paired_loss=0;
         for r in &rows{
-            let a=self.backoff(r.h)==r.y;let (y,c)=self.predict(r.h);let z=y==r.y;
+            let a=self.backoff(r.h)==r.y;let (y,c)=self.predict(r.h);
+            if self.predict_packed(r.h)?!=y{return Err("history packed forward mismatch");}
+            let z=y==r.y;
             base+=a as u64;suffix+=(self.suffix(r.h)==r.y) as u64;exact+=z as u64;changed+=c as u64;
             paired_gain+=(!a&&z) as u64;paired_loss+=(a&&!z) as u64;
             if !self.long.contains_key(&r.h.suffix(8)){
                 unseen+=1;unseen_exact+=z as u64;unseen_base+=a as u64;
             }
         }
+        if exact+paired_loss!=base+paired_gain{return Err("history signed forward/backward gain mismatch");}
         let mut samples=Vec::new();let mut repeats=0;let mut unique=0;
         for (_,r) in s.rows.iter().take(64){
             let mut h=History::empty();let n=r.len().saturating_sub(1).min(4);
@@ -200,14 +249,17 @@ impl Model{
             let mut seen=BTreeSet::new();let mut out=Vec::new();let mut cycle=false;
             for _ in 0..32{
                 if !seen.insert(h){cycle=true;}
-                let y=self.predict(h).0;out.push(y);h.advance(y);
+                let y=self.predict_packed(h)?;
+                if y!=self.predict(h).0{return Err("history packed generation mismatch");}
+                out.push(y);h.advance(y);
             }
             repeats+=cycle as usize;unique+=out.iter().copied().collect::<BTreeSet<_>>().len();
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,out,cycle));}
         }
-        Ok(format!("{{\"schema\":\"x369.history-quality.v1\",\"tokens\":{},\"two_token_exact\":{},\"long_suffix_exact\":{},\"exact\":{},\"changed_predictions\":{},\"paired_gain\":{},\"paired_loss\":{},\"unretained_suffix_tokens\":{},\"unretained_suffix_exact\":{},\"unretained_suffix_backoff_exact\":{},\"selected_fibres\":{},\"cross_site_fibres\":{},\"fit_split_gain\":{},\"internal_validation_tokens\":{},\"internal_validation_backoff_exact\":{},\"internal_validation_selected_exact\":{},\"work_bound\":{},\"prompt_count\":{},\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+        Ok(format!("{{\"schema\":\"x369.history-quality.v1\",\"tokens\":{},\"two_token_exact\":{},\"long_suffix_exact\":{},\"exact\":{},\"changed_predictions\":{},\"paired_gain\":{},\"paired_loss\":{},\"unretained_suffix_tokens\":{},\"unretained_suffix_exact\":{},\"unretained_suffix_backoff_exact\":{},\"selected_fibres\":{},\"cross_site_fibres\":{},\"packed_parity_tokens\":{},\"fit_asset_groups\":{},\"validation_asset_groups\":{},\"fit_split_gain\":{},\"internal_validation_tokens\":{},\"internal_validation_backoff_exact\":{},\"internal_validation_selected_exact\":{},\"work_bound\":{},\"prompt_count\":{},\"repeated_state_prompts\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
             rows.len(),base,suffix,exact,changed,paired_gain,paired_loss,unseen,unseen_exact,unseen_base,
-            self.selected,self.cross_site,self.fit_gain,self.validation_tokens,self.validation_base,self.validation_selected,
+            self.selected,self.cross_site,rows.len(),self.fit_asset_groups,self.validation_asset_groups,
+            self.fit_gain,self.validation_tokens,self.validation_base,self.validation_selected,
             self.work,s.rows.len().min(64),repeats,unique,samples.join(",")))
     }
 }
@@ -231,7 +283,12 @@ mod tests{
         for a in 0..3{for z in 0..3{
             let mut h=History::empty();for x in [a+9,z+9,70,71]{h.advance(x);}
             assert_eq!(m.predict(h).0,10+a+3*z);
+            assert_eq!(m.predict_packed(h).unwrap(),10+a+3*z);
         }}
+        // All selector branches including missing must commute with
+        // the admitted original codeword, not just the learned bins.
+        let mut h=History::empty();for x in [70,71]{h.advance(x);}
+        assert_eq!(m.predict_packed(h).unwrap(),m.predict(h).0);
         let r=observations(&train).unwrap();
         assert_eq!(r.len(),train.rows.len()*4);
         assert_eq!(r[4].h.0[1],MISSING); // new original row resets
