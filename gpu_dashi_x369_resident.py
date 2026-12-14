@@ -60,7 +60,8 @@ class ResidentX369(ResidentFourier):
 
     def _build_x369(self,code,bank,h,steps):
         d=self.d
-        props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device).limits
+        dev_props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device)
+        props=dev_props.limits
         self._max_allocations=min(512,int(props.maxMemoryAllocationCount))
         if (props.maxPerStageDescriptorStorageBuffers<8 or props.maxDescriptorSetStorageBuffers<8 or
             props.maxComputeSharedMemorySize<(16400 if self.generation else 16384) or props.maxPushConstantsSize<16 or
