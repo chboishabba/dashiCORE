@@ -316,6 +316,11 @@ def main(binary,artifact_dir):
         assert call("history-credit-extend",first.with_suffix(".credit"),new,event_dev,identity,identity,extended,*limits,"disjoint-assets")==[weld]
         assert extended.read_bytes()==combined.read_bytes()
         assert extended.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
+        local=d/"local-extended.x369"
+        assert call("history-credit-extend-local",first.with_suffix(".credit"),first,new,event_dev,
+            identity,identity,local,*limits,"admitted-prior-disjoint-assets")==[weld]
+        assert local.read_bytes()==combined.read_bytes()
+        assert local.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
         device_delta=d/"discovery-delta.json"
         call("history-credit-discovery-plan",first.with_suffix(".credit"),new,identity,device_delta,*limits)
         assert device_delta.read_bytes()==discovery_plan.read_bytes()

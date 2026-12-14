@@ -145,6 +145,14 @@ impl Model{
         Self::learn_observations(s.vocab,&observations(s)?,b)
     }
     fn learn_observations(vocab:u32,rows:&[Obs],b:Budget)->Result<Self,&'static str>{
+        Self::learn_observations_reuse(vocab,rows,b,None)
+    }
+    // The prior model MUST be authenticated to the exact old credit
+    // by the continuation owner. Only the local fit decision is reused.
+    // The global/one/two/suffix counts and every audit are rebuilt.
+    fn learn_observations_reuse(vocab:u32,rows:&[Obs],b:Budget,
+        reuse:Option<(&Model,&BTreeSet<Key>)>)->Result<Self,&'static str>{
+        if let Some((old,_))=reuse{if old.pack.len()!=vocab as usize{return Err("local reuse vocabulary");}}
         if rows.is_empty()||rows.iter().any(|r|r.n==0){return Err("empty history observations");}
         let mass=rows.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
             .filter(|&n|n<=2_000_000).ok_or("history weighted mass")?;
@@ -202,17 +210,33 @@ impl Model{
             let base=mode(&fit).unwrap().0;
             let base_hits=rs.iter().filter(|r|held(r.g)&&r.y==base).map(|r|r.n).sum::<u64>();
             let mut best=None;let mut best_hits=base_hits;let mut best_gain=0;
-            for &f in &features{
+            let cached=reuse.filter(|(_,affected)|!affected.contains(&key)).map(|(old,_)|old);
+            if let Some(old)=cached{
+                if old.two.get(&key)!=m.two.get(&key){return Err("unchanged fibre prior mode mismatch");}
+            }
+            let candidates=match cached{
+                Some(old)=>old.refined.get(&key).map(|r|std::slice::from_ref(&r.feature)).unwrap_or(&[]),
+                None=>features.as_slice(),
+            };
+            for &f in candidates{
                 let child=bins(&rs,f,&m.pack,true);
                 let gain=split_gain(&child,&fit)?;
                 if gain==0{continue;}
                 let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>();
                 if hits>best_hits{best=Some(f);best_hits=hits;best_gain=gain;}
             }
+            if let Some(old)=cached{
+                if best!=old.refined.get(&key).map(|r|r.feature){return Err("unchanged fibre prior decision mismatch");}
+            }
             m.validation_tokens+=val;m.validation_base+=base_hits;m.validation_selected+=best_hits;
             if let Some(f)=best{
                 let child=bins(&rs,f,&m.pack,false);
                 split_gain(&child,&all)?;
+                if let Some(old)=cached{
+                    if old.refined.get(&key).map(|r|&r.bins)!=Some(&child){
+                        return Err("unchanged fibre prior counts mismatch");
+                    }
+                }
                 cells=cells.checked_add(child.values().map(|c|c.len()).sum::<usize>()).ok_or("history cells overflow")?;
                 if cells>b.cells{return Err("history retained cells budget");}
                 m.selected+=1;m.cross_site+=matches!(f,Feature::Pair(..)) as usize;m.fit_gain+=best_gain;

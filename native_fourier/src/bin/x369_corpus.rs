@@ -1208,6 +1208,27 @@ fn run()->R<()>{
             }
             println!("{}",report);Ok(())
         },
+        Some("history-credit-extend-local") if args.len()==12=>{
+            use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
+            let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
+                let mut raw=Vec::new();fs::File::open(p)?.take(cap as u64+1).read_to_end(&mut raw)?;
+                if raw.len()>cap{return fail("local continuation bytes");}Ok(raw)
+            };
+            let mut credit=EventCredit::restore(&bytes(&args[1],128<<20)?,&args[5])?;
+            let delta=parse(&bytes(&args[3],64<<20)?)?;let dev=parse(&bytes(&args[4],64<<20)?)?;
+            let id=&args[6];let path=Path::new(&args[7]);let b=budget(&args[8..11])?;
+            if !identity(id)||args[11]!="admitted-prior-disjoint-assets"{return fail("local continuation scope");}
+            let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,&args[5],b)?;
+            let (m,affected,reused)=credit.extend_local(EventCredit::from_source(&delta)?,&prior,b)?;
+            let raw=m.snapshot(id)?;let restored=EventModel::restore(&raw,id,b)?;
+            let report=m.report(&dev)?;if report!=restored.report(&dev)?{return fail("local continuation reopen parity");}
+            for (p,bytes) in [(path.to_path_buf(),raw.into_bytes()),(path.with_extension("credit"),credit.snapshot(id)?)]{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+                f.write_all(&bytes)?;f.sync_all()?;
+            }
+            eprintln!("{{\"schema\":\"x369.local-fibre-reuse.v1\",\"affected_fibres\":{affected},\"unchanged_fibres\":{reused}}}");
+            println!("{}",report);Ok(())
+        },
         Some("history-credit-extend") if args.len()==11=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{

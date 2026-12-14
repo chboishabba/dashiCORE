@@ -73,8 +73,30 @@ impl EventCredit{
         if self.mass.saturating_mul(12)>b.cells{return Err("event credit cell budget");}
         let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
         if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("event credit mass mismatch");}
-        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device)?;
+        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device,None)?;
         device.finish()?;Ok(model)
+    }
+    /// Exact incremental full-model feature selection, conditional on
+    /// the prior checkpoint being admitted against this exact credit.
+    /// Shadow fitting and event/fusion gates deliberately remain global.
+    pub fn extend_local(&mut self,delta:Self,prior:&EventModel,b:Budget)
+        ->Result<(EventModel,usize,usize),&'static str>{
+        if prior.fusion.is_none()||prior.confirmed.is_none()||prior.model.pack.len()!=self.vocab as usize{
+            return Err("local continuation prior model");
+        }
+        let old_keys=self.counts.keys().map(|r|r.state.h.key()).collect::<BTreeSet<_>>();
+        if old_keys.len()!=prior.model.two.len()||old_keys.iter().any(|k|!prior.model.two.contains_key(k)){
+            return Err("local continuation prior fibre domain");
+        }
+        let affected=delta.counts.keys().map(|r|r.state.h.key()).collect::<BTreeSet<_>>();
+        let reused=old_keys.difference(&affected).count();
+        self.extend(delta)?;
+        if self.mass.saturating_mul(12)>b.cells{return Err("local continuation cell budget");}
+        let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
+        if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("local continuation mass");}
+        let model=EventModel::learn_weld_with(self.vocab,&rows,b,&mut DiscoveryCredit::native(),
+            Some((&prior.model,&affected)))?;
+        Ok((model,affected.len(),reused))
     }
     pub fn discovery_plan(&self,b:Budget)->Result<String,&'static str>{
         let mut device=DiscoveryCredit::record();
@@ -272,9 +294,10 @@ impl EventModel{
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
     /// confirmation outcomes. Fall back to the stronger suffix control.
     pub fn learn_confirmed(s:&Source,b:Budget)->Result<Self,&'static str>{
-        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b,false,&mut DiscoveryCredit::native())
+        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b,false,&mut DiscoveryCredit::native(),None)
     }
-    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
+    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>,
+        reuse:Option<(&Model,&BTreeSet<Key>)>)->Result<Self,&'static str>{
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
         let mass=obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
@@ -347,7 +370,7 @@ impl EventModel{
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
-        let model=Model::learn_observations(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b})?;
+        let model=Model::learn_observations_reuse(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse)?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
         Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit})
     }
@@ -358,14 +381,15 @@ impl EventModel{
         Self::learn_weld_observations(s.vocab,&event_observations(s)?,b)
     }
     fn learn_weld_observations(vocab:u32,obs:&[EventObs],b:Budget)->Result<Self,&'static str>{
-        Self::learn_weld_with(vocab,obs,b,&mut DiscoveryCredit::native())
+        Self::learn_weld_with(vocab,obs,b,&mut DiscoveryCredit::native(),None)
     }
-    fn learn_weld_with(vocab:u32,obs:&[EventObs],b:Budget,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
+    fn learn_weld_with(vocab:u32,obs:&[EventObs],b:Budget,device:&mut DiscoveryCredit<'_>,
+        reuse:Option<(&Model,&BTreeSet<Key>)>)->Result<Self,&'static str>{
         let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         let (gate,_,_,_,_,_,_,spent)=Fusion::acquire_gate(vocab,&ordinary,b)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
-        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true,device)?;
+        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true,device,reuse)?;
         // Both consumers share the same full-training geometry by
         // construction. The independent standalone fusion remains a
         // regression oracle; it need not fit a second full model here.
