@@ -190,8 +190,45 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
  // No hidden lookup, floating score, or target-derived evidence.
 struct ParallelStep{token:u32,target:u32,axes:[SupportAxis;SUPPORT_AXES]}
 struct ParallelCorpus{vocab:u32,width:usize,transported:bool,rows:Vec<Vec<ParallelStep>>}
+// Compact lossless transport of the existing all-missing V2 rows.
+// Header: X369PARALLEL2M vocab width windows LF.
+// Each row: u8 transition count (1 or 2), then k+1 u16 LE token IDs.
+// Reset boundaries and lexical continuity are structural; zero support
+// is declared once by the format. No change to model/credit semantics.
+fn parallel_missing_compact(raw:&[u8])->R<ParallelCorpus>{
+    let nl=raw.iter().position(|&x|x==b'\n').ok_or("compact parallel header")?;
+    if nl>128{return fail("compact parallel header extent");}
+    let mut it=std::str::from_utf8(&raw[..nl])?.split_whitespace();
+    if it.next()!=Some("X369PARALLEL2M"){return fail("compact parallel version");}
+    let vocab:u32=num(&mut it)?;let width:usize=num(&mut it)?;let n:usize=num(&mut it)?;
+    ParallelChart::new(vocab,width)?;
+    let body=&raw[nl+1..];
+    if it.next().is_some()||!(2..=65536).contains(&vocab)||n==0||n>1_000_000||
+        body.len()<5*n||body.len()>7*n{return fail("compact parallel extent");}
+    let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+    let mut rows=Vec::with_capacity(n);let mut pos=0usize;
+    for _ in 0..n{
+        let k=*body.get(pos).ok_or("compact parallel missing row")? as usize;pos+=1;
+        if !(1..=2).contains(&k){return fail("compact parallel episode scope");}
+        let bytes=body.get(pos..pos+2*(k+1)).ok_or("compact parallel truncated row")?;
+        pos+=bytes.len();
+        let mut ids=[0u32;3];
+        for (i,b) in bytes.chunks_exact(2).enumerate(){
+            ids[i]=u16::from_le_bytes([b[0],b[1]]) as u32;
+            if ids[i]>=vocab{return fail("compact parallel token address");}
+        }
+        rows.push((0..k).map(|i|ParallelStep{token:ids[i],target:ids[i+1],
+            axes:[zero;SUPPORT_AXES]}).collect());
+    }
+    if pos!=body.len(){return fail("compact parallel trailing data");}
+    Ok(ParallelCorpus{vocab,width,transported:true,rows})
+}
 fn parallel_corpus(path:&Path)->R<ParallelCorpus>{
-    let raw=read(path,64<<20)?;let mut it=raw.split_whitespace();
+    let mut bytes=Vec::new();
+    fs::File::open(path)?.take((64<<20)+1).read_to_end(&mut bytes)?;
+    if bytes.len()>64<<20{return fail("input byte budget");}
+    if bytes.starts_with(b"X369PARALLEL2M "){return parallel_missing_compact(&bytes);}
+    let raw=String::from_utf8(bytes)?;let mut it=raw.split_whitespace();
     let transported=match it.next(){Some("X369PARALLEL1")=>false,Some("X369PARALLEL2")=>true,_=>return fail("parallel stream version")};
     let vocab:u32=num(&mut it)?;let width:usize=num(&mut it)?;let n:usize=num(&mut it)?;
     ParallelChart::new(vocab,width)?;

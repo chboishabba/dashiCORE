@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import shutil
+import struct
 import sys
 import tempfile
 import numpy as np
@@ -135,6 +136,26 @@ def main(binary,artifact_dir):
         assert (d/"repeated-model"/fast["checkpoint"]).read_bytes()==(d/"repeated-again"/again["checkpoint"]).read_bytes()
         for key in ("tokens","trit_loss","exact","invalid","original_forward_calls"):
             assert again[key]==fast[key]
+        # Same logical source in the compact missing-support transport.
+        # Direct byte/metric equality, not a second training objective.
+        compact=d/"compact.tokens"
+        payload=b"X369PARALLEL2M 2048 384 100\n"+b"".join(
+            struct.pack("<B"+"H"*len(x),len(x)-1,*x) for x in episodes*20)
+        compact.write_bytes(payload)
+        assert call("parallel-credit-plan",compact,100)[0]==repeated_packet
+        compact_result=call("parallel-credit-commit",compact,identity,100,repeated_table,d/"compact-model",*limits)[0]
+        for key in ("tokens","trit_loss","exact","invalid","original_forward_calls"):
+            assert compact_result[key]==fast[key]
+        assert (d/"compact-model"/compact_result["checkpoint"]).read_bytes()==(d/"repeated-model"/fast["checkpoint"]).read_bytes()
+        ordinary=call("parallel-eval",compact,identity,d/"compact-model"/compact_result["checkpoint"],0,*limits)[0]
+        for key in ("tokens","trit_loss","exact","invalid"):
+            assert ordinary[key]==fast[key]
+        offset=payload.index(b"\n")+1
+        for bad in (payload[:-1],payload+b"\x00",payload[:offset]+b"\x03"+payload[offset+1:],
+                    payload[:offset+1]+b"\xff\xff"+payload[offset+3:]):
+            compact.write_bytes(bad)
+            q=subprocess.run([str(binary),"parallel-credit-plan",str(compact),"100"],capture_output=True,timeout=45)
+            assert q.returncode!=0
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
