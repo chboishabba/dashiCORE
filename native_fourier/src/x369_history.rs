@@ -335,6 +335,17 @@ impl Model{
 // excluded from BOTH shadow fitting and shadow feature selection.
 fn gate_held(g:u32)->bool{g%5==0}
 type Stratum=(usize,u8,u8,u8); // actual suffix depth, suffix support, feature family, leaf support
+type FibreCredits=BTreeMap<Key,BTreeMap<Stratum,Signed>>;
+fn aggregate_fusion(credits:&FibreCredits)->Result<BTreeMap<Stratum,Signed>,&'static str>{
+    let mut gate=BTreeMap::<Stratum,Signed>::new();
+    for strata in credits.values(){for (&k,v) in strata{
+        let a=gate.entry(k).or_default();
+        a.gain=a.gain.checked_add(v.gain).ok_or("fusion gain overflow")?;
+        a.loss=a.loss.checked_add(v.loss).ok_or("fusion loss overflow")?;
+        a.disagreements=a.disagreements.checked_add(v.disagreements).ok_or("fusion disagreements overflow")?;
+        if a.disagreements>2_000_000||a.gain+a.loss>a.disagreements{return Err("fusion credit extent");}
+    }}Ok(gate)
+}
 fn support_bucket(n:u64)->u8{match n{0..=1=>0,2..=3=>1,4..=7=>2,8..=15=>3,_=>4}}
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct Signed{gain:u64,loss:u64,disagreements:u64}
@@ -376,7 +387,7 @@ pub struct Fusion{
 impl Fusion{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
         let rows=observations(s)?;
-        let (gate,gate_groups,shadow_groups,gate_tokens,gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,spent,_shadow)=
+        let (gate,gate_groups,shadow_groups,gate_tokens,gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,spent,_shadow,_credits)=
             Self::acquire_gate(s.vocab,&rows,b,None)?;
         let gate_fused_exact=gate_suffix_exact+gate_geometry_gain-gate_geometry_loss;
         let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
@@ -385,28 +396,47 @@ impl Fusion{
         Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
             gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact,work})
     }
-    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget,reuse:Option<(&Model,&BTreeSet<Key>)>)
-        ->Result<(BTreeMap<Stratum,Signed>,usize,usize,u64,u64,u64,u64,usize,Model),&'static str>{
+    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget,reuse:Option<(&Model,&BTreeSet<Key>,&FibreCredits)>)
+        ->Result<(BTreeMap<Stratum,Signed>,usize,usize,u64,u64,u64,u64,usize,Model,FibreCredits),&'static str>{
         let shadow=rows.iter().filter(|r|!gate_held(r.g)).copied().collect::<Vec<_>>();
         let gate_rows=rows.iter().filter(|r|gate_held(r.g)).copied().collect::<Vec<_>>();
         if shadow.is_empty()||gate_rows.is_empty(){return Err("fusion needs disjoint training asset groups");}
         let shadow_groups=shadow.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
         let gate_groups=gate_rows.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
-        let shadow_model=Model::learn_observations_reuse(vocab,&shadow,b,reuse)?;
-        let mut gate=BTreeMap::<Stratum,Signed>::new();
+        let shadow_model=Model::learn_observations_reuse(vocab,&shadow,b,reuse.map(|(m,k,_)|(m,k)))?;
+        let mut credits=FibreCredits::new();
+        let mut reused=BTreeSet::new();
         let mut gate_suffix_exact=0u64;
         for r in &gate_rows{
+            let key=r.h.key();
             let (suffix,depth,support)=shadow_model.suffix_evidence(r.h);
+            gate_suffix_exact+=r.n*((suffix==r.y) as u64);
+            if let Some((old,_,old_credit))=reuse.filter(|(_,keys,_)|!keys.contains(&key)){
+                // No fitted pair implies no suffix or refinement
+                // support: both predictions use the same backoff, so
+                // signed credit is zero even if that backoff changes.
+                if old.two.contains_key(&key)!=shadow_model.two.contains_key(&key){
+                    return Err("unchanged fusion shadow pair domain");
+                }
+                if reused.insert(key){
+                    if let Some(c)=old_credit.get(&key){
+                        if !old.two.contains_key(&key){return Err("unrepresented fusion credit");}
+                        credits.insert(key,c.clone());
+                    }
+                }
+                continue;
+            }
             let geometry=shadow_model.predict_packed(r.h)?;
             if geometry!=shadow_model.predict(r.h).0{return Err("fusion shadow packed mismatch");}
-            gate_suffix_exact+=r.n*((suffix==r.y) as u64);
-            if suffix!=geometry{gate.entry(shadow_model.stratum(r.h,depth,support)).or_default().add_weight(suffix,geometry,r.y,r.n);}
+            if suffix!=geometry{credits.entry(key).or_default().entry(shadow_model.stratum(r.h,depth,support))
+                .or_default().add_weight(suffix,geometry,r.y,r.n);}
         }
+        let gate=aggregate_fusion(&credits)?;
         let gain=gate.values().filter(|v|v.admits()).map(|v|v.gain).sum::<u64>();
         let loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
         let gate_mass=gate_rows.iter().map(|r|r.n).sum::<u64>();
         let spent=shadow_model.work.checked_add((gate_mass as usize).saturating_mul(16)).ok_or("fusion work overflow")?;
-        Ok((gate,gate_groups,shadow_groups,gate_mass,gain,loss,gate_suffix_exact,spent,shadow_model))
+        Ok((gate,gate_groups,shadow_groups,gate_mass,gain,loss,gate_suffix_exact,spent,shadow_model,credits))
     }
     fn choose(&self,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
         self.model.fusion_choice(&self.gate,h,suffix,depth,support,geometry)

@@ -291,7 +291,7 @@ pub struct EventModel{
     confirmed:Option<Confirmation>,
     fusion:Option<BTreeMap<Stratum,Signed>>,
     deep:BTreeMap<Key,DeepRule>,deep_audit:DeepAudit,
-    event_shadow:Option<Model>,fusion_shadow:Option<Model>,fibre_audit:BTreeMap<Key,FibreAudit>,
+    event_shadow:Option<Model>,fusion_shadow:Option<Model>,fibre_audit:BTreeMap<Key,FibreAudit>,fusion_credits:FibreCredits,
 }
 impl EventModel{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
@@ -332,7 +332,7 @@ impl EventModel{
         drop(base);drop(shadow);drop(obs);
         let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("event refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("event final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None,deep:BTreeMap::new(),deep_audit:DeepAudit::default(),event_shadow:None,fusion_shadow:None,fibre_audit:BTreeMap::new()})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None,deep:BTreeMap::new(),deep_audit:DeepAudit::default(),event_shadow:None,fusion_shadow:None,fibre_audit:BTreeMap::new(),fusion_credits:FibreCredits::new()})
     }
     /// Three disjoint training asset roles: fit, discovery, confirmation.
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
@@ -444,7 +444,7 @@ impl EventModel{
         // is still needed for transfer of the signed confirmation.
         let model=Model::learn_observations_reuse(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse.map(|(old,keys)|(&old.model,keys)))?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit,event_shadow:Some(base),fusion_shadow:None,fibre_audit})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit,event_shadow:Some(base),fusion_shadow:None,fibre_audit,fusion_credits:FibreCredits::new()})
     }
     /// Weld the two existing independently acquired consumers without
     /// selecting a new policy on development labels. Full-train model
@@ -458,8 +458,8 @@ impl EventModel{
     fn learn_weld_with(vocab:u32,obs:&[EventObs],b:Budget,device:&mut DiscoveryCredit<'_>,
         reuse:Option<(&EventModel,&BTreeSet<Key>)>)->Result<Self,&'static str>{
         let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
-        let shadow_reuse=reuse.and_then(|(old,keys)|old.fusion_shadow.as_ref().map(|m|(m,keys)));
-        let (gate,_,_,_,_,_,_,spent,shadow)=Fusion::acquire_gate(vocab,&ordinary,b,shadow_reuse)?;
+        let shadow_reuse=reuse.and_then(|(old,keys)|old.fusion_shadow.as_ref().map(|m|(m,keys,&old.fusion_credits)));
+        let (gate,_,_,_,_,_,_,spent,shadow,credits)=Fusion::acquire_gate(vocab,&ordinary,b,shadow_reuse)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
         let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true,device,reuse)?;
@@ -467,7 +467,7 @@ impl EventModel{
         // construction. The independent standalone fusion remains a
         // regression oracle; it need not fit a second full model here.
         e.work=e.work.checked_add(spent).ok_or("weld work overflow")?;
-        e.fusion=Some(gate);e.fusion_shadow=Some(shadow);
+        e.fusion=Some(gate);e.fusion_shadow=Some(shadow);e.fusion_credits=credits;
         Ok(e)
     }
     /// Complete combined inference checkpoint. No train data is
@@ -508,6 +508,14 @@ impl EventModel{
             write!(out,"{p} {x}").unwrap();
             for v in a.0{write!(out," {v}").unwrap();}
             out.push('\n');
+        }
+        if aggregate_fusion(&self.fusion_credits)?!=*gate{return Err("weld fusion credit sum");}
+        writeln!(out,"{}",self.fusion_credits.len()).unwrap();
+        for (&(p,x),strata) in &self.fusion_credits{
+            writeln!(out,"{p} {x} {}",strata.len()).unwrap();
+            for (&(depth,support,family,leaf),v) in strata{
+                writeln!(out,"{depth} {support} {family} {leaf} {} {} {}",v.gain,v.loss,v.disagreements).unwrap();
+            }
         }
         if out.len()>128<<20{return Err("weld snapshot bytes");}
         Ok(out)
@@ -614,11 +622,31 @@ impl EventModel{
             for i in 0..13{total[i]=total[i].checked_add(v[i]).ok_or("weld fibre audit overflow")?;}
         }
         if total!=FibreAudit::totals(gate_tokens,gate_gain,gate_loss,&a,&deep_audit).0||
-            rules.keys().chain(deep.keys()).any(|k|!fibre_audit.contains_key(k))||it.next().is_some(){
-            return Err("weld fibre audit sum/trailing");
+            rules.keys().chain(deep.keys()).any(|k|!fibre_audit.contains_key(k)){
+            return Err("weld fibre audit sum");
         }
+        let mut fusion_credits=FibreCredits::new();
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let p:u32=number(&mut it)?;let x:u32=number(&mut it)?;let key=(p,x);
+            if x>=vocab||(p!=MISSING&&p>=vocab)||!model.two.contains_key(&key)||!fusion_shadow.two.contains_key(&key){
+                return Err("weld fusion credit key");
+            }
+            let n=extent(&mut it,&mut cells,b.cells)?;
+            if n==0||n>900{return Err("weld fusion credit extent");}
+            let mut strata=BTreeMap::new();
+            for _ in 0..n{
+                let depth:usize=number(&mut it)?;let support:u8=number(&mut it)?;
+                let family:u8=number(&mut it)?;let leaf:u8=number(&mut it)?;
+                let v=Signed{gain:number(&mut it)?,loss:number(&mut it)?,disagreements:number(&mut it)?};
+                if depth>H||support>4||family>3||leaf>4||v.disagreements==0||v.disagreements>2_000_000||
+                    v.gain.checked_add(v.loss).filter(|&n|n<=v.disagreements).is_none()||
+                    strata.insert((depth,support,family,leaf),v).is_some(){return Err("weld fusion local credit");}
+            }
+            if fusion_credits.insert(key,strata).is_some(){return Err("duplicate fusion credit key");}
+        }
+        if aggregate_fusion(&fusion_credits)?!=gate||it.next().is_some(){return Err("weld fusion credit sum/trailing");}
         let out=Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(a),fusion:Some(gate),deep,deep_audit,
-            event_shadow:Some(event_shadow),fusion_shadow:Some(fusion_shadow),fibre_audit};
+            event_shadow:Some(event_shadow),fusion_shadow:Some(fusion_shadow),fibre_audit,fusion_credits};
         if out.snapshot(id)?!=raw{return Err("noncanonical weld checkpoint");}
         Ok(out)
     }
