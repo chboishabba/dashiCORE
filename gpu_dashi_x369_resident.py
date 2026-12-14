@@ -13,7 +13,7 @@ from gpu_dashi_prefix_receipts import Prefix
 from gpu_dashi_shader_build import build
 from gpu_vulkan_dispatcher import vk,_write_buffer,_read_buffer
 
-from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_history_discovery_packet,validate_generation_packet,validate_weld_generation_packet,validate_block_packet,validate_repair_packet
+from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_history_discovery_packet,history_discovery_pages,validate_generation_packet,validate_weld_generation_packet,validate_block_packet,validate_repair_packet
 
 class ResidentX369(ResidentFourier):
     """One bounded, externally admitted batch; immutable shared programs,
@@ -27,9 +27,16 @@ class ResidentX369(ResidentFourier):
         self.generation=self.weld_generation or (isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1')
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
         self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
-        self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3')
+        self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3','x369.history-discovery-pages.v1')
         self.table=self.credit or self.block or self.repair or self.discovery
-        bank,h,steps=(validate_history_discovery_packet if self.discovery else validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_weld_generation_packet if self.weld_generation else validate_generation_packet if self.generation else validate_packet)(packet)
+        if self.discovery:
+            pages,extent=history_discovery_pages(packet)
+            # Freeze the validated physical inputs before device allocation.
+            # Native scores are never included in these arrays.
+            self._discovery_steps=tuple(validate_history_discovery_packet(p)[2][0] for p in pages)
+            self._discovery_extent=extent
+        else:
+            bank,h,steps=(validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_weld_generation_packet if self.weld_generation else validate_generation_packet if self.generation else validate_packet)(packet)
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
         if type(diagnostic) is not bool or type(workspace_limit) is not int or not 0<workspace_limit<=256<<20:
             raise ValueError("X369 resident resource policy")
@@ -51,7 +58,9 @@ class ResidentX369(ResidentFourier):
         self._ran=False;self._output_io=[];self._history_io=[];self.diagnostic=diagnostic
         self._bytes=0;self._allocation_count=0;self._limit=workspace_limit
         self._upload_bytes=0;self._readback_bytes=0
-        try:self._build_x369(code,bank,h,steps)
+        try:
+            if self.discovery:self._build_discovery_workspace(code)
+            else:self._build_x369(code,bank,h,steps)
         except BaseException:
             self.close()
             raise
@@ -62,7 +71,7 @@ class ResidentX369(ResidentFourier):
             raise ValueError("X369 resident workspace/allocation budget")
         return self._buffer(n,host)
 
-    def _build_x369(self,code,bank,h,steps):
+    def _build_pipeline(self,code,steps,set_count):
         d=self.d
         dev_props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device)
         props=dev_props.limits
@@ -83,10 +92,10 @@ class ResidentX369(ResidentFourier):
             sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,setLayoutCount=1,pSetLayouts=[sl],
             pushConstantRangeCount=1,pPushConstantRanges=[vk.VkPushConstantRange(stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT,offset=0,size=16)]),None),vk.vkDestroyPipelineLayout)
         pool=self._own(vk.vkCreateDescriptorPool(d,vk.VkDescriptorPoolCreateInfo(
-            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,maxSets=len(steps),poolSizeCount=1,
-            pPoolSizes=[vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,descriptorCount=8*len(steps))]),None),vk.vkDestroyDescriptorPool)
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,maxSets=set_count,poolSizeCount=1,
+            pPoolSizes=[vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,descriptorCount=8*set_count)]),None),vk.vkDestroyDescriptorPool)
         sets=vk.vkAllocateDescriptorSets(d,vk.VkDescriptorSetAllocateInfo(
-            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,descriptorPool=pool,descriptorSetCount=len(steps),pSetLayouts=[sl]*len(steps)))
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,descriptorPool=pool,descriptorSetCount=set_count,pSetLayouts=[sl]*set_count))
         shader_info=vk.VkShaderModuleCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,codeSize=len(code),pCode=code)
         module=self._own(vk.vkCreateShaderModule(d,shader_info,None),vk.vkDestroyShaderModule)
@@ -98,6 +107,11 @@ class ResidentX369(ResidentFourier):
             sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             stage=stage_info,layout=layout)
         pipeline=self._own(vk.vkCreateComputePipelines(d,vk.VK_NULL_HANDLE,1,[pipeline_info],None)[0],vk.vkDestroyPipeline)
+        return props,layout,pipeline,sets
+
+    def _build_x369(self,code,bank,h,steps):
+        d=self.d
+        props,layout,pipeline,sets=self._build_pipeline(code,steps,len(steps))
         cmd=self._command();self._begin(cmd);effects=[]
         def alloc(n):
             if n<=0 or n%4 or n>props.maxStorageBufferRange:raise ValueError("X369 storage range")
@@ -152,9 +166,125 @@ class ResidentX369(ResidentFourier):
         vk.vkEndCommandBuffer(cmd)
         self._record_prefix_effects(cmd,effects);self._cmd=cmd
 
+
+    def _build_discovery_workspace(self,code):
+        """One device-local source slot, scratch scores and full retained
+        score table, shared by every fenced page of this transaction.
+        No device buffer survives a different lease or a failed fence.
+        """
+        steps=self._discovery_steps
+        props,self._page_layout,self._page_pipeline,sets=self._build_pipeline(code,steps,1)
+        self._page_set=sets[0]
+        source_bytes=max(x.nbytes for x,_,_ in steps)
+        scratch_bytes=max(12*push[0] for _,_,push in steps)
+        total_bytes=12*self._discovery_extent["candidate_count"]
+        def alloc(n,host=False):
+            if n<=0 or n%4 or n>props.maxStorageBufferRange:
+                raise ValueError("X369 discovery workspace range")
+            return self._alloc(n,host)
+        self._page_source=alloc(source_bytes)
+        self._page_upload=alloc(source_bytes,True)
+        self._page_scratch=alloc(scratch_bytes)
+        self._page_scores=alloc(total_bytes)
+        self._page_download=alloc(total_bytes,True)
+        self._page_dummy=alloc(4)
+        generation=self.h.resident_generation
+        owner=self._generation_receipt
+        self._page_x_prefix=Prefix(generation,owner,source_bytes//4)
+        self._page_y_prefix=Prefix(generation,owner,scratch_bytes//4)
+        self._page_score_prefix=Prefix(generation,owner,total_bytes//4)
+        self._page_cmd=self._command()
+
+    def _record_discovery_page(self,step,offset,final):
+        # This command buffer and descriptor set are reused only after
+        # confirmed retirement, not merely a returned queue submission.
+        if self._pending or self._poisoned or self._closed:
+            raise RuntimeError("discovery workspace unavailable")
+        self.h.validate_owner()
+        self.h.resident_generation.validate(self._generation_receipt)
+        x,_,push=step
+        n=x.nbytes;size=12*push[0];total=12*self._discovery_extent["candidate_count"]
+        if offset<0 or offset+size>total or final!=(offset+size==total):
+            raise ValueError("discovery score append extent")
+        d=self.d;cmd=self._page_cmd
+        if offset:
+            result=vk.vkResetCommandPool(d,self.pool,0)
+            if result is not None and result!=vk.VK_SUCCESS:
+                raise RuntimeError("discovery command pool reset unsuccessful")
+        _write_buffer(d,self._page_upload[1],np.ascontiguousarray(x))
+        self._upload_bytes+=n
+        self._begin(cmd)
+        if offset:
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT|
+                vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT,
+                vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+        self._copy(cmd,self._page_upload[0],self._page_source[0],n)
+        self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
+        # Only bindings 0 and 6 are accessed by the discovery shader.
+        # The remaining bindings satisfy the existing eight-binding layout.
+        infos=[(self._page_dummy,4)]*8
+        infos[0]=(self._page_source,n);infos[6]=(self._page_scratch,size)
+        writes=[vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet=self._page_set,dstBinding=j,descriptorCount=1,
+            descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=buf[0],offset=0,range=extent)])
+            for j,(buf,extent) in enumerate(infos)]
+        vk.vkUpdateDescriptorSets(d,len(writes),writes,0,None)
+        vk.vkCmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,self._page_pipeline)
+        vk.vkCmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,self._page_layout,0,1,[self._page_set],0,None)
+        data=vk.ffi.new("uint32_t[4]",[int(v) for v in push])
+        vk.vkCmdPushConstants(cmd,self._page_layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,data)
+        vk.vkCmdDispatch(cmd,push[3],1,1)
+        self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vk.VK_ACCESS_SHADER_WRITE_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT)
+        vk.vkCmdCopyBuffer(cmd,self._page_scratch[0],self._page_scores[0],1,
+            [vk.VkBufferCopy(srcOffset=0,dstOffset=offset,size=size)])
+        effects=[(self._page_x_prefix,"replace",0,n//4),
+            (self._page_x_prefix,"read",0,n//4),
+            (self._page_y_prefix,"replace",0,size//4),
+            (self._page_y_prefix,"read",0,size//4),
+            (self._page_score_prefix,"extend",offset//4,(offset+size)//4)]
+        if final:
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT)
+            self._copy(cmd,self._page_scores[0],self._page_download[0],total)
+            effects.append((self._page_score_prefix,"read",0,total//4))
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
+            self._readback_bytes+=total
+        vk.vkEndCommandBuffer(cmd)
+        self._record_prefix_effects(cmd,effects)
+
+    def _run_discovery_workspace(self):
+        start=time.perf_counter();submit_ms=0;offset=0
+        steps=self._discovery_steps
+        for i,step in enumerate(steps):
+            self._record_discovery_page(step,offset,i+1==len(steps))
+            try:
+                submit_ms+=self._submit(self._page_cmd,timeout_ns=self._fence_timeout_ns)
+            except BaseException:
+                if self._pending:self._quarantine.append(self)
+                raise
+            self._prefix_commands.pop(self._page_cmd)
+            offset+=12*step[2][0]
+        count=self._discovery_extent["candidate_count"]
+        if offset!=12*count or self._page_score_prefix.words!=3*count:
+            raise RuntimeError("incomplete discovery score table")
+        values=_read_buffer(self.d,self._page_download[1],(count,3),np.dtype("uint32"))
+        return dict(outputs=[values],histories=[],submit_to_fence_ms=submit_ms,
+            wall_ms=(time.perf_counter()-start)*1000,submissions=len(steps),fence_waits=len(steps),
+            fence_timeout_ns=self._fence_timeout_ns,allocated_payload_bytes=self._bytes,
+            host_upload_copy_bytes=self._upload_bytes,host_readback_copy_bytes=self._readback_bytes,
+            diagnostic=False,physical_retirement_certified=False,
+            discovery_workspace_builds=1,discovery_full_table_readbacks=1)
+
     def run(self):
         if self._ran or self._closed or self._poisoned:raise RuntimeError("X369 batch unavailable")
         self._ran=True
+        if self.discovery:return self._run_discovery_workspace()
         start=time.perf_counter()
         try:
             submit_ms=self._submit(self._cmd,timeout_ns=self._fence_timeout_ns)
