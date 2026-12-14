@@ -476,6 +476,17 @@ impl<'a> EventSession<'a>{
 mod tests{
     use super::*;
     #[test]
+    fn x369_weld_intervention_partition_exact(){
+        for suffix in 0..4{for event in 0..4{for fusion in 0..4{for y in 0..4{
+            let weld=if event!=suffix{event}else{fusion};
+            let delta=|a,b|(b==y) as i32-(a==y) as i32;
+            assert_eq!(delta(suffix,weld),delta(suffix,event)+
+                if event==suffix{delta(suffix,fusion)}else{0});
+            assert_eq!(weld!=event,event==suffix&&fusion!=suffix);
+            assert_eq!(delta(suffix,weld),delta(suffix,fusion)+delta(fusion,weld));
+        }}}}
+    }
+    #[test]
     fn x369_event_confirmation_refuses_single_group_and_ties(){
         let mut e=BTreeMap::new();
         e.insert(1,Signed{gain:100,loss:0,disagreements:100});
@@ -539,6 +550,16 @@ mod tests{
             assert_eq!(y,10+digit);
         }
         assert!(confirmed.report(&s).unwrap().contains("\"packed_ft_parity_tokens\":2160"));
+        let weld=EventModel::learn_weld(&s,b).unwrap();
+        for digit in 0..3{
+            let mut live=EventSession::new(&weld).unwrap();let mut r=EventState::empty();let mut y=0;
+            for x in [27+3*digit,70,71,72,73,74,75,76,77]{
+                r.advance(x);y=live.step(x).unwrap();live.verify(r).unwrap();
+            }
+            assert_eq!(y,weld.reference(r));
+            assert_eq!(y,10+digit);
+        }
+        assert!(weld.report(&s).unwrap().contains("\"packed_ft_parity_tokens\":2160"));
         // Same fitting/discovery evidence; reverse only confirmation
         // targets to the suffix fallback. No alternative leaf search.
         for (g,r) in &mut s.rows{if role(*g)==1{*r.last_mut().unwrap()=10;}}

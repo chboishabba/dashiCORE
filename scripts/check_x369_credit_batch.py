@@ -253,6 +253,17 @@ def main(binary,artifact_dir):
         assert confirmed["confirmed_leaves"]<confirmed["proposed_leaves"]
         assert confirmed["confirmation_gain"]>confirmed["confirmation_loss"]
         assert confirmed["exact"]+confirmed["suffix_loss"]==confirmed["long_suffix_exact"]+confirmed["suffix_gain"]
+        fusion=call("history-fusion-quality",event,event_dev,*limits)[0]
+        weld=call("history-weld-quality",event,event_dev,*limits)[0]
+        assert weld["tokens"]==weld["packed_ft_parity_tokens"]==27
+        assert weld["confirmed_event_exact"]==confirmed["exact"]
+        assert weld["fusion_exact"]==fusion["exact"]
+        assert weld["event_repeated_state_prompts_128"]==confirmed["repeated_state_prompts_128"]
+        assert weld["event_unique_token_sum_128"]==confirmed["unique_token_sum_128"]
+        assert weld["exact"]+weld["weld_vs_event_loss"]==weld["confirmed_event_exact"]+weld["weld_vs_event_gain"]
+        assert weld["exact"]+weld["weld_vs_fusion_loss"]==weld["fusion_exact"]+weld["weld_vs_fusion_gain"]
+        assert weld["weld_vs_event_gain"]+weld["weld_vs_event_loss"]<=weld["fusion_on_event_idle"]
+        assert weld["older_context_exact"]==3
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
