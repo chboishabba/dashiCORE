@@ -40,6 +40,21 @@ impl<'a> DiscoveryCredit<'a>{
         }
         Ok(expected)
     }
+    #[cfg(test)]
+    pub(super) fn reference_table(&self)->Vec<u8>{
+        let mut out=Vec::new();
+        for q in &self.requests{
+            let mut s=Signed::default();
+            for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                let a=r[q[2] as usize];
+                if a==MISSING{continue;}
+                let y=q[4+(a/3u32.pow(q[3])%3) as usize];
+                if y!=MISSING{s.add_weight(r[3],y,r[4],r[5] as u64);}
+            }
+            for x in [s.gain,s.loss,s.disagreements]{out.extend((x as u32).to_le_bytes());}
+        }
+        out
+    }
     pub(super) fn finish(&self)->Result<(),&'static str>{
         if let Some(a)=self.actual{if self.cursor!=a.len(){return Err("extra device discovery scores");}}
         Ok(())
