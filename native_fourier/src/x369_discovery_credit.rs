@@ -136,6 +136,19 @@ impl<'a> DiscoveryCredit<'a>{
         let actual=self.decision(6,ids,[accepted as u32,total.gain as u32,total.loss as u32])?;
         Ok(actual[0]==1)
     }
+    // New contributions are original paired readouts and targets.
+    // Untouched contributions are authenticated retained fibre credit,
+    // not a precomputed global gate or admission bit.
+    pub(super) fn fusion_score(&mut self,rows:Vec<[u32;6]>,expected:Signed)->Result<Signed,&'static str>{
+        if !self.active(){return Ok(expected);}
+        if rows.is_empty(){return Err("missing fusion credit rows");}
+        let span=self.begin_rows(rows.into_iter())?;
+        let i=self.score_index();
+        let score=self.request(span,[7,0,MISSING,MISSING,MISSING],expected)?;
+        let actual=self.decision(8,&[i],[score.admits() as u32,score.gain as u32,score.loss as u32])?;
+        if (actual[0]==1)!=score.admits(){return Err("fusion admission mismatch");}
+        Ok(score)
+    }
     pub(super) fn begin_rows(&mut self,rs:impl Iterator<Item=[u32;6]>)
         ->Result<(usize,usize),&'static str>{
         if !self.record{return Ok((0,0));}
@@ -211,6 +224,12 @@ impl<'a> DiscoveryCredit<'a>{
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                if q[2]==7{
+                    if r[3]==0x40000001{
+                        s.gain+=r[0] as u64;s.loss+=r[1] as u64;s.disagreements+=r[2] as u64;
+                    }else{s.add_weight(r[0],r[1],r[2],r[5] as u64);}
+                    continue;
+                }
                 if q[2]==4{
                     let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
                     let addr=|i:u32|((raw>>(17*i))&0x1ffff) as u32;

@@ -276,7 +276,7 @@ def _validate_history_decision_page(p):
     for q in requests:
         start,count,kind,digit,*leaves=_ints(q,7)
         if (not start<len(rows) or not 1<=count<=min(65535,len(rows)-start) or
-            kind not in (5,6) or (kind==5 and count>3*d) or digit or leaves!=[nil]*3):
+            kind not in (5,6,8) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
             raise ValueError("history decision request")
         ids=[r[0] for r in rows[start:start+count]]
         if any(a>=b for a,b in zip(ids,ids[1:])):
@@ -303,13 +303,25 @@ def validate_history_discovery_packet(p):
         raise ValueError("history discovery extent")
     if 4*(6*len(rows)+7*len(requests))>24<<20:
         raise ValueError("history discovery payload bytes")
-    prefix=[0]; fit_prefix=[0]; raw_prefix=[0]
+    prefix=[0]; fit_prefix=[0]; raw_prefix=[0]; fusion_prefix=[0]
     def key_ok(x):return x==nil or x<max(vocab,16)
     for row in rows:
         a,b,c,base,target,n=_ints(row,6)
         fit=base==nil
         raw=not fit and bool(base&0x80000000)
-        if raw:
+        fusion=base in (0x40000000,0x40000001)
+        mass=n
+        if fusion:
+            if p["schema"]!="x369.history-discovery.v3" or target!=0:
+                raise ValueError("history fusion credit row")
+            if base==0x40000000:
+                if a>=vocab or b>=vocab or c>=vocab or a==b:
+                    raise ValueError("history original paired readout")
+            else:
+                if not 0<c<=2_000_000 or a+b>c or n!=1:
+                    raise ValueError("history retained signed credit")
+                mass=c
+        elif raw:
             if p["schema"]!="x369.history-discovery.v3" or base&~0x8000003f:
                 raise ValueError("history raw fitting row")
             bits=a|(b<<32)|(c<<64)|((base&63)<<96)
@@ -321,14 +333,18 @@ def validate_history_discovery_packet(p):
         elif any(x!=nil and (x>=vocab or x%3!=i) for i,x in enumerate((a,b,c))) or base>=vocab:
             raise ValueError("history discovery original row")
         if target>=vocab or not 1<=n<=2_000_000:raise ValueError("history original target/mass")
-        prefix.append(prefix[-1]+n);fit_prefix.append(fit_prefix[-1]+int(fit));raw_prefix.append(raw_prefix[-1]+int(raw))
+        prefix.append(prefix[-1]+mass);fit_prefix.append(fit_prefix[-1]+int(fit));raw_prefix.append(raw_prefix[-1]+int(raw));fusion_prefix.append(fusion_prefix[-1]+int(fusion))
     visits=0
     for row in requests:
         start,count,bank,digit,*leaves=_ints(row,7)
         if not 0<=start<len(rows) or not 1<=count<=len(rows)-start:raise ValueError("history discovery span")
         fit_count=fit_prefix[start+count]-fit_prefix[start]
         raw_count=raw_prefix[start+count]-raw_prefix[start]
-        if bank==4:
+        fusion_count=fusion_prefix[start+count]-fusion_prefix[start]
+        if bank==7:
+            if fusion_count!=count or digit or leaves!=[nil]*3:
+                raise ValueError("history fusion reduction request")
+        elif bank==4:
             kind=digit&3;a=(digit>>2)&15;b=(digit>>6)&15
             k,y,reserved=leaves
             valid=(kind==0 and a<6 and b==0 and (k==nil or k<vocab)) or (kind==1 and a<6 and b<d and k<4) or (kind==2 and a<d and b<d and k<16)
@@ -337,7 +353,7 @@ def validate_history_discovery_packet(p):
         elif bank==3:
             if p["schema"]=="x369.history-discovery.v1" or fit_count!=count or not key_ok(digit) or leaves[0]>=vocab or leaves[1:]!=[nil,nil]:
                 raise ValueError("history fitting request")
-        elif bank>=3 or fit_count or raw_count or digit>=d or any(x!=nil and x>=vocab for x in leaves):
+        elif bank>=3 or fit_count or raw_count or fusion_count or digit>=d or any(x!=nil and x>=vocab for x in leaves):
             raise ValueError("history discovery request")
         if prefix[start+count]-prefix[start]>2_000_000:
             raise ValueError("history discovery weighted mass")
@@ -385,7 +401,7 @@ def history_discovery_pages(plan):
             decision_rows+=len(p["requests"])
         else:
             if decision_rows:raise ValueError("ordinary score after nonlinear decisions")
-            signed.extend(q[2]<3 for q in p["requests"])
+            signed.extend(q[2]<3 or q[2]==7 for q in p["requests"])
             score_rows+=len(p["requests"])
         requests+=len(p["requests"]);rows+=len(p["rows"])
         visits+=sum(q[1] for q in p["requests"])

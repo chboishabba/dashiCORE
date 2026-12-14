@@ -593,16 +593,19 @@ impl EventModel{
         let spent=fusion.work.checked_add(gate_mass.saturating_mul(16)).ok_or("local fusion work overflow")?;
         let mut credits=prior.fusion_credits.clone();
         credits.retain(|key,_|!affected.contains(key));
+        let mut device_rows=FusionDeviceRows::new();
+        if device.active(){for c in credits.values(){retained_fusion_rows(&mut device_rows,c);}}
         for r in new.iter().filter(|r|gate_held(r.g)){
             let h=r.state.h;let (suffix,depth,support)=fusion.suffix_evidence(h);
             let geometry=fusion.predict_packed(h)?;
             if geometry!=fusion.predict(h).0{return Err("local fusion packed mismatch");}
             if suffix!=geometry{
-                credits.entry(h.key()).or_default().entry(fusion.stratum(h,depth,support)).or_default()
-                    .add_weight(suffix,geometry,r.y,r.n);
+                let k=fusion.stratum(h,depth,support);
+                if device.active(){original_fusion_row(&mut device_rows,k,suffix,geometry,r.y,r.n);}
+                credits.entry(h.key()).or_default().entry(k).or_default().add_weight(suffix,geometry,r.y,r.n);
             }
         }
-        let gate=aggregate_fusion(&credits)?;
+        let gate=aggregate_fusion_device(&credits,device_rows,device)?;
         let remaining=b.work.checked_sub(spent).ok_or("local weld fusion work budget")?;
         let budget=Budget{work:remaining,..b};
         let base=prior.event_shadow.as_ref().ok_or("local event predecessor")?

@@ -463,6 +463,27 @@ fn aggregate_fusion(credits:&FibreCredits)->Result<BTreeMap<Stratum,Signed>,&'st
         if a.disagreements>2_000_000||a.gain+a.loss>a.disagreements{return Err("fusion credit extent");}
     }}Ok(gate)
 }
+// Physical fusion receiver pools actual newly resolved readouts with
+// admitted untouched signed fibre statistics, before applying the gate.
+type FusionDeviceRows=BTreeMap<Stratum,Vec<[u32;6]>>;
+fn retained_fusion_rows(dst:&mut FusionDeviceRows,credits:&BTreeMap<Stratum,Signed>){
+    for (&k,v) in credits{
+        dst.entry(k).or_default().push([v.gain as u32,v.loss as u32,v.disagreements as u32,0x40000001,0,1]);
+    }
+}
+fn original_fusion_row(dst:&mut FusionDeviceRows,k:Stratum,suffix:u32,geometry:u32,y:u32,n:u64){
+    dst.entry(k).or_default().push([suffix,geometry,y,0x40000000,0,n as u32]);
+}
+fn aggregate_fusion_device(credits:&FibreCredits,mut rows:FusionDeviceRows,device:&mut DiscoveryCredit<'_>)
+    ->Result<BTreeMap<Stratum,Signed>,&'static str>{
+    let mut gate=aggregate_fusion(credits)?;
+    if !device.active(){return Ok(gate);}
+    for (&k,v) in &mut gate{
+        *v=device.fusion_score(rows.remove(&k).ok_or("missing fusion stratum evidence")?,*v)?;
+    }
+    if !rows.is_empty(){return Err("extra fusion stratum evidence");}
+    Ok(gate)
+}
 fn support_bucket(n:u64)->u8{match n{0..=1=>0,2..=3=>1,4..=7=>2,8..=15=>3,_=>4}}
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct Signed{gain:u64,loss:u64,disagreements:u64}
@@ -521,7 +542,7 @@ impl Fusion{
         let shadow_groups=shadow.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
         let gate_groups=gate_rows.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
         let shadow_model=Model::learn_observations_device(vocab,&shadow,b,reuse.map(|(m,k,_)|(m,k)),device)?;
-        let mut credits=FibreCredits::new();
+        let mut credits=FibreCredits::new();let mut device_rows=FusionDeviceRows::new();
         let mut reused=BTreeSet::new();
         let mut gate_suffix_exact=0u64;
         for r in &gate_rows{
@@ -538,6 +559,7 @@ impl Fusion{
                 if reused.insert(key){
                     if let Some(c)=old_credit.get(&key){
                         if !old.two.contains_key(&key){return Err("unrepresented fusion credit");}
+                        if device.active(){retained_fusion_rows(&mut device_rows,c);}
                         credits.insert(key,c.clone());
                     }
                 }
@@ -545,10 +567,13 @@ impl Fusion{
             }
             let geometry=shadow_model.predict_packed(r.h)?;
             if geometry!=shadow_model.predict(r.h).0{return Err("fusion shadow packed mismatch");}
-            if suffix!=geometry{credits.entry(key).or_default().entry(shadow_model.stratum(r.h,depth,support))
-                .or_default().add_weight(suffix,geometry,r.y,r.n);}
+            if suffix!=geometry{
+                let k=shadow_model.stratum(r.h,depth,support);
+                if device.active(){original_fusion_row(&mut device_rows,k,suffix,geometry,r.y,r.n);}
+                credits.entry(key).or_default().entry(k).or_default().add_weight(suffix,geometry,r.y,r.n);
+            }
         }
-        let gate=aggregate_fusion(&credits)?;
+        let gate=aggregate_fusion_device(&credits,device_rows,device)?;
         let gain=gate.values().filter(|v|v.admits()).map(|v|v.gain).sum::<u64>();
         let loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
         let gate_mass=gate_rows.iter().map(|r|r.n).sum::<u64>();

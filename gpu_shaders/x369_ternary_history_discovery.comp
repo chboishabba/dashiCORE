@@ -43,7 +43,7 @@ void decide(uint q,uint start,uint count,uint kind){
  if(bad){scores[3u*q]=NIL;scores[3u*q+1u]=NIL;scores[3u*q+2u]=NIL;return;}
  if(kind==5u){scores[3u*q]=winner;scores[3u*q+1u]=net;scores[3u*q+2u]=0u;}
  else{
-  scores[3u*q]=(n>=8u&&g>l&&pos>=2u&&pos>neg)?1u:0u;
+  scores[3u*q]=(n>=8u&&g>l&&(kind==8u||(pos>=2u&&pos>neg)))?1u:0u;
   scores[3u*q+1u]=g;scores[3u*q+2u]=l;
  }
 }
@@ -52,10 +52,18 @@ void main(){
  if(q>=p.width||p.words!=3u||p.k!=p.width)return;
  uint at=6u*p.rows+7u*q;
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
- if(bank==5u||bank==6u){if(lane==0u)decide(q,start,count,bank);return;}
+ if(bank==5u||bank==6u||bank==8u){if(lane==0u)decide(q,start,count,bank);return;}
  uint g=0u,l=0u,n=0u;
  for(uint i=lane;i<count;i+=64u){
   uint j=6u*(start+i),target=x[j+4u],weight=x[j+5u];
+  if(bank==7u){
+   if(x[j+3u]==0x40000001u){g+=x[j];l+=x[j+1u];n+=x[j+2u];}
+   else{
+    uint a=x[j],b=x[j+1u],y=x[j+2u];
+    if(a!=b){n+=weight;g+=b==y?weight:0u;l+=a==y?weight:0u;}
+   }
+   continue;
+  }
   if(bank==4u){
    if(raw_key(j,digit)==x[at+4u]){n+=weight;g+=target==x[at+5u]?weight:0u;}
    continue;
