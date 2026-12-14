@@ -94,6 +94,13 @@ impl EventModel{
         let work=spent.checked_add(model.work).ok_or("event final work")?;
         Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work})
     }
+    // Exact consumer-relative quotient: the full eight-token history
+    // plus only the event digits actually read by acquired rules.
+    // Full lexical bank addresses are retained for provenance but
+    // must not artificially extend the measured useful state cycle.
+    fn cycle_key(&self,s:EventState,used:&BTreeSet<(usize,usize)>)->(History,Vec<u32>){
+        (s.h,used.iter().map(|&(bank,digit)|s.digit(bank,digit)).collect())
+    }
     fn reference(&self,s:EventState)->u32{
         let base=self.model.predict(s.h).0;
         self.rules.get(&s.h.key()).map_or(base,|r|select(r.feature,&r.leaves,s,base))
@@ -128,18 +135,23 @@ impl EventModel{
         let mut samples=Vec::new();let mut cycle32=0usize;let mut cycle128=0usize;
         let mut unique32=0usize;let mut unique128=0usize;let mut repeat8=0usize;let mut baseline_repeat128=0usize;
         let mut baseline_repeat8=0usize;let mut baseline_unique128=0usize;
+        let used=self.rules.values().map(|r|(r.feature.bank,r.feature.digit)).collect::<BTreeSet<_>>();
+        let mut physical_repeat128=0usize;
         for (_,row) in s.rows.iter().take(64){
             let mut live=EventSession::new(self)?;let mut r=EventState::empty();
             let n=row.len().saturating_sub(1).min(4);let prompt=&row[..n];
             let mut y=0;for &x in prompt{r.advance(x);y=live.step(x)?;live.verify(r)?;}
             let mut base=r.h;let mut base_seen=BTreeSet::new();let mut base_repeat=false;let mut base_out=Vec::new();
-            let mut seen=BTreeSet::new();let mut windows=BTreeSet::new();let mut repeat=false;let mut early=false;let mut out=Vec::new();
+            let mut seen=BTreeSet::new();let mut physical=BTreeSet::new();let mut windows=BTreeSet::new();
+            let mut repeat=false;let mut physical_repeat=false;let mut early=false;let mut out=Vec::new();
             for i in 0..128{
                 if !base_seen.insert(base){base_repeat=true;}
                 let base_y=self.model.predict(base).0;base_out.push(base_y);base.advance(base_y);
-                // State includes exactly the coordinates used by the
-                // transition, not a clock or unused sentinel counter.
-                if !seen.insert(live.state.as_words().to_vec()){repeat=true;if i<32{early=true;}}
+                if !physical.insert(live.state.as_words().to_vec()){physical_repeat=true;}
+                // The quotient itself is closed under advance, since
+                // every retained event digit either persists or is
+                // overwritten by the evicted full lexical input.
+                if !seen.insert(self.cycle_key(r,&used)){repeat=true;if i<32{early=true;}}
                 if y!=self.reference(r){return Err("event generation reference");}
                 out.push(y);
                 r.advance(y);y=live.step(y)?;live.verify(r)?;
@@ -152,16 +164,16 @@ impl EventModel{
             let mut base_windows=BTreeSet::new();
             baseline_repeat8+=base_out.windows(8).any(|w|!base_windows.insert(w.to_vec())) as usize;
             baseline_unique128+=base_out.iter().copied().collect::<BTreeSet<_>>().len();
-            cycle32+=early as usize;cycle128+=repeat as usize;
+            cycle32+=early as usize;cycle128+=repeat as usize;physical_repeat128+=physical_repeat as usize;
             unique32+=out[..32].iter().copied().collect::<BTreeSet<_>>().len();
             unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],early));}
         }
-        Ok(format!("{{\"schema\":\"x369.history-event-quality.v1\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
+        Ok(format!("{{\"schema\":\"x369.history-event-quality.v1\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"consumer_event_digits\":{},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"physical_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
             tokens,exact,geometry,suffix,backoff,signed.gain,signed.loss,relative_suffix.gain,relative_suffix.loss,
-            old_context_tokens,old_context_exact,old_context_geometry,self.rules.len(),self.live,
+            old_context_tokens,old_context_exact,old_context_geometry,self.rules.len(),self.live,used.len(),
             self.gate_tokens,self.gate_gain,self.gate_loss,self.work,tokens,reopen,s.rows.len().min(64),
-            cycle32,cycle128,baseline_repeat128,repeat8,baseline_repeat8,baseline_unique128,unique32,unique128,samples.join(",")))
+            cycle32,cycle128,baseline_repeat128,physical_repeat128,repeat8,baseline_repeat8,baseline_unique128,unique32,unique128,samples.join(",")))
     }
 }
 struct EventSession<'a>{
@@ -299,6 +311,16 @@ mod tests{
             assert!(crate::x369::DevicePorts::lower(NATIVE_WIDTH,&[live.port(h).unwrap()]).is_ok());
             let words=live.state.as_words().to_vec();
             live=EventSession::new(&m).unwrap();live.restore(words).unwrap();live.verify(r).unwrap();
+        }
+        let used=m.rules.values().map(|r|(r.feature.bank,r.feature.digit)).collect::<BTreeSet<_>>();
+        let mut a=EventState::empty();let mut z=EventState::empty();
+        for x in [0,70,71,72,73,74,75,76,77]{a.advance(x);}
+        for x in [27,70,71,72,73,74,75,76,77]{z.advance(x);}
+        assert_eq!(m.cycle_key(a,&used),m.cycle_key(z,&used));
+        for x in (0..81).cycle().take(128){
+            assert_eq!(m.reference(a),m.reference(z));
+            a.advance(x);z.advance(x);
+            assert_eq!(m.cycle_key(a,&used),m.cycle_key(z,&used));
         }
         let report=m.report(&s).unwrap();
         assert!(report.contains("\"packed_ft_parity_tokens\":2160"));
