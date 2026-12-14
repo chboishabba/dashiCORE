@@ -203,6 +203,26 @@ def main(binary,artifact_dir):
         assert p0["selected_current_fibres"]==1 and p0["refined_predictions"]==162
         assert p0["exact"]==324 and p0["backoff_exact"]==180
         assert p0["internal_validation_selected_exact"]==56 and p0["internal_validation_backoff_exact"]==4
+        # Separate inference checkpoint and packed F/T continuation.
+        # No old V2 checkpoint reinterpretation or training stream on reopen.
+        hist=d/"history.tokens";hist_dev=d/"history-dev.tokens";frozen=d/"history-model.x369"
+        def history_wire(rows):
+            return f"X369HISTORY1 81 {len(rows)} 5\n".encode()+b"".join(
+                struct.pack("<I5H",g,*r) for g,r in rows)
+        hist.write_bytes(history_wire([(g,[a,b,70,71,10+a+3*b])
+            for g in range(8) for a in range(3) for b in range(3)]))
+        hist_dev.write_bytes(history_wire([(100,[9,10,70,71,13]),(101,[11,9,70,71,12])]))
+        expected=call("history-quality",hist,hist_dev,*limits)[0]
+        old,live=call("history-persist-quality",hist,hist_dev,identity,frozen,*limits)
+        assert old==expected and live["tokens"]==live["packed_ft_parity_tokens"]==8
+        assert live["exact"]==old["exact"] and live["reopened_row_states"]==2
+        assert live["samples"]==old["samples"]
+        hist.unlink()
+        assert call("history-reopen-quality","-",hist_dev,identity,frozen,*limits)==[old,live]
+        for invalid in ("a"*64,):
+            q=subprocess.run([str(binary),"history-reopen-quality","-",str(hist_dev),invalid,str(frozen),*limits],
+                capture_output=True,timeout=45)
+            assert q.returncode!=0
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]

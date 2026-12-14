@@ -697,10 +697,16 @@ mod tests{
             for x in [a+9,z+9,70]{live.step(x).unwrap();}
             let words=live.state.as_words().to_vec();
             live=NativeSession::new(&restored).unwrap();live.restore_state(words).unwrap();
+            let mut post=live.decode_history(&live.state).unwrap();post.advance(71);
+            let port=Port{output:live.program(post).unwrap(),history:live.transition.clone()};
+            // Existing device descriptor compiler only; no device run.
+            let device=crate::x369::DevicePorts::lower(NATIVE_WIDTH,&[port]).unwrap();
+            assert_eq!(device.descriptors.len(),2);
             assert_eq!(live.step(71).unwrap(),10+a+3*z);
         }}
         assert_eq!(m.report(&train).unwrap(),restored.report(&train).unwrap());
-        assert!(restored.recurrent_report(&train).unwrap().contains("\"packed_ft_parity_tokens\":288"));
+        let dev=Source{vocab:81,rows:vec![(100,vec![9,10,70,71,13]),(101,vec![11,9,70,71,12])]};
+        assert!(restored.recurrent_report(&dev).unwrap().contains("\"packed_ft_parity_tokens\":8"));
         let r=observations(&train).unwrap();
         assert_eq!(r.len(),train.rows.len()*4);
         assert_eq!(r[4].h.0[1],MISSING); // new original row resets
