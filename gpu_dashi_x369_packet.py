@@ -165,3 +165,93 @@ def validate_repair_packet(p):
     h=np.zeros((1,2),dtype=np.uint32)
     return bank,h,[(np.asarray(data,dtype=np.uint32),np.zeros(1,dtype=np.int32),
         (blocks,4*rounds,length,blocks))]
+
+def validate_weld_generation_packet(p):
+    """Validate every sparse lookup extent before existing resident allocation.
+    This validates structure, not learned-model identity or physical admission.
+    """
+    keys={"schema","width","digits","vocab","steps","prompt","history","global","live_mask",
+          "one","two","long","refined","bins","events","deep","children","fusion"}
+    if type(p) is not dict or set(p)!=keys or p["schema"]!="x369.weld-generation.v1":
+        raise ValueError("weld generation schema")
+    width,d,vocab,steps,global_id,live=_ints([p[k] for k in
+        ("width","digits","vocab","steps","global","live_mask")],6)
+    if width!=384 or not 1<=d<=11 or not 2<=vocab<=65536 or not 3**(d-1)<vocab<=3**d or not 1<=steps<=128 or global_id>=vocab or live>7:
+        raise ValueError("weld generation scope")
+    nil=0xffffffff
+    def addr(x,missing=False):
+        if not (x<vocab or missing and x==nil):raise ValueError("weld token address")
+    def rows(key,n):
+        v=p[key]
+        if type(v) is not list or len(v)>2_000_000:raise ValueError("weld table extent")
+        for row in v:_ints(row,n)
+        return v
+    def ordered(v,n):
+        if any(a[:n]>=b[:n] for a,b in zip(v,v[1:])):raise ValueError("weld unsorted or duplicate key")
+    def feature(b,i):
+        if b>=3 or i>=d or not live&(1<<b):raise ValueError("weld event feature")
+    if type(p["prompt"]) is not list or not 1<=len(p["prompt"])<=64:
+        raise ValueError("weld prompt scope")
+    _ints(p["prompt"],len(p["prompt"]),0,vocab-1)
+    h=_pairs(p["history"],12,384)
+    if np.any(h):raise ValueError("weld initial state must reset")
+    one=_ints(p["one"],vocab)
+    for x in one:addr(x,True)
+    two=rows("two",3);ordered(two,2)
+    if not two:raise ValueError("empty weld two table")
+    for a,b,y in two:addr(a,True);addr(b);addr(y)
+    parents={tuple(row[:2]) for row in two}
+    long=rows("long",10);ordered(long,8)
+    for row in long:
+        depth=next((i for i,x in enumerate(row[:8]) if x==nil),8)
+        if depth<3 or any(x!=nil for x in row[depth:8]) or not 1<=row[9]<=4:
+            raise ValueError("weld suffix extent")
+        for x in row[:depth]:addr(x)
+        addr(row[8])
+    refined=rows("refined",7);ordered(refined,2)
+    bins=rows("bins",3);cursor=0
+    for a,b,kind,l,i,start,n in refined:
+        addr(a);addr(b)
+        if (a,b) not in parents or start!=cursor or not 1<=n<=len(bins)-cursor:
+            raise ValueError("weld geometry bin span")
+        if not ((kind==0 and 2<=l<8 and i==0) or
+            (kind==1 and 2<=l<8 and i<d) or (kind==2 and l<d and i<d)):
+            raise ValueError("weld geometry feature")
+        group=bins[start:start+n];ordered(group,1)
+        for k,y,support in group:
+            if kind==0:addr(k,True)
+            elif k>=(4 if kind==1 else 16):raise ValueError("weld geometry bin key")
+            addr(y,True)
+            if support>4 or (y==nil)!=(support==0):raise ValueError("weld geometry support")
+        cursor+=n
+    if cursor!=len(bins):raise ValueError("weld unreachable bins")
+    events=rows("events",7);ordered(events,2)
+    used=0
+    for a,b,bank,i,*leaves in events:
+        addr(a);addr(b);feature(bank,i);used|=1<<bank
+        if (a,b) not in parents or all(x==nil for x in leaves):raise ValueError("weld event root")
+        for x in leaves:addr(x,True)
+    deep=rows("deep",7);ordered(deep,2);children=rows("children",5);cursor=0
+    for a,b,bank,i,*refs in deep:
+        addr(a);addr(b);feature(bank,i);used|=1<<bank
+        if (a,b) not in parents or all(x==nil for x in refs):raise ValueError("weld recursive root")
+        for ref in refs:
+            if ref==nil:continue
+            if ref!=cursor or ref>=len(children):raise ValueError("weld recursive child span")
+            z,j,*leaves=children[ref];feature(z,j);used|=1<<z
+            if (z,j)==(bank,i) or all(x==nil for x in leaves):raise ValueError("weld recursive child")
+            for x in leaves:addr(x,True)
+            cursor+=1
+    if cursor!=len(children) or used!=live:raise ValueError("weld live dependency extent")
+    fusion=_ints(p["fusion"],900,0,1)
+    sizes=[7*len(refined),3*len(bins),7*len(events),7*len(deep),5*len(children),900]
+    if 4*(len(one)+3*len(two)+10*len(long)+sum(sizes))>24<<20:
+        raise ValueError("weld table byte budget")
+    offsets=np.cumsum([0]+sizes[:-1]).tolist()
+    flat=lambda v:np.asarray(v,dtype=np.uint32).reshape(-1)
+    extra=np.concatenate([flat(v) for v in (refined,bins,events,deep,children,fusion)])
+    bank=[flat(one),flat(two),flat(long) if long else np.zeros(1,dtype=np.uint32),extra]
+    meta=np.asarray([0,1,d,vocab,len(p["prompt"]),steps,global_id,live,
+        len(two),len(long),len(refined),offsets[1],offsets[2],len(events),
+        offsets[3],len(deep),offsets[4],offsets[5]],dtype=np.uint32)
+    return bank,h,[(flat(p["prompt"]),meta,(384,12,1,1))]

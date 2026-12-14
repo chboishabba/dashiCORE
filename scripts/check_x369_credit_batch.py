@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from gpu_dashi_x369_packet import validate_credit_packet
+from gpu_dashi_x369_packet import validate_credit_packet,validate_weld_generation_packet
 
 def table(p):
     # Independent direct oriented F/T recurrence; no reduced formula.
@@ -262,8 +262,38 @@ def main(binary,artifact_dir):
         assert weld["event_unique_token_sum_128"]==confirmed["unique_token_sum_128"]
         assert weld["exact"]+weld["weld_vs_event_loss"]==weld["confirmed_event_exact"]+weld["weld_vs_event_gain"]
         assert weld["exact"]+weld["weld_vs_fusion_loss"]==weld["fusion_exact"]+weld["weld_vs_fusion_gain"]
-        assert weld["weld_vs_event_gain"]+weld["weld_vs_event_loss"]<=weld["fusion_on_event_idle"]
+        assert weld["base_weld_vs_event_gain"]+weld["base_weld_vs_event_loss"]<=weld["fusion_on_event_idle"]
+        assert weld["exact"]+weld["recursive_loss"]==weld["base_weld_exact"]+weld["recursive_gain"]
         assert weld["older_context_exact"]==3
+        combined=d/"combined.x369"
+        assert call("history-weld-persist",event,event_dev,identity,combined,*limits)==[weld]
+        assert call("history-weld-reopen","-",event_dev,identity,combined,*limits)==[weld]
+        assert combined.with_suffix(".evidence").read_bytes()==event.read_bytes()
+        assert combined.with_suffix(".credit").is_file()
+        plan=d/"weld-device-plan"
+        call("history-weld-device-plan",identity,combined,plan,128,*limits,27,70,71,72,73,74,75,76,77)
+        packet=json.loads((plan/"packet.json").read_text());oracle=json.loads((plan/"oracle.json").read_text())
+        validate_weld_generation_packet(packet)
+        assert len(oracle["outputs"][0])==128 and oracle["outputs"][0][0]==[10,1]
+        assert len(oracle["histories"][0])==12
+        bad=dict(packet,live_mask=8)
+        try:validate_weld_generation_packet(bad)
+        except ValueError:pass
+        else:raise AssertionError("bad weld live bank admitted")
+        # Counted disjoint-asset continuation exactly equals one-shot.
+        old=d/"event-old.tokens";new=d/"event-new.tokens"
+        old.write_bytes(event_wire([(g,[3*a,70,71,72,73,74,75,76,77,10+a])
+            for g in range(10) for a in range(3) for _ in range(4)]))
+        new.write_bytes(event_wire([(g,[3*a,70,71,72,73,74,75,76,77,10+a])
+            for g in range(10,20) for a in range(3) for _ in range(4)]))
+        first=d/"first.x369";extended=d/"extended.x369"
+        call("history-weld-persist",old,event_dev,identity,first,*limits)
+        assert call("history-credit-extend",first.with_suffix(".credit"),new,event_dev,identity,identity,extended,*limits,"disjoint-assets")==[weld]
+        assert extended.read_bytes()==combined.read_bytes()
+        assert extended.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
+        q=subprocess.run([str(binary),"history-credit-extend",str(first.with_suffix(".credit")),str(old),str(event_dev),
+            identity,identity,str(d/"repeated.x369"),*limits,"disjoint-assets"],capture_output=True,timeout=45)
+        assert q.returncode!=0 and not (d/"repeated.x369").exists()
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]

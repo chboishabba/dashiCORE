@@ -51,6 +51,7 @@ def main():
               ROOT/"gpu_dashi_prefix_receipts.py",ROOT/"gpu_dashi_resident_generation.py",
               ROOT/"gpu_vulkan_dispatcher.py",
               ROOT/"gpu_shaders/x369_ternary_selected_ports.comp",
+              ROOT/"gpu_shaders/x369_ternary_weld_generation.comp",
               ROOT/"gpu_shaders/x369_ternary_credit_batch.comp",
               ROOT/"gpu_shaders/x369_ternary_block_section.comp",
               ROOT/"gpu_shaders/x369_ternary_block_repair.comp",
@@ -176,6 +177,17 @@ def main():
         receipt["status"]="FAILED_REPAIR_SHADER_IDENTITY";save();return 4
     receipt["repair_spv_sha256"]=digest(out/"x369_block_repair.spv")
     receipt["repair_shader_receipt_sha256"]=digest(out/"repair-shader-receipt.json")
+    step("weld-generation-shader-build",[sys.executable,"-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;"
+        "d=Path(sys.argv[1]);code,receipt=build(\'x369_ternary_weld_generation\',\'u32\',cache=d/\'shader-cache\');"
+        "(d/\'x369_weld_generation.spv\').write_bytes(code);"
+        "(d/\'weld-generation-shader-receipt.json\').write_text(json.dumps(receipt,sort_keys=True))",out,ROOT])
+    step("weld-generation-shader-validation",["spirv-val","--target-env","vulkan1.0",out/"x369_weld_generation.spv"])
+    weld=json.loads((out/"weld-generation-shader-receipt.json").read_text())
+    if weld.get("binary_sha256")!=digest(out/"x369_weld_generation.spv"):
+        receipt["status"]="FAILED_WELD_GENERATION_SHADER_IDENTITY";save();return 4
+    receipt["weld_generation_spv_sha256"]=digest(out/"x369_weld_generation.spv")
+    receipt["weld_generation_shader_receipt_sha256"]=digest(out/"weld-generation-shader-receipt.json")
     if any(digest(ROOT/x)!=h for x,h in hashes.items()):
         receipt["status"]="SOURCE_CHANGED"
         save()
