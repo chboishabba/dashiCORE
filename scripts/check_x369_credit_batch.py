@@ -216,6 +216,12 @@ def main(binary,artifact_dir):
         old,live=call("history-persist-quality",hist,hist_dev,identity,frozen,*limits)
         assert old==expected and live["tokens"]==live["packed_ft_parity_tokens"]==8
         assert live["exact"]==old["exact"] and live["reopened_row_states"]==2
+        assert live["projected_state_parity_tokens"]==8
+        assert live["retained_history_sites"]<live["full_history_sites"]==40
+        ages=live["last_live_lag_by_digit"]
+        assert len(ages)==4 and all(1<=v<8 for v in ages)
+        assert max(ages)==live["last_live_presence_lag"]
+        assert live["retained_history_sites"]==sum(v+1 for v in ages)+max(ages)+1
         assert live["samples"]==old["samples"]
         hist.unlink()
         assert call("history-reopen-quality","-",hist_dev,identity,frozen,*limits)==[old,live]
