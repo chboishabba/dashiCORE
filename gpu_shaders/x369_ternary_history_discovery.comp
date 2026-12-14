@@ -27,6 +27,70 @@ uint raw_key(uint j,uint code){
  if(kind==1u)return trit(address(j,a),b);
  return trit(address(j,0u),a)+4u*trit(address(j,1u),b);
 }
+uint meta(uint i,uint field){return x[6u*i+field];}
+uint hist_count(uint i){
+ uint index=meta(i,0u),g=prior[3u*index],l=prior[3u*index+1u],mass=prior[3u*index+2u];
+ return (g>0u&&g<=mass&&mass<=2000000u&&l==0u)?g:NIL;
+}
+bool add_mass(inout uint sum,uint n){
+ if(n>2000000u||sum>2000000u-n)return false;
+ sum+=n;return true;
+}
+void bad_decision(uint q){
+ scores[3u*q]=NIL;scores[3u*q+1u]=NIL;scores[3u*q+2u]=NIL;
+}
+// One ordered sparse join per original pair. The parent mode, each
+// child mode, support fallback, validation hits and winning feature
+// are calculated from the actual device histogram prefix.
+void geometry(uint q,uint start,uint count){
+ uint at=start,end=start+count,base=NIL,parentHits=0u,parentMass=0u,validationMass=0u,baselineHits=0u;
+ while(at<end&&meta(at,4u)==10u){
+  uint n=hist_count(at);
+  if(!add_mass(parentMass,n)){bad_decision(q);return;}
+  if(n>parentHits){parentHits=n;base=meta(at,2u);}
+  at++;
+ }
+ while(at<end&&meta(at,4u)==11u){
+  uint n=hist_count(at);
+  if(!add_mass(validationMass,n)){bad_decision(q);return;}
+  if(meta(at,2u)==base)baselineHits+=n;
+  at++;
+ }
+ if(parentMass==0u||validationMass==0u||base==NIL){bad_decision(q);return;}
+ uint winner=0u,bestHits=baselineHits,bestGain=0u;
+ while(at<end){
+  uint ord=meta(at,3u),fi=at;
+  while(at<end&&meta(at,3u)==ord&&meta(at,4u)==12u)at++;
+  uint fe=at,vi=at;
+  while(at<end&&meta(at,3u)==ord&&meta(at,4u)==13u)at++;
+  uint ve=at,fitMass=0u,fitHits=0u,valMass=0u,hits=0u;
+  if(fi==fe){bad_decision(q);return;}
+  while(fi<fe||vi<ve){
+   uint key=fi<fe?meta(fi,1u):meta(vi,1u);
+   if(vi<ve&&meta(vi,1u)<key)key=meta(vi,1u);
+   uint mass=0u,modeHits=0u,y=base;
+   while(fi<fe&&meta(fi,1u)==key){
+    uint n=hist_count(fi);
+    if(!add_mass(mass,n)){bad_decision(q);return;}
+    if(n>modeHits){modeHits=n;y=meta(fi,2u);}
+    fi++;
+   }
+   if(!add_mass(fitMass,mass)||!add_mass(fitHits,modeHits)){bad_decision(q);return;}
+   if(mass<2u)y=base;
+   while(vi<ve&&meta(vi,1u)==key){
+    uint n=hist_count(vi);
+    if(!add_mass(valMass,n)){bad_decision(q);return;}
+    if(meta(vi,2u)==y)hits+=n;
+    vi++;
+   }
+  }
+  if(fitMass!=parentMass||fitHits<parentHits){bad_decision(q);return;}
+  uint gain=fitHits-parentHits;
+  if((gain==0u&&valMass!=0u)||(gain>0u&&valMass!=validationMass)){bad_decision(q);return;}
+  if(gain>0u&&hits>bestHits){winner=ord;bestHits=hits;bestGain=gain;}
+ }
+ scores[3u*q]=winner;scores[3u*q+1u]=bestHits;scores[3u*q+2u]=bestGain;
+}
 void decide(uint q,uint start,uint count,uint kind){
  uint winner=0u,net=0u,g=0u,l=0u,n=0u,pos=0u,neg=0u;
  bool bad=false;
@@ -52,6 +116,7 @@ void main(){
  if(q>=p.width||p.words!=3u||p.k!=p.width)return;
  uint at=6u*p.rows+7u*q;
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
+ if(bank==9u){if(lane==0u)geometry(q,start,count);return;}
  if(bank==5u||bank==6u||bank==8u){if(lane==0u)decide(q,start,count,bank);return;}
  uint g=0u,l=0u,n=0u;
  for(uint i=lane;i<count;i+=64u){

@@ -270,17 +270,43 @@ def _validate_history_decision_page(p):
         raise ValueError("history decision payload")
     for r in rows:
         _ints(r,6)
-        if not r[0]<prior or r[1:]!=[0,0,0,0,1]:
+        i,k,y,ordinal,tag,n=r
+        if i>=prior or n!=1 or tag not in (0,10,11,12,13):
             raise ValueError("history decision original score reference")
+        if tag==0 and r[1:]!=[0,0,0,0,1]:
+            raise ValueError("history signed decision metadata")
+        if tag and (y>=vocab or (tag in (10,11) and (k!=0 or ordinal!=0)) or
+            (tag in (12,13) and not 1<=ordinal<=6*(1+d)+d*d)):
+            raise ValueError("history geometry decision metadata")
     visits=0
     for q in requests:
         start,count,kind,digit,*leaves=_ints(q,7)
         if (not start<len(rows) or not 1<=count<=min(65535,len(rows)-start) or
-            kind not in (5,6,8) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
+            kind not in (5,6,8,9) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
             raise ValueError("history decision request")
-        ids=[r[0] for r in rows[start:start+count]]
+        subset=rows[start:start+count]
+        ids=[r[0] for r in subset]
         if any(a>=b for a,b in zip(ids,ids[1:])):
             raise ValueError("history decision order/duplicate")
+        if kind==9:
+            groups=[]
+            for r in subset:
+                key=(r[3],r[4])
+                if not groups or groups[-1][0]!=key:groups.append((key,[]))
+                groups[-1][1].append((r[1],r[2]))
+            if len(groups)<3 or groups[0][0]!=(0,10) or groups[1][0]!=(0,11):
+                raise ValueError("history geometry parent")
+            if any(any(a>=b for a,b in zip(cells,cells[1:])) for _,cells in groups):
+                raise ValueError("history geometry histogram order")
+            cursor=2
+            for ordinal in range(1,6*(1+d)+d*d+1):
+                if cursor>=len(groups) or groups[cursor][0]!=(ordinal,12):
+                    raise ValueError("history geometry feature coverage")
+                cursor+=1
+                if cursor<len(groups) and groups[cursor][0]==(ordinal,13):cursor+=1
+            if cursor!=len(groups):raise ValueError("history geometry extra feature")
+        elif any(r[4] for r in subset):
+            raise ValueError("history signed decision metadata")
         visits+=count
         if visits>100_000_000:raise ValueError("history decision visit budget")
     bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
@@ -386,7 +412,7 @@ def history_discovery_pages(plan):
             raise ValueError("unbound history decision prefix")
         pages=[plan]
     requests=rows=visits=payload=score_rows=decision_rows=0
-    chart=None;signed=[]
+    chart=None;ordinary=[]
     for p in pages:
         validate_history_discovery_packet(p)
         here=(p["vocab"],p["digits"])
@@ -396,12 +422,28 @@ def history_discovery_pages(plan):
         if p["schema"]=="x369.history-discovery-decisions.v1":
             if not program or p["prior_scores"]!=score_rows or not score_rows:
                 raise ValueError("history decision prefix not bound")
-            if any(not signed[r[0]] for r in p["rows"]):
-                raise ValueError("history decision references non-signed score")
+            for r in p["rows"]:
+                i,k,y,ordinal,tag,_=r
+                q=ordinary[i]
+                if tag==0:
+                    if not (q[2]<3 or q[2]==7):raise ValueError("history decision references non-signed score")
+                elif tag in (10,11):
+                    if q[2]!=3 or q[3]!=0 or q[4]!=y:
+                        raise ValueError("history geometry parent reference")
+                else:
+                    j=ordinal-1
+                    if j<6*(1+p["digits"]):
+                        lag,sub=divmod(j,1+p["digits"])
+                        code=(lag<<2) if sub==0 else 1|(lag<<2)|((sub-1)<<6)
+                    else:
+                        a,b=divmod(j-6*(1+p["digits"]),p["digits"])
+                        code=2|(a<<2)|(b<<6)
+                    if q[2]!=4 or q[3]!=code or q[4]!=k or q[5]!=y:
+                        raise ValueError("history geometry cell reference")
             decision_rows+=len(p["requests"])
         else:
             if decision_rows:raise ValueError("ordinary score after nonlinear decisions")
-            signed.extend(q[2]<3 or q[2]==7 for q in p["requests"])
+            ordinary.extend(p["requests"])
             score_rows+=len(p["requests"])
         requests+=len(p["requests"]);rows+=len(p["rows"])
         visits+=sum(q[1] for q in p["requests"])
