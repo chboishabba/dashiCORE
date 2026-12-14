@@ -5,7 +5,7 @@
 use super::*;
 use std::collections::BTreeMap;
 const BANKS:usize=3;
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct EventState{h:History,bank:[u32;BANKS]}
 impl EventState{
     fn empty()->Self{Self{h:History::empty(),bank:[MISSING;BANKS]}}
@@ -19,7 +19,7 @@ impl EventState{
         if x==MISSING{3}else{x/3u32.pow(digit as u32)%3}
     }
 }
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct EventObs{state:EventState,y:u32,g:u32}
 fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
     if !(2..=65536).contains(&s.vocab)||s.rows.is_empty(){return Err("event source domain");}
@@ -30,6 +30,77 @@ fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
         for p in r.windows(2){state.advance(p[0]);rows.push(EventObs{state,y:p[1],g:*g});}
     }
     Ok(rows)
+}
+/// Exact additive sufficient evidence for the CURRENT bounded history,
+/// event and gate families. It does not retain arbitrary new historical
+/// features; keep the original chronological ledger for such extensions.
+/// Counts merge associatively, with original asset groups immutable.
+pub struct EventCredit{
+    vocab:u32,counts:BTreeMap<EventObs,u32>,mass:usize,
+}
+impl EventCredit{
+    pub fn from_source(s:&Source)->Result<Self,&'static str>{
+        let rows=event_observations(s)?;
+        let mass=rows.len();if mass==0||mass>2_000_000{return Err("event credit mass");}
+        let mut counts=BTreeMap::<EventObs,u32>::new();
+        for r in rows{*counts.entry(r).or_default()+=1;}
+        Ok(Self{vocab:s.vocab,counts,mass})
+    }
+    pub fn extend(&mut self,delta:Self)->Result<(),&'static str>{
+        if self.vocab!=delta.vocab{return Err("event credit vocabulary");}
+        let groups=self.counts.keys().map(|r|r.g).collect::<BTreeSet<_>>();
+        if delta.counts.keys().any(|r|groups.contains(&r.g)){return Err("event credit repeated group");}
+        let mass=self.mass.checked_add(delta.mass).filter(|&n|n<=2_000_000).ok_or("event credit extent")?;
+        self.counts.extend(delta.counts);self.mass=mass;Ok(())
+    }
+    pub fn learn(&self,b:Budget)->Result<EventModel,&'static str>{
+        if self.mass.saturating_mul(12)>b.cells{return Err("event credit cell budget");}
+        // Existing learner's unweighted observation API is reused
+        // exactly. This expansion is bounded; weighted streaming
+        // acquisition remains a separate optimization.
+        let mut rows=Vec::with_capacity(self.mass);
+        for (&r,&n) in &self.counts{rows.extend(std::iter::repeat(r).take(n as usize));}
+        if rows.len()!=self.mass{return Err("event credit mass mismatch");}
+        EventModel::learn_weld_observations(self.vocab,&rows,b)
+    }
+    pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
+        if !snapshot_identity(id){return Err("event credit identity");}
+        let mut out=format!("X369ECREDIT1 {id} {} {} {}\n",self.vocab,self.counts.len(),self.mass).into_bytes();
+        for (r,n) in &self.counts{
+            for x in r.state.h.0.into_iter().chain(r.state.bank).chain([r.y,r.g,*n]){
+                out.extend(x.to_le_bytes());
+            }
+        }
+        if out.len()>128<<20{return Err("event credit bytes");}Ok(out)
+    }
+    pub fn restore(raw:&[u8],id:&str)->Result<Self,&'static str>{
+        if raw.len()>128<<20||!snapshot_identity(id){return Err("event credit extent");}
+        let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<=160).ok_or("event credit header")?;
+        let mut it=std::str::from_utf8(&raw[..nl]).map_err(|_|"event credit encoding")?.split_whitespace();
+        if it.next()!=Some("X369ECREDIT1")||it.next()!=Some(id){return Err("event credit version/identity");}
+        let vocab:u32=number(&mut it)?;let n:usize=number(&mut it)?;let mass:usize=number(&mut it)?;
+        const STRIDE:usize=4*(H+BANKS+3);
+        if it.next().is_some()||!(2..=65536).contains(&vocab)||n==0||n>mass||mass>2_000_000||
+            n.checked_mul(STRIDE)!=Some(raw.len()-nl-1){return Err("event credit shape");}
+        let mut counts=BTreeMap::new();let mut total=0usize;
+        for r in raw[nl+1..].chunks_exact(STRIDE){
+            let mut x=r.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap()));
+            let mut state=EventState::empty();
+            for k in &mut state.h.0{*k=x.next().unwrap();}
+            for k in &mut state.bank{*k=x.next().unwrap();}
+            let y=x.next().unwrap();let g=x.next().unwrap();let count=x.next().unwrap();
+            let depth=state.h.0.iter().take_while(|&&x|x!=MISSING).count();
+            if depth==0||state.h.0[..depth].iter().any(|&x|x>=vocab)||
+                state.h.0[depth..].iter().any(|&x|x!=MISSING)||
+                state.bank.iter().enumerate().any(|(i,&x)|x!=MISSING&&(x>=vocab||x%3!=i as u32))||
+                (depth<H&&state.bank.iter().any(|&x|x!=MISSING))||y>=vocab||count==0||
+                counts.insert(EventObs{state,y,g},count).is_some(){return Err("event credit row");}
+            total=total.checked_add(count as usize).ok_or("event credit overflow")?;
+        }
+        if total!=mass{return Err("event credit total");}
+        let out=Self{vocab,counts,mass};
+        if out.snapshot(id)?!=raw{return Err("noncanonical event credit");}Ok(out)
+    }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct ReadFeature{bank:usize,digit:usize}
@@ -115,18 +186,21 @@ impl EventModel{
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
     /// confirmation outcomes. Fall back to the stronger suffix control.
     pub fn learn_confirmed(s:&Source,b:Budget)->Result<Self,&'static str>{
-        let obs=event_observations(s)?;
-        let mut d=1usize;while 3u32.pow(d as u32)<s.vocab{d+=1;}
+        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b)
+    }
+    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget)->Result<Self,&'static str>{
+        let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
         if obs.len().saturating_mul(12)>b.cells{return Err("confirmed event cells");}
         let feature_work=obs.len().checked_mul(BANKS*d*4+24).ok_or("confirmed event work")?;
-        let fit_source=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|role(*g)==2).cloned().collect()};
-        let asset_counts:[usize;3]=std::array::from_fn(|i|s.rows.iter().filter(|(g,_)|role(*g)==i)
-            .map(|(g,_)|*g).collect::<BTreeSet<_>>().len());
+        let fit_source=obs.iter().filter(|r|role(r.g)==2)
+            .map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
+        let asset_counts:[usize;3]=std::array::from_fn(|i|obs.iter().filter(|r|role(r.g)==i)
+            .map(|r|r.g).collect::<BTreeSet<_>>().len());
         if asset_counts.iter().any(|&n|n<2){return Err("confirmed event needs three disjoint asset roles");}
-        let base=Model::learn(&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b})?;
+        let base=Model::learn_observations(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b})?;
         let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
-        for r in &obs{groups.entry(r.state.h.key()).or_default().push(r);}
+        for r in obs{groups.entry(r.state.h.key()).or_default().push(r);}
         let mut rules=BTreeMap::new();let mut live=[false;BANKS];
         let mut gate_tokens=0u64;let mut gate_gain=0u64;let mut gate_loss=0u64;
         let mut audit=Confirmation{asset_counts,..Confirmation::default()};
@@ -170,11 +244,12 @@ impl EventModel{
             }
         }
         let spent=feature_work.checked_add(base.work).ok_or("confirmed event total work")?;
-        drop(base);drop(fit_source);drop(obs);
+        drop(base);drop(fit_source);
+        let full=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
-        let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b})?;
+        let model=Model::learn_observations(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
         Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None})
     }
@@ -182,15 +257,19 @@ impl EventModel{
     /// selecting a new policy on development labels. Full-train model
     /// identity must be exact, not just equal aggregate accuracy.
     pub fn learn_weld(s:&Source,b:Budget)->Result<Self,&'static str>{
-        let f=Fusion::learn(s,b)?;
-        let remaining=b.work.checked_sub(f.work).ok_or("weld fusion work budget")?;
-        let mut e=Self::learn_confirmed(s,Budget{work:remaining,..b})?;
-        let id="0".repeat(64);
-        if e.model.snapshot(&id)?!=f.model.snapshot(&id)?{
-            return Err("weld full-train model identity mismatch");
-        }
-        e.work=e.work.checked_add(f.work).ok_or("weld work overflow")?;
-        e.fusion=Some(f.gate);
+        Self::learn_weld_observations(s.vocab,&event_observations(s)?,b)
+    }
+    fn learn_weld_observations(vocab:u32,obs:&[EventObs],b:Budget)->Result<Self,&'static str>{
+        let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g}).collect::<Vec<_>>();
+        let (gate,_,_,_,_,_,_,spent)=Fusion::acquire_gate(vocab,&ordinary,b)?;
+        drop(ordinary);
+        let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
+        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b})?;
+        // Both consumers share the same full-training geometry by
+        // construction. The independent standalone fusion remains a
+        // regression oracle; it need not fit a second full model here.
+        e.work=e.work.checked_add(spent).ok_or("weld work overflow")?;
+        e.fusion=Some(gate);
         Ok(e)
     }
     /// Complete combined inference checkpoint. No train data is
@@ -651,6 +730,13 @@ mod tests{
         let joined=extend_source(&old,&new).unwrap();
         assert_eq!(joined,s);
         assert_eq!(EventModel::learn_weld(&joined,b).unwrap().snapshot(&id).unwrap(),raw);
+        let mut credit=EventCredit::from_source(&old).unwrap();
+        let bytes=credit.snapshot(&id).unwrap();
+        credit=EventCredit::restore(&bytes,&id).unwrap();
+        assert!(credit.extend(EventCredit::from_source(&old).unwrap()).is_err());
+        credit.extend(EventCredit::from_source(&new).unwrap()).unwrap();
+        assert_eq!(credit.snapshot(&id).unwrap(),EventCredit::from_source(&s).unwrap().snapshot(&id).unwrap());
+        assert_eq!(credit.learn(b).unwrap().snapshot(&id).unwrap(),raw);
         // Same fitting/discovery evidence; reverse only confirmation
         // targets to the suffix fallback. No alternative leaf search.
         for (g,r) in &mut s.rows{if role(*g)==1{*r.last_mut().unwrap()=10;}}

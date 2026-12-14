@@ -142,20 +142,23 @@ pub struct Model{
 }
 impl Model{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
-        let rows=observations(s)?;
-        let mut d=1;while 3u32.pow(d as u32)<s.vocab{d+=1;}
-        let pack=(0..s.vocab).map(|x|packed(x,d)).collect::<Vec<_>>();
+        Self::learn_observations(s.vocab,&observations(s)?,b)
+    }
+    fn learn_observations(vocab:u32,rows:&[Obs],b:Budget)->Result<Self,&'static str>{
+        if rows.is_empty(){return Err("empty history observations");}
+        let mut d=1;while 3u32.pow(d as u32)<vocab{d+=1;}
+        let pack=(0..vocab).map(|x|packed(x,d)).collect::<Vec<_>>();
         // Same original lexical codebook as the existing native learner.
-        let codes=corpus_architecture(s.vocab)?.output_codes;
-        for id in 0..s.vocab{
+        let codes=corpus_architecture(vocab)?.output_codes;
+        for id in 0..vocab{
             let actual=codes.encode(id)?.trits();
             if actual.len()!=d||actual.iter().enumerate().any(|(i,&t)|
                 t!=(((pack[id as usize]>>(2*i))&3) as i8)-1){
                 return Err("history codebook projection mismatch");
             }
         }
-        let fit_asset_groups=s.rows.iter().filter(|(g,_)|!held(*g)).map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
-        let validation_asset_groups=s.rows.iter().filter(|(g,_)|held(*g)).map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
+        let fit_asset_groups=rows.iter().filter(|r|!held(r.g)).map(|r|r.g).collect::<BTreeSet<_>>().len();
+        let validation_asset_groups=rows.iter().filter(|r|held(r.g)).map(|r|r.g).collect::<BTreeSet<_>>().len();
         let features=(2..H).flat_map(|l|std::iter::once(Feature::Token(l))
             .chain((0..d).map(move |i|Feature::Digit(l,i))))
             .chain((0..d).flat_map(|i|(0..d).map(move |j|Feature::Pair(i,j)))).collect::<Vec<_>>();
@@ -167,7 +170,7 @@ impl Model{
         let mut g=Counts::new();let mut one=BTreeMap::<u32,Counts>::new();
         let mut two=BTreeMap::<Key,Vec<&Obs>>::new();
         let mut long=HashMap::<History,Counts>::new();
-        for r in &rows{
+        for r in rows{
             add(&mut g,r.y);add(one.entry(r.h.0[0]).or_default(),r.y);
             two.entry(r.h.key()).or_default().push(r);
             // Exact suffix control. Do not count an identical truncated
@@ -343,13 +346,24 @@ pub struct Fusion{
 }
 impl Fusion{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
-        let shadow=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|!gate_held(*g)).cloned().collect()};
-        let gate_source=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|gate_held(*g)).cloned().collect()};
-        if shadow.rows.is_empty()||gate_source.rows.is_empty(){return Err("fusion needs disjoint training asset groups");}
-        let shadow_groups=shadow.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
-        let gate_groups=gate_source.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>().len();
-        let shadow_model=Model::learn(&shadow,b)?;
-        let gate_rows=observations(&gate_source)?;
+        let rows=observations(s)?;
+        let (gate,gate_groups,shadow_groups,gate_tokens,gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,spent)=
+            Self::acquire_gate(s.vocab,&rows,b)?;
+        let gate_fused_exact=gate_suffix_exact+gate_geometry_gain-gate_geometry_loss;
+        let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
+        let model=Model::learn_observations(s.vocab,&rows,Budget{work:remaining,..b})?;
+        let work=spent.checked_add(model.work).ok_or("fusion final work")?;
+        Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
+            gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact,work})
+    }
+    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget)
+        ->Result<(BTreeMap<Stratum,Signed>,usize,usize,u64,u64,u64,u64,usize),&'static str>{
+        let shadow=rows.iter().filter(|r|!gate_held(r.g)).copied().collect::<Vec<_>>();
+        let gate_rows=rows.iter().filter(|r|gate_held(r.g)).copied().collect::<Vec<_>>();
+        if shadow.is_empty()||gate_rows.is_empty(){return Err("fusion needs disjoint training asset groups");}
+        let shadow_groups=shadow.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
+        let gate_groups=gate_rows.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
+        let shadow_model=Model::learn_observations(vocab,&shadow,b)?;
         let mut gate=BTreeMap::<Stratum,Signed>::new();
         let mut gate_suffix_exact=0u64;
         for r in &gate_rows{
@@ -359,20 +373,10 @@ impl Fusion{
             gate_suffix_exact+=(suffix==r.y) as u64;
             if suffix!=geometry{gate.entry(shadow_model.stratum(r.h,depth,support)).or_default().add(suffix,geometry,r.y);}
         }
-        let gate_geometry_gain=gate.values().filter(|v|v.admits()).map(|v|v.gain).sum::<u64>();
-        let gate_geometry_loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
-        let gate_fused_exact=gate_suffix_exact+gate_geometry_gain-gate_geometry_loss;
-        let gate_tokens=gate_rows.len() as u64;
+        let gain=gate.values().filter(|v|v.admits()).map(|v|v.gain).sum::<u64>();
+        let loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
         let spent=shadow_model.work.checked_add(gate_rows.len().saturating_mul(16)).ok_or("fusion work overflow")?;
-        drop(gate_rows);drop(gate_source);drop(shadow_model);drop(shadow);
-        // Refit on all training evidence only after gate selection is
-        // frozen. Refit can change strata/predictions; independent
-        // development, not the selection score, assesses transfer.
-        let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
-        let model=Model::learn(s,Budget{work:remaining,..b})?;
-        let work=spent.checked_add(model.work).ok_or("fusion final work")?;
-        Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
-            gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact,work})
+        Ok((gate,gate_groups,shadow_groups,gate_rows.len() as u64,gain,loss,gate_suffix_exact,spent))
     }
     fn choose(&self,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
         self.model.fusion_choice(&self.gate,h,suffix,depth,support,geometry)
@@ -796,7 +800,7 @@ impl Model{
 
 #[path="x369_event_memory.rs"]
 mod event_memory;
-pub use event_memory::EventModel;
+pub use event_memory::{EventModel,EventCredit};
 
 #[cfg(test)]
 mod tests{
