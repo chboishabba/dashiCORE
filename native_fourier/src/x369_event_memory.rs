@@ -781,6 +781,9 @@ impl<'a> EventSession<'a>{
         self.state=next;Ok(out.0[0])
     }
 }
+#[path="x369_weld_device.rs"]
+mod weld_device;
+
 #[cfg(test)]
 mod tests{
     use super::*;

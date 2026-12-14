@@ -1,0 +1,151 @@
+#version 450
+// Bounded integer sparse consumer, one resident stream per dispatch.
+// Address metadata indexes learned codewords; causal memory is packed
+// balanced trits. No floats, CPU prediction upload or generated labels.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Prompt { uint prompt[]; };
+layout(std430,binding=1) buffer History { uvec2 history[]; };
+layout(std430,binding=2) readonly buffer Meta { uint m[]; };
+layout(std430,binding=3) readonly buffer One { uint one[]; };
+layout(std430,binding=4) readonly buffer Two { uint two[]; };
+layout(std430,binding=5) readonly buffer Long { uint longs[]; };
+layout(std430,binding=6) writeonly buffer Output { uvec2 output_words[]; };
+layout(std430,binding=7) readonly buffer Extra { uint extra[]; };
+layout(push_constant) uniform Params{uint width;uint words;uint experts;uint k;} p;
+const uint NIL=0xffffffffu;
+// m: status,orientation,digits,vocab,prompts,steps,global,live,
+// two_count,long_count,refined_count,bins_offset,events_offset,
+// events_count,deep_offset,deep_count,children_offset,fusion_offset.
+uvec2 slots[11];
+uint h[8];
+uint digits;
+uint getdigit(uint x,uint i){
+ if(x==NIL)return 3u;
+ for(uint j=0u;j<i;j++)x/=3u;
+ return x%3u;
+}
+uint id(uvec2 word){
+ uint marker=1u<<digits;if((word.y&marker)==0u)return NIL;
+ uint n=0u,power=1u;
+ for(uint i=0u;i<digits;i++){
+  uint bit=1u<<i;uint v=(word.x&bit)==0u?1u:((word.y&bit)!=0u?2u:0u);
+  n+=power*v;power*=3u;
+ }
+ return n;
+}
+uvec2 code(uint x){
+ if(x==NIL)return uvec2(0u);
+ uint marker=1u<<digits;uvec2 w=uvec2(marker);
+ for(uint i=0u;i<digits;i++){
+  uint v=x%3u;x/=3u;uint bit=1u<<i;
+  if(v!=1u)w.x|=bit;if(v==2u)w.y|=bit;
+ }return w;
+}
+void advance(uint x){
+ uint old=id(slots[7]);
+ if(old!=NIL){uint b=old%3u;if((m[7]&(1u<<b))!=0u)slots[8u+b]=slots[7];}
+ for(uint i=7u;i>0u;i--)slots[i]=slots[i-1u];
+ slots[0]=code(x);
+}
+uint findTwo(uint a,uint b){
+ uint lo=0u,hi=m[8];
+ while(lo<hi){uint mid=lo+(hi-lo)/2u;uint j=3u*mid;
+  uint x=two[j],y=two[j+1u];
+  if(x<a||(x==a&&y<b))lo=mid+1u;else hi=mid;
+ }
+ if(lo<m[8]&&two[3u*lo]==a&&two[3u*lo+1u]==b)return two[3u*lo+2u];
+ return NIL;
+}
+uint findExtra(uint off,uint count,uint a,uint b){
+ uint lo=0u,hi=count;
+ while(lo<hi){uint mid=lo+(hi-lo)/2u;uint j=off+7u*mid;
+  uint x=extra[j],y=extra[j+1u];
+  if(x<a||(x==a&&y<b))lo=mid+1u;else hi=mid;
+ }
+ uint j=off+7u*lo;
+ if(lo<count&&extra[j]==a&&extra[j+1u]==b)return j;
+ return NIL;
+}
+int compareLong(uint row,uint depth){
+ for(uint j=0u;j<8u;j++){
+  uint x=longs[10u*row+j],y=j<depth?h[j]:NIL;
+  if(x<y)return -1;if(x>y)return 1;
+ }return 0;
+}
+uint findLong(uint depth){
+ uint lo=0u,hi=m[9];
+ while(lo<hi){uint mid=lo+(hi-lo)/2u;
+  if(compareLong(mid,depth)<0)lo=mid+1u;else hi=mid;
+ }
+ if(lo<m[9]&&compareLong(lo,depth)==0)return 10u*lo;
+ return NIL;
+}
+uint findBin(uint start,uint count,uint key){
+ uint lo=0u,hi=count;
+ while(lo<hi){uint mid=lo+(hi-lo)/2u;uint j=m[11]+3u*(start+mid);
+  if(extra[j]<key)lo=mid+1u;else hi=mid;
+ }
+ uint j=m[11]+3u*(start+lo);
+ if(lo<count&&extra[j]==key)return j;
+ return NIL;
+}
+uint eventDigit(uint bank,uint digit){return getdigit(id(slots[8u+bank]),digit);}
+uint leaf(uint at,uint v,uint base){
+ if(v>=3u)return base;uint x=extra[at+v];return x==NIL?base:x;
+}
+uint predict(){
+ for(uint i=0u;i<8u;i++)h[i]=id(slots[i]);
+ uint prev=h[1],cur=h[0];
+ uint base=findTwo(prev,cur);
+ if(base==NIL)base=one[cur];if(base==NIL)base=m[6];
+ uint suffix=base,depth=0u,support=0u;
+ uint probes[3]=uint[3](8u,4u,3u);
+ for(uint i=0u;i<3u;i++){
+  uint q=findLong(probes[i]);if(q==NIL)continue;
+  suffix=longs[q+8u];support=longs[q+9u];
+  for(uint j=0u;j<probes[i];j++){if(h[j]==NIL)break;depth++;}
+  break;
+ }
+ uint geometry=base,family=0u,ls=0u;
+ uint q=findExtra(0u,m[10],prev,cur);
+ if(q!=NIL){
+  uint kind=extra[q+2u],a=extra[q+3u],b=extra[q+4u];
+  family=kind+1u;
+  uint v=kind==0u?h[a]:(kind==1u?getdigit(h[a],b):getdigit(h[2],a)+4u*getdigit(h[3],b));
+  uint z=findBin(extra[q+5u],extra[q+6u],v);
+  if(z!=NIL){uint t=extra[z+1u];ls=extra[z+2u];if(t!=NIL)geometry=t;}
+ }
+ uint gate=((depth*5u+support)*4u+family)*5u+ls;
+ uint chosen=extra[m[17]+gate]!=0u?geometry:suffix;
+ q=findExtra(m[12],m[13],prev,cur);
+ if(q!=NIL){uint e=leaf(q+4u,eventDigit(extra[q+2u],extra[q+3u]),suffix);
+  if(e!=suffix)chosen=e;
+ }
+ q=findExtra(m[14],m[15],prev,cur);
+ if(q!=NIL){
+  uint v=eventDigit(extra[q+2u],extra[q+3u]);
+  if(v<3u){uint child=extra[q+4u+v];
+   if(child!=NIL){uint at=m[16]+5u*child;chosen=leaf(at+2u,eventDigit(extra[at],extra[at+1u]),chosen);}
+  }
+ }
+ return chosen;
+}
+void main(){
+ if(gl_GlobalInvocationID.x!=0u||p.width!=384u||p.words!=12u||p.experts!=1u||p.k!=1u||m[0]!=0u)return;
+ digits=m[2];
+ if(digits==0u||digits>11u||m[3]<2u||m[3]>65536u||m[4]==0u||m[4]>64u||m[5]==0u||m[5]>128u)return;
+ for(uint i=0u;i<11u;i++)slots[i]=uvec2(0u);
+ for(uint i=0u;i<m[4];i++)advance(prompt[i]);
+ bool stopped=false;
+ for(uint i=0u;i<m[5];i++){
+  if(stopped){output_words[i]=uvec2(0u);continue;}
+  uint y=predict();
+  if(y>=m[3]){output_words[i]=uvec2(0u,2u);stopped=true;continue;}
+  output_words[i]=uvec2(y,1u);advance(y);
+ }
+ for(uint i=0u;i<p.words;i++)history[i]=uvec2(0u);
+ for(uint i=0u;i<11u;i++)for(uint j=0u;j<=digits;j++){
+  uint at=i*(digits+1u)+j;uvec2 bits=(slots[i]>>j)&uvec2(1u);
+  history[at/32u]|=bits<<(at%32u);
+ }
+}

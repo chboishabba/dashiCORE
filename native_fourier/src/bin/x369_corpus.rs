@@ -1134,6 +1134,21 @@ fn run()->R<()>{
             }
             Ok(())
         },
+        Some("history-weld-device-plan") if args.len()>=8=>{
+            use dashi_native_fourier::x369_history::EventModel;
+            let id=&args[1];let path=Path::new(&args[2]);let out=Path::new(&args[3]);
+            let steps:usize=args[4].parse()?;
+            let b=budget(&args[5..8])?;
+            let prompt=args[8..].iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            let model=EventModel::restore(&read(path,128<<20)?,id,b)?;
+            let (packet,oracle)=model.device_plan(&prompt,steps)?;
+            fs::create_dir(out)?;
+            for (name,raw) in [("packet.json",packet),("oracle.json",oracle)]{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(out.join(name))?;
+                f.write_all(raw.as_bytes())?;f.sync_all()?;
+            }
+            Ok(())
+        },
         Some("history-credit-extend") if args.len()==11=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
