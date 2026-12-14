@@ -128,7 +128,7 @@ class ResidentX369(ResidentFourier):
             if not self.table:effects.append((H[2],"preserve",0,H[1]//4))
             effects.append((Y[2],"replace",0,Y[1]//4))
             vk.vkCmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,[ds],0,None)
-            data=(ctypes.c_uint32*4)(*push)
+            data=vk.ffi.new("uint32_t[4]",[int(v) for v in push])
             vk.vkCmdPushConstants(cmd,layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,data)
             vk.vkCmdDispatch(cmd,k,1,1)
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
