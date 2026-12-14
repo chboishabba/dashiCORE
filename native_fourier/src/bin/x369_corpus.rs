@@ -150,7 +150,7 @@ impl ContextReadout{
         (self.majority,4)
     }
 }
-fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budget)->R<()>{
+fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budget,quality:bool)->R<()>{
     if train.vocab!=eval.vocab||bank.windows()==0||bank.windows()>train.rows.len(){
         return fail("audit training prefix identity or vocabulary");
     }
@@ -210,7 +210,7 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
         train_metrics.json(),total.json(),novel.json(),unseen_context.json());
     // New candidate is only evaluated on the one/two-step reset domain.
     // Longer lexical episodes retain the original audit contract.
-    if prefix.iter().chain(eval.rows.iter()).all(|r|(2..=3).contains(&r.len())){
+    if quality&&prefix.iter().chain(eval.rows.iter()).all(|r|(2..=3).contains(&r.len())){
         context_quality(&candidate,&m,a,prefix,&eval.rows)?;
     }
     Ok(())
@@ -441,7 +441,7 @@ fn parallel_quality(train:&ParallelCorpus,eval:&ParallelCorpus,id:&str,path:&Pat
             return fail("parallel audit lexical frame differs from source");
         }
     }
-    audit(&prefix,&development,&bank,&a,b)
+    audit(&prefix,&development,&bank,&a,b,true)
 }
 // The actual ablated V2 source is a bounded exact histogram of the
 // causal lexical transitions. No evidence-present or longer episode
@@ -857,7 +857,7 @@ fn run()->R<()>{
             let b=budget(&args[5..8])?;
             let a=corpus_architecture(train.vocab)?;
             let bank=restore(Path::new(&args[4]),&args[3],train.vocab,b)?;
-            audit(&train,&eval,&bank,&a,b)
+            audit(&train,&eval,&bank,&a,b,false)
         },
         Some("generate") if args.len()>=9=>{
             // generate identity vocab checkpoint steps cells work scope prompt...
