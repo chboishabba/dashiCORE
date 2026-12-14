@@ -137,6 +137,69 @@ def fixture(vocab,fit,val):
     return program,expected,len(meta)
 
 
+
+def evaluate_program(plan,mod):
+    """Independent CPU fixture only. Never used by physical dispatch.
+    Reassemble original score and decision suffix ordinals, not shard order.
+    """
+    import struct
+    shards,extent=mod.history_discovery_shards(plan)
+    scores=[];decisions=[]
+    for shard,e in shards:
+        local=[];selected=[]
+        pages,_=mod.history_discovery_pages(shard["packet"])
+        for page in pages:
+            is_decision=page["schema"]=="x369.history-discovery-decisions.v1"
+            for start,n,kind,digit,*leaves in page["requests"]:
+                rows=page["rows"][start:start+n]
+                if is_decision:
+                    if kind==9:
+                        value=sparse_join(rows,local)
+                    elif kind==10:
+                        bins=defaultdict(Counter)
+                        for index,k,y,_,_,_ in rows:
+                            g,l,m=local[index];assert l==0 and 0<g<=m
+                            bins[k][y]+=g
+                        value=tuple(mode(bins[k]) if sum(bins[k].values())>=2 else NIL for k in range(3))
+                    else:
+                        a=[local[r[0]] for r in rows]
+                        if kind==5:
+                            eligible=[(g-l,-i) for i,(g,l,m) in enumerate(a) if m>=8 and g>l]
+                            value=(0,0,0) if not eligible else (1-max(eligible)[1],max(eligible)[0],0)
+                        else:
+                            assert kind in (6,8)
+                            g,l,m=(sum(r[i] for r in a) for i in range(3))
+                            pos=sum(g0>l0 for g0,l0,_ in a);neg=sum(g0<l0 for g0,l0,_ in a)
+                            value=(int(m>=8 and g>l and (kind==8 or pos>=2 and pos>neg)),g,l)
+                    selected.append(tuple(value));continue
+                g=l=m=0
+                for r in rows:
+                    if kind==7 and r[3]==0x40000001:
+                        g+=r[0];l+=r[1];m+=r[2];continue
+                    if kind==7:
+                        a,b,y=r[:3];w=r[5]
+                    elif kind in (3,4):
+                        if kind==3:k=r[0];target=leaves[0];key=digit
+                        else:
+                            z=sum((v & (63 if i==3 else NIL))<<(32*i) for i,v in enumerate(r[:4]))
+                            xs=[(z>>(17*i))&0x1ffff for i in range(6)]
+                            xs=[NIL if v==65536 else v for v in xs]
+                            k=feature(xs,digit);key,target=leaves[:2]
+                        if k==key:m+=r[5];g+=r[5]*(r[4]==target)
+                        continue
+                    else:
+                        assert kind<3
+                        addr,a,y,w=r[kind],r[3],r[4],r[5]
+                        b=a if addr==NIL else leaves[addr//3**digit%3]
+                    if b!=NIL and a!=b:m+=w;g+=w*(b==y);l+=w*(a==y)
+                local.append((g,l,m))
+        assert len(local)==e["score_rows"] and len(selected)==e["decision_rows"]
+        assert len(scores)==shard["score_start"] and len(decisions)==shard["decision_start"]
+        scores.extend(local);decisions.extend(selected)
+    header=struct.pack("<III",0x58334450,len(scores),len(decisions)) if decisions else b""
+    return header+b"".join(struct.pack("<III",*r) for r in scores+decisions)
+
+
 def check(mod):
     rng=Random(3692026);tests=refs=selected=0
     example=None
@@ -149,6 +212,27 @@ def check(mod):
             _,extent=mod.history_discovery_pages(example)
             assert extent['decision_rows']==5 and extent['score_rows']+5==extent['candidate_count']
             tests+=1;refs+=n;selected+=bool(expected[0])
+    # A forced two-shard program retains separate canonical score and
+    # decision intervals. Reassembly equals a doubled original program.
+    import struct
+    _,extent=mod.history_discovery_shards(example)
+    sharded=dict(schema="x369.history-discovery-shards.v1",shards=[
+        dict(score_start=0,decision_start=0,packet=example),
+        dict(score_start=extent["score_rows"],decision_start=extent["decision_rows"],packet=deepcopy(example))])
+    one=evaluate_program(example,mod)
+    ns,nd=extent["score_rows"],extent["decision_rows"]
+    cut=12*(1+ns);scores=one[12:cut];decisions=one[cut:]
+    assert evaluate_program(sharded,mod)==struct.pack("<III",0x58334450,2*ns,2*nd)+scores*2+decisions*2
+    for key in ("score_start","decision_start"):
+        bad=deepcopy(sharded);bad["shards"][1][key]+=1
+        try:mod.history_discovery_shards(bad)
+        except ValueError:pass
+        else:raise AssertionError("shard offset gap admitted")
+    bad=deepcopy(sharded);bad["shards"][1]["packet"]["pages"][1]["rows"][0][0]=ns
+    try:mod.history_discovery_shards(bad)
+    except ValueError:pass
+    else:raise AssertionError("cross-shard score reference admitted")
+    print("canonical two-shard replay and 3 shard refusals PASS")
     # Actual validator refusal paths: prefix/order, wrong histogram
     # identity, wrong target, incomplete coverage, signed-credit extent.
     cases=[]

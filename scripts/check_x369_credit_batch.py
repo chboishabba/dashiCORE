@@ -12,7 +12,9 @@ import tempfile
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from gpu_dashi_x369_packet import validate_credit_packet,validate_weld_generation_packet,validate_history_discovery_packet
+from gpu_dashi_x369_packet import validate_credit_packet,validate_weld_generation_packet
+import gpu_dashi_x369_packet as discovery_validator
+from scripts.check_x369_resident_decision_reference import evaluate_program
 
 def table(p):
     # Independent direct oriented F/T recurrence; no reduced formula.
@@ -272,26 +274,17 @@ def main(binary,artifact_dir):
         assert combined.with_suffix(".credit").is_file()
         discovery_plan=d/"history-discovery.json"
         call("history-discovery-plan",event,discovery_plan,*limits)
-        packet=json.loads(discovery_plan.read_text());validate_history_discovery_packet(packet)
-        # Independent scalar reference on actual original frozen proposals;
-        # this is a CPU fixture, NEVER an actual GPU receipt.
-        scores=[]
-        nil=0xffffffff
-        for start,n,bank,digit,*leaves in packet["requests"]:
-            gain=loss=diff=0
-            for row in packet["rows"][start:start+n]:
-                addr,base,target,weight=row[bank],row[3],row[4],row[5]
-                pred=base if addr==nil else leaves[addr//3**digit%3]
-                if pred==nil or pred==base:continue
-                diff+=weight;gain+=weight*(pred==target);loss+=weight*(base==target)
-            scores.append([gain,loss,diff])
-        table_file=d/"discovery.u32";table_file.write_bytes(np.asarray(scores,dtype="<u4").tobytes())
+        packet=json.loads(discovery_plan.read_text())
+        reference=evaluate_program(packet,discovery_validator)
+        table_file=d/"discovery.u32";table_file.write_bytes(reference)
         device_model=d/"discovery-model.x369"
         assert call("history-discovery-commit",event,event_dev,identity,table_file,device_model,*limits)==[weld]
         assert device_model.read_bytes()==combined.read_bytes()
         assert device_model.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
-        scores[0][0]^=1
-        table_file.write_bytes(np.asarray(scores,dtype="<u4").tobytes())
+        corrupt=bytearray(reference)
+        # Preserve the transport header and flip one actual reference score.
+        corrupt[12 if reference[:4]==struct.pack("<I",0x58334450) else 0]^=1
+        table_file.write_bytes(corrupt)
         q=subprocess.run([str(binary),"history-discovery-commit",str(event),str(event_dev),identity,str(table_file),
             str(d/"discovery-refused.x369"),*limits],capture_output=True,timeout=45)
         assert q.returncode!=0 and not (d/"discovery-refused.x369").exists()
@@ -324,8 +317,7 @@ def main(binary,artifact_dir):
         device_delta=d/"discovery-delta.json"
         call("history-credit-discovery-plan",first.with_suffix(".credit"),new,identity,device_delta,*limits)
         assert device_delta.read_bytes()==discovery_plan.read_bytes()
-        scores[0][0]^=1 # restore the uncorrupted independent CPU reference
-        table_file.write_bytes(np.asarray(scores,dtype="<u4").tobytes())
+        table_file.write_bytes(reference)
         device_extended=d/"device-extended.x369"
         assert call("history-credit-discovery-commit",first.with_suffix(".credit"),new,event_dev,
             identity,identity,table_file,device_extended,*limits)==[weld]
@@ -333,9 +325,9 @@ def main(binary,artifact_dir):
         assert device_extended.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
         local_plan=d/"discovery-local.json"
         call("history-local-discovery-plan",first.with_suffix(".credit"),first,new,identity,local_plan,*limits)
-        # All original pair keys are touched in this fixture. The
-        # local plan therefore equals full discovery, including order.
-        assert local_plan.read_bytes()==device_delta.read_bytes()
+        # The local dependency traversal need not have the full-plan
+        # score ordinals even when the final model is identical.
+        table_file.write_bytes(evaluate_program(json.loads(local_plan.read_text()),discovery_validator))
         local_device=d/"local-device.x369"
         assert call("history-local-discovery-commit",first.with_suffix(".credit"),first,new,event_dev,
             identity,identity,table_file,local_device,*limits)==[weld]
