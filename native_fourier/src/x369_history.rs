@@ -5,7 +5,7 @@
 //! not the original continuous native TaskModel or a GPU speed claim.
 use std::collections::{BTreeMap,BTreeSet,HashMap};
 use crate::x369_junction_learning::Budget;
-use crate::x369::Field;
+use crate::x369::{Field,Program,Gate,Chart,Port,Decision,execute_selected};
 use crate::x369_task::{corpus_architecture,TokenCodebook};
 
 const H:usize=8;
@@ -393,6 +393,274 @@ impl Fusion{
     }
 }
 
+// Frozen inference checkpoint of the acquired geometry. This retains
+// every selected conditional count and both control readouts, not the
+// full discarded training relation required for further learning.
+impl Model{
+    pub fn snapshot(&self,id:&str)->Result<String,&'static str>{
+        use std::fmt::Write;
+        if !snapshot_identity(id){return Err("history checkpoint identity");}
+        let mut out=format!("X369HMODEL1 {} {}\n",self.pack.len(),id);
+        writeln!(out,"{} {} {} {} {} {} {} {}",self.global,self.fit_gain,self.validation_tokens,
+            self.validation_base,self.validation_selected,self.work,self.fit_asset_groups,self.validation_asset_groups).unwrap();
+        writeln!(out,"{}",self.one.len()).unwrap();
+        for (&k,&y) in &self.one{writeln!(out,"{k} {y}").unwrap();}
+        writeln!(out,"{}",self.two.len()).unwrap();
+        for (&(p,x),&y) in &self.two{writeln!(out,"{p} {x} {y}").unwrap();}
+        let mut long=self.long.iter().collect::<Vec<_>>();long.sort_by_key(|(k,_)|**k);
+        writeln!(out,"{}",long.len()).unwrap();
+        for (h,(y,n)) in long{
+            for x in h.0{write!(out,"{x} ").unwrap();}
+            writeln!(out,"{y} {n}").unwrap();
+        }
+        writeln!(out,"{}",self.refined.len()).unwrap();
+        for (&(p,x),r) in &self.refined{
+            let (kind,a,b)=match r.feature{Feature::Token(l)=>(0,l,0),
+                Feature::Digit(l,i)=>(1,l,i),Feature::Pair(i,j)=>(2,i,j)};
+            writeln!(out,"{p} {x} {kind} {a} {b} {}",r.bins.len()).unwrap();
+            for (&k,counts) in &r.bins{
+                write!(out,"{k} {}",counts.len()).unwrap();
+                for (&y,&n) in counts{write!(out," {y} {n}").unwrap();}
+                out.push('\n');
+            }
+        }
+        if out.len()>128<<20{return Err("history snapshot byte budget");}
+        Ok(out)
+    }
+    pub fn restore(raw:&str,id:&str,b:Budget)->Result<Self,&'static str>{
+        if raw.len()>128<<20||!snapshot_identity(id){return Err("history checkpoint extent/identity");}
+        let mut it=raw.split_whitespace();
+        if it.next()!=Some("X369HMODEL1"){return Err("history checkpoint version");}
+        let vocab:u32=number(&mut it)?;
+        if !(2..=65536).contains(&vocab)||it.next()!=Some(id){return Err("history checkpoint vocabulary/identity");}
+        let mut d=1;while 3u32.pow(d as u32)<vocab{d+=1;}
+        let pack=(0..vocab).map(|x|packed(x,d)).collect::<Vec<_>>();
+        let codes=corpus_architecture(vocab)?.output_codes;
+        let address=|x:u32|if x<vocab{Ok(x)}else{Err("history checkpoint token")};
+        let previous=|x:u32|if x==MISSING{Ok(x)}else{address(x)};
+        let global=address(number(&mut it)?)?;
+        let fit_gain=number(&mut it)?;let validation_tokens=number(&mut it)?;
+        let validation_base=number(&mut it)?;let validation_selected=number(&mut it)?;
+        let work=number(&mut it)?;let fit_asset_groups=number(&mut it)?;let validation_asset_groups=number(&mut it)?;
+        if validation_base>validation_selected||validation_selected>validation_tokens||
+            validation_tokens>2_000_000||fit_gain>2_000_000||work>1_000_000_000{
+            return Err("history checkpoint metrics");
+        }
+        let mut cells=0usize;
+        let mut one=BTreeMap::new();
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let x=address(number(&mut it)?)?;let y=address(number(&mut it)?)?;
+            if one.insert(x,y).is_some(){return Err("history duplicate one key");}
+        }
+        if one.is_empty(){return Err("history empty one relation");}
+        let mut two=BTreeMap::new();
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let p=previous(number(&mut it)?)?;let x=address(number(&mut it)?)?;
+            let y=address(number(&mut it)?)?;
+            if two.insert((p,x),y).is_some(){return Err("history duplicate two key");}
+        }
+        if two.is_empty(){return Err("history empty two relation");}
+        let mut long=HashMap::new();
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let mut h=History::empty();
+            for x in &mut h.0{*x=previous(number(&mut it)?)?;}
+            let depth=h.0.iter().take_while(|&&x|x!=MISSING).count();
+            let y=address(number(&mut it)?)?;let n:u64=number(&mut it)?;
+            if depth<3||h.0[depth..].iter().any(|&x|x!=MISSING)||!(2..=2_000_000).contains(&n)||
+                long.insert(h,(y,n)).is_some(){return Err("history checkpoint suffix");}
+        }
+        let mut refined=BTreeMap::new();let mut cross_site=0;
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let p=address(number(&mut it)?)?;let x=address(number(&mut it)?)?;
+            let kind:u32=number(&mut it)?;let a:usize=number(&mut it)?;let z:usize=number(&mut it)?;
+            let feature=match kind{
+                0 if (2..H).contains(&a)&&z==0=>Feature::Token(a),
+                1 if (2..H).contains(&a)&&z<d=>Feature::Digit(a,z),
+                2 if a<d&&z<d=>{cross_site+=1;Feature::Pair(a,z)},
+                _=>return Err("history checkpoint feature"),
+            };
+            if !two.contains_key(&(p,x)){return Err("history checkpoint parent");}
+            let mut bins=Bins::new();let mut fields=BTreeMap::new();let mut mass=0u64;
+            for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+                let k:u32=number(&mut it)?;
+                match feature{
+                    Feature::Token(_)=>{previous(k)?;},
+                    Feature::Digit(..) if k<4=>(),
+                    Feature::Pair(..) if k<16=>(),
+                    _=>return Err("history checkpoint child key"),
+                }
+                let mut counts=Counts::new();let mut support=0u64;
+                for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+                    let y=address(number(&mut it)?)?;let n:u64=number(&mut it)?;
+                    if !(1..=2_000_000).contains(&n)||counts.insert(y,n).is_some(){return Err("history checkpoint count");}
+                    support=support.checked_add(n).ok_or("history support overflow")?;
+                }
+                if counts.is_empty()||support>2_000_000{return Err("history checkpoint child mass");}
+                mass=mass.checked_add(support).ok_or("history parent overflow")?;
+                if support>=2{fields.insert(k,codes.encode(mode(&counts).unwrap().0)?);}
+                if bins.insert(k,counts).is_some(){return Err("history duplicate child");}
+            }
+            if bins.is_empty()||mass>2_000_000||refined.insert((p,x),Refinement{feature,bins,fields}).is_some(){
+                return Err("history checkpoint refinement");
+            }
+        }
+        if it.next().is_some(){return Err("history checkpoint trailing data");}
+        let selected=refined.len();
+        let m=Self{pack,codes,global,one,two,long,refined,selected,cross_site,fit_gain,
+            validation_tokens,validation_base,validation_selected,work,fit_asset_groups,validation_asset_groups};
+        if m.snapshot(id)?!=raw{return Err("noncanonical history checkpoint");}
+        Ok(m)
+    }
+}
+fn snapshot_identity(id:&str)->bool{id.len()==64&&id.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x))}
+fn number<T:std::str::FromStr>(it:&mut std::str::SplitWhitespace<'_>)->Result<T,&'static str>{
+    it.next().ok_or("history checkpoint truncated")?.parse().map_err(|_|"history checkpoint number")
+}
+fn extent(it:&mut std::str::SplitWhitespace<'_>,used:&mut usize,cap:usize)->Result<usize,&'static str>{
+    let n:usize=number(it)?;
+    *used=used.checked_add(n).ok_or("history checkpoint cells overflow")?;
+    if *used>cap{return Err("history checkpoint cells budget");}Ok(n)
+}
+
+// Native F/T receiver on the original 384-site packed carrier.
+// Eight slots retain lexical trits plus presence; unused sites are zero.
+// Host lookup chooses the fibre, but F executes the actual learned
+// categorical gate over packed history and T advances the same state.
+// This is not yet one resident dynamically routed GPU program.
+const NATIVE_WIDTH:usize=384;
+struct NativeSession<'a>{
+    model:&'a Model,d:usize,state:Field,transition:Program,
+}
+impl<'a> NativeSession<'a>{
+    fn new(model:&'a Model)->Result<Self,&'static str>{
+        let d=model.codes.encode(0)?.width();let stride=d+1;let live=H*stride;
+        if live>=NATIVE_WIDTH{return Err("native history carrier width");}
+        let mask=Field::from_trits(&(0..NATIVE_WIDTH).map(|i|if i<stride{1}else{0}).collect::<Vec<_>>())?;
+        let map=(0..NATIVE_WIDTH).map(|i|if i<stride||i>=live{live}else{i-stride}).collect();
+        let transition=Program{width:NATIVE_WIDTH,arity:3,chart:Chart::BalancedResidue,
+            gates:vec![Gate::Input(0),Gate::Input(1),Gate::Gather{source:0,map},Gate::Literal(mask),
+                Gate::Choose{selector:3,negative:2,zero:2,positive:1}],output:4};
+        Ok(Self{model,d,state:Field::constant(NATIVE_WIDTH,0)?,transition})
+    }
+    fn token_field(&self,id:u32)->Result<Field,&'static str>{
+        let mut t=vec![0;NATIVE_WIDTH];t[..self.d].copy_from_slice(&self.model.codes.encode(id)?.trits());
+        t[self.d]=1;Field::from_trits(&t)
+    }
+    fn decode_history(&self,f:&Field)->Result<History,&'static str>{
+        if f.width()!=NATIVE_WIDTH{return Err("native history width");}
+        let t=f.trits();let stride=self.d+1;
+        if t[H*stride..].iter().any(|&x|x!=0){return Err("native history padding");}
+        let mut out=History::empty();let mut missing=false;
+        for (i,slot) in t[..H*stride].chunks_exact(stride).enumerate(){
+            match slot[self.d]{
+                0 if slot[..self.d].iter().all(|&x|x==0)=>missing=true,
+                1 if !missing=>out.0[i]=self.model.codes.decode(&Field::from_trits(&slot[..self.d])?)?,
+                _=>return Err("native history presence/continuity"),
+            }
+        }
+        Ok(out)
+    }
+    fn restore_state(&mut self,words:Vec<crate::x369::Pair>)->Result<(),&'static str>{
+        let f=Field::from_words(NATIVE_WIDTH,words)?;
+        self.decode_history(&f)?;self.state=f;Ok(())
+    }
+    fn program(&self,h:History)->Result<Program,&'static str>{
+        let base=self.model.backoff(h);let mut gates=vec![Gate::Input(0),Gate::Input(1)];
+        let push=|gates:&mut Vec<Gate>,g:Gate|{let k=gates.len();gates.push(g);k};
+        let literal=|gates:&mut Vec<Gate>,id:u32|->Result<usize,&'static str>{
+            Ok(push(gates,Gate::Literal(self.token_field(id)?)))
+        };
+        let selectors=|gates:&mut Vec<Gate>,lag:usize,i:usize|{
+            // F reads the PRE-input state, so post-input lag l is
+            // pre-input slot l-1. Presence is independent of trit sign.
+            let offset=(lag-1)*(self.d+1);
+            let a=push(gates,Gate::Gather{source:1,map:vec![offset+i;NATIVE_WIDTH]});
+            let p=push(gates,Gate::Gather{source:1,map:vec![offset+self.d;NATIVE_WIDTH]});
+            (a,p)
+        };
+        let choose=|gates:&mut Vec<Gate>,(a,p):(usize,usize),l:[usize;4]|{
+            let z=push(gates,Gate::Choose{selector:a,negative:l[0],zero:l[1],positive:l[2]});
+            push(gates,Gate::Choose{selector:p,negative:l[3],zero:l[3],positive:z})
+        };
+        let output=if let Some(r)=self.model.refined.get(&h.key()){
+            let leaf=|k:u32|predict_bin(&r.bins,k,base);
+            match r.feature{
+                Feature::Token(l)=>literal(&mut gates,leaf(h.0[l]))?,
+                Feature::Digit(l,i)=>{
+                    let q=selectors(&mut gates,l,i);let mut ls=[0;4];
+                    for k in 0..4{ls[k]=literal(&mut gates,leaf(k as u32))?;}
+                    choose(&mut gates,q,ls)
+                }
+                Feature::Pair(i,j)=>{
+                    let x=selectors(&mut gates,2,i);let z=selectors(&mut gates,3,j);
+                    let mut inner=[0;4];
+                    for a in 0..4{
+                        let mut ls=[0;4];
+                        for b in 0..4{ls[b]=literal(&mut gates,leaf((a+4*b) as u32))?;}
+                        inner[a]=choose(&mut gates,z,ls);
+                    }
+                    choose(&mut gates,x,inner)
+                }
+            }
+        }else{literal(&mut gates,base)?};
+        Ok(Program{width:NATIVE_WIDTH,arity:2,gates,output,chart:Chart::BalancedResidue})
+    }
+    fn step(&mut self,x:u32)->Result<u32,&'static str>{
+        let mut h=self.decode_history(&self.state)?;h.advance(x);
+        let input=self.token_field(x)?;
+        let port=Port{output:self.program(h)?,history:self.transition.clone()};
+        let r=execute_selected(&input,std::slice::from_ref(&self.state),&[port],
+            &Decision{ids:vec![0],signs:vec![1]})?;
+        let next=r.next_history.into_iter().next().ok_or("native history port")?;
+        if self.decode_history(&next)?!=h{return Err("native T chronology mismatch");}
+        let out=self.decode_history(&r.unweighted[0])?;
+        if out.0[0]==MISSING||out.0[1]!=MISSING{return Err("native F readout extent");}
+        self.state=next;Ok(out.0[0])
+    }
+}
+impl Model{
+    pub fn recurrent_report(&self,s:&Source)->Result<String,&'static str>{
+        if s.vocab as usize!=self.pack.len(){return Err("recurrent evaluation vocabulary");}
+        let mut tokens=0u64;let mut exact=0u64;let mut reopened=0usize;
+        for (_,row) in &s.rows{
+            let mut session=NativeSession::new(self)?;let mut h=History::empty();
+            for (i,p) in row.windows(2).enumerate(){
+                if i==row.len()/2{
+                    let words=session.state.as_words().to_vec();
+                    session=NativeSession::new(self)?;session.restore_state(words)?;reopened+=1;
+                }
+                h.advance(p[0]);let y=session.step(p[0])?;
+                if y!=self.predict(h).0||y!=self.predict_packed(h)?{return Err("recurrent F/T prediction mismatch");}
+                tokens+=1;exact+=(y==p[1]) as u64;
+            }
+        }
+        let mut samples=Vec::new();let mut repeats32=0usize;let mut repeats128=0usize;
+        let mut unique32=0usize;let mut unique128=0usize;
+        for (_,row) in s.rows.iter().take(64){
+            let mut session=NativeSession::new(self)?;let n=row.len().saturating_sub(1).min(4);
+            let prompt=&row[..n];let mut h=History::empty();let mut y=0;
+            for &x in prompt{h.advance(x);y=session.step(x)?;}
+            let mut seen=BTreeSet::new();let mut out=Vec::new();let mut cycle=false;let mut cycle32=false;
+            for i in 0..128{
+                if !seen.insert(h){cycle=true;if i<32{cycle32=true;}}
+                if y!=self.predict(h).0{return Err("recurrent generation parity");}
+                out.push(y);
+                h.advance(y);y=session.step(y)?;
+                if i==63{
+                    let words=session.state.as_words().to_vec();
+                    session=NativeSession::new(self)?;session.restore_state(words)?;
+                }
+            }
+            repeats32+=cycle32 as usize;repeats128+=cycle as usize;
+            unique32+=out[..32].iter().copied().collect::<BTreeSet<_>>().len();
+            unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
+            if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],cycle32));}
+        }
+        Ok(format!("{{\"schema\":\"x369.history-recurrent-quality.v1\",\"tokens\":{},\"exact\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"carrier_width\":384,\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
+            tokens,exact,tokens,reopened,s.rows.len().min(64),repeats32,repeats128,unique32,unique128,samples.join(",")))
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -418,6 +686,21 @@ mod tests{
         // the admitted original codeword, not just the learned bins.
         let mut h=History::empty();for x in [70,71]{h.advance(x);}
         assert_eq!(m.predict_packed(h).unwrap(),m.predict(h).0);
+        let id="a".repeat(64);let raw=m.snapshot(&id).unwrap();
+        let restored=Model::restore(&raw,&id,b).unwrap();
+        assert_eq!(raw,restored.snapshot(&id).unwrap());
+        assert!(Model::restore(&raw,&"b".repeat(64),b).is_err());
+        assert!(Model::restore(&(raw.clone()+"1"),&id,b).is_err());
+        assert!(Model::restore(&raw[..raw.len()-1],&id,b).is_err());
+        for a in 0..3{for z in 0..3{
+            let mut live=NativeSession::new(&restored).unwrap();
+            for x in [a+9,z+9,70]{live.step(x).unwrap();}
+            let words=live.state.as_words().to_vec();
+            live=NativeSession::new(&restored).unwrap();live.restore_state(words).unwrap();
+            assert_eq!(live.step(71).unwrap(),10+a+3*z);
+        }}
+        assert_eq!(m.report(&train).unwrap(),restored.report(&train).unwrap());
+        assert!(restored.recurrent_report(&train).unwrap().contains("\"packed_ft_parity_tokens\":288"));
         let r=observations(&train).unwrap();
         assert_eq!(r.len(),train.rows.len()*4);
         assert_eq!(r[4].h.0[1],MISSING); // new original row resets

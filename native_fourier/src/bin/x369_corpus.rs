@@ -1078,6 +1078,31 @@ fn run()->R<()>{
             if !identity(id){return fail("parallel corpus identity");}
             parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8])
         },
+        Some("history-persist-quality"|"history-reopen-quality") if args.len()==8=>{
+            let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
+                let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
+                if raw.len()>64<<20{return fail("history bytes");}
+                Ok(dashi_native_fourier::x369_history::parse(&raw)?)
+            };
+            use dashi_native_fourier::x369_history::Model;
+            let dev=load(&args[2])?;let id=&args[3];let path=Path::new(&args[4]);let b=budget(&args[5..8])?;
+            if !identity(id){return fail("history checkpoint identity");}
+            let m=if args[0]=="history-persist-quality"{
+                let train=load(&args[1])?;
+                let acquired=Model::learn(&train,b)?;let raw=acquired.snapshot(id)?;
+                let restored=Model::restore(&raw,id,b)?;
+                let before=acquired.report(&dev)?;let after=restored.report(&dev)?;
+                if before!=after{return fail("history checkpoint report mismatch");}
+                let recurrent=restored.recurrent_report(&dev)?;
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                f.write_all(raw.as_bytes())?;f.sync_all()?;drop(f);
+                println!("{}",after);println!("{}",recurrent);return Ok(());
+            }else{
+                if args[1]!="-"{return fail("history reopen does not consume train");}
+                Model::restore(&read(path,128<<20)?,id,b)?
+            };
+            println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
+        },
         Some("history-quality"|"history-fusion-quality") if args.len()==6=>{
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
                 let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
@@ -1186,7 +1211,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|history-quality|history-fusion-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|history-quality|history-fusion-quality|history-persist-quality|history-reopen-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
