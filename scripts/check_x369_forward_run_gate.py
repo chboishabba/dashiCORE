@@ -53,6 +53,7 @@ def main():
               ROOT/"gpu_vulkan_dispatcher.py",
               ROOT/"gpu_shaders/x369_ternary_selected_ports.comp",
               ROOT/"gpu_shaders/x369_ternary_weld_generation.comp",
+              ROOT/"gpu_shaders/x369_ternary_history_discovery.comp",
               ROOT/"gpu_shaders/x369_ternary_credit_batch.comp",
               ROOT/"gpu_shaders/x369_ternary_block_section.comp",
               ROOT/"gpu_shaders/x369_ternary_block_repair.comp",
@@ -190,6 +191,17 @@ def main():
         receipt["status"]="FAILED_WELD_GENERATION_SHADER_IDENTITY";save();return 4
     receipt["weld_generation_spv_sha256"]=digest(out/"x369_weld_generation.spv")
     receipt["weld_generation_shader_receipt_sha256"]=digest(out/"weld-generation-shader-receipt.json")
+    step("history-discovery-shader-build",[sys.executable,"-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;"
+        "d=Path(sys.argv[1]);code,receipt=build('x369_ternary_history_discovery','u32',cache=d/'shader-cache');"
+        "(d/'x369_history_discovery.spv').write_bytes(code);"
+        "(d/'history-discovery-shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",out,ROOT])
+    step("history-discovery-shader-validation",["spirv-val","--target-env","vulkan1.0",out/"x369_history_discovery.spv"])
+    discovery=json.loads((out/"history-discovery-shader-receipt.json").read_text())
+    if discovery.get("binary_sha256")!=digest(out/"x369_history_discovery.spv"):
+        receipt["status"]="FAILED_HISTORY_DISCOVERY_SHADER_IDENTITY";save();return 4
+    receipt["history_discovery_spv_sha256"]=digest(out/"x369_history_discovery.spv")
+    receipt["history_discovery_shader_receipt_sha256"]=digest(out/"history-discovery-shader-receipt.json")
     if any(digest(ROOT/x)!=h for x,h in hashes.items()):
         receipt["status"]="SOURCE_CHANGED"
         save()

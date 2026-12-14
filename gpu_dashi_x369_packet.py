@@ -255,3 +255,36 @@ def validate_weld_generation_packet(p):
         len(two),len(long),len(refined),offsets[1],offsets[2],len(events),
         offsets[3],len(deep),offsets[4],offsets[5]],dtype=np.uint32)
     return bank,h,[(flat(p["prompt"]),meta,(384,12,1,1))]
+
+def validate_history_discovery_packet(p):
+    """Bounded original weighted candidate inputs; no oracle scores."""
+    if type(p) is not dict or set(p)!={"schema","vocab","digits","rows","requests"} or p["schema"]!="x369.history-discovery.v1":
+        raise ValueError("history discovery schema")
+    vocab,d=_ints([p["vocab"],p["digits"]],2)
+    if not 2<=vocab<=65536 or not 1<=d<=11 or not 3**(d-1)<vocab<=3**d:
+        raise ValueError("history discovery chart")
+    rows,requests=p["rows"],p["requests"];nil=0xffffffff
+    if type(rows) is not list or type(requests) is not list or not 1<=len(rows)<=1_000_000 or not 1<=len(requests)<=65_535:
+        raise ValueError("history discovery extent")
+    if 4*(6*len(rows)+7*len(requests))>24<<20:
+        raise ValueError("history discovery payload bytes")
+    prefix=[0]
+    for row in rows:
+        a,b,c,base,target,n=_ints(row,6)
+        if any(x!=nil and (x>=vocab or x%3!=i) for i,x in enumerate((a,b,c))) or base>=vocab or target>=vocab or not 1<=n<=2_000_000:
+            raise ValueError("history discovery original row")
+        prefix.append(prefix[-1]+n)
+    visits=0
+    for row in requests:
+        start,count,bank,digit,*leaves=_ints(row,7)
+        if not 0<=start<len(rows) or not 1<=count<=len(rows)-start or bank>=3 or digit>=d or any(x!=nil and x>=vocab for x in leaves):
+            raise ValueError("history discovery request")
+        if prefix[start+count]-prefix[start]>2_000_000:
+            raise ValueError("history discovery weighted mass")
+        visits+=count
+        if visits>100_000_000:raise ValueError("history discovery visit budget")
+    bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
+    h=np.zeros((1,2),dtype=np.uint32)
+    data=np.concatenate((np.asarray(rows,dtype=np.uint32).reshape(-1),
+        np.asarray(requests,dtype=np.uint32).reshape(-1)))
+    return bank,h,[(data,np.zeros(1,dtype=np.int32),(len(requests),3,len(rows),len(requests)))]

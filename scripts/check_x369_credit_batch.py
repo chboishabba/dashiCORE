@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from gpu_dashi_x369_packet import validate_credit_packet,validate_weld_generation_packet
+from gpu_dashi_x369_packet import validate_credit_packet,validate_weld_generation_packet,validate_history_discovery_packet
 
 def table(p):
     # Independent direct oriented F/T recurrence; no reduced formula.
@@ -270,6 +270,31 @@ def main(binary,artifact_dir):
         assert call("history-weld-reopen","-",event_dev,identity,combined,*limits)==[weld]
         assert combined.with_suffix(".evidence").read_bytes()==event.read_bytes()
         assert combined.with_suffix(".credit").is_file()
+        discovery_plan=d/"history-discovery.json"
+        call("history-discovery-plan",event,discovery_plan,*limits)
+        packet=json.loads(discovery_plan.read_text());validate_history_discovery_packet(packet)
+        # Independent scalar reference on actual original frozen proposals;
+        # this is a CPU fixture, NEVER an actual GPU receipt.
+        scores=[]
+        nil=0xffffffff
+        for start,n,bank,digit,*leaves in packet["requests"]:
+            gain=loss=diff=0
+            for row in packet["rows"][start:start+n]:
+                addr,base,target,weight=row[bank],row[3],row[4],row[5]
+                pred=base if addr==nil else leaves[addr//3**digit%3]
+                if pred==nil or pred==base:continue
+                diff+=weight;gain+=weight*(pred==target);loss+=weight*(base==target)
+            scores.append([gain,loss,diff])
+        table_file=d/"discovery.u32";table_file.write_bytes(np.asarray(scores,dtype="<u4").tobytes())
+        device_model=d/"discovery-model.x369"
+        assert call("history-discovery-commit",event,event_dev,identity,table_file,device_model,*limits)==[weld]
+        assert device_model.read_bytes()==combined.read_bytes()
+        assert device_model.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
+        scores[0][0]^=1
+        table_file.write_bytes(np.asarray(scores,dtype="<u4").tobytes())
+        q=subprocess.run([str(binary),"history-discovery-commit",str(event),str(event_dev),identity,str(table_file),
+            str(d/"discovery-refused.x369"),*limits],capture_output=True,timeout=45)
+        assert q.returncode!=0 and not (d/"discovery-refused.x369").exists()
         plan=d/"weld-device-plan"
         call("history-weld-device-plan",identity,combined,plan,128,*limits,27,70,71,72,73,74,75,76,77)
         packet=json.loads((plan/"packet.json").read_text());oracle=json.loads((plan/"oracle.json").read_text())
