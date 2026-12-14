@@ -283,7 +283,7 @@ def _validate_history_decision_page(p):
     for q in requests:
         start,count,kind,digit,*leaves=_ints(q,7)
         if (not start<len(rows) or not 1<=count<=min(65535,len(rows)-start) or
-            kind not in (5,6,8,9,10) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
+            kind not in (5,6,8,9,10,12) or (kind==5 and count>3*d) or (kind==8 and count!=1) or digit or leaves!=[nil]*3):
             raise ValueError("history decision request")
         subset=rows[start:start+count]
         ids=[r[0] for r in subset]
@@ -306,6 +306,9 @@ def _validate_history_decision_page(p):
                 cursor+=1
                 if cursor<len(groups) and groups[cursor][0]==(ordinal,13):cursor+=1
             if cursor!=len(groups):raise ValueError("history geometry extra feature")
+        elif kind==12:
+            if count!=1+6*(1+d)+d*d or any(r[4] for r in subset) or any(b!=a+1 for a,b in zip(ids,ids[1:])):
+                raise ValueError("history compact geometry feature coverage")
         elif kind==10:
             cells=[(r[1],r[2]) for r in subset]
             if any(r[4]!=14 for r in subset) or any(a>=b for a,b in zip(cells,cells[1:])):
@@ -339,13 +342,15 @@ def validate_history_discovery_packet(p):
         raise ValueError("history discovery extent")
     if 4*(6*len(rows)+7*len(requests))>24<<20:
         raise ValueError("history discovery payload bytes")
-    prefix=[0]; fit_prefix=[0]; raw_prefix=[0]; fusion_prefix=[0]
+    prefix=[0]; fit_prefix=[0]; raw_prefix=[0]; fusion_prefix=[0]; compact_prefix=[0]; val_prefix=[0]
     def key_ok(x):return x==nil or x<max(vocab,16)
     for row in rows:
         a,b,c,base,target,n=_ints(row,6)
         fit=base==nil
         raw=not fit and bool(base&0x80000000)
         fusion=base in (0x40000000,0x40000001)
+        compact=raw and bool(base&128)
+        val=compact and bool(base&64)
         mass=n
         if fusion:
             if p["schema"]!="x369.history-discovery.v3" or target!=0:
@@ -358,7 +363,7 @@ def validate_history_discovery_packet(p):
                     raise ValueError("history retained signed credit")
                 mass=c
         elif raw:
-            if p["schema"]!="x369.history-discovery.v3" or base&~0x8000003f:
+            if p["schema"]!="x369.history-discovery.v3" or base&~(0x800000ff if compact else 0x8000003f):
                 raise ValueError("history raw fitting row")
             bits=a|(b<<32)|(c<<64)|((base&63)<<96)
             if any(v!=65536 and v>=vocab for v in ((bits>>(17*i))&0x1ffff for i in range(6))):
@@ -370,6 +375,7 @@ def validate_history_discovery_packet(p):
             raise ValueError("history discovery original row")
         if target>=vocab or not 1<=n<=2_000_000:raise ValueError("history original target/mass")
         prefix.append(prefix[-1]+mass);fit_prefix.append(fit_prefix[-1]+int(fit));raw_prefix.append(raw_prefix[-1]+int(raw));fusion_prefix.append(fusion_prefix[-1]+int(fusion))
+        compact_prefix.append(compact_prefix[-1]+int(compact));val_prefix.append(val_prefix[-1]+int(val))
     visits=0
     for row in requests:
         start,count,bank,digit,*leaves=_ints(row,7)
@@ -377,14 +383,23 @@ def validate_history_discovery_packet(p):
         fit_count=fit_prefix[start+count]-fit_prefix[start]
         raw_count=raw_prefix[start+count]-raw_prefix[start]
         fusion_count=fusion_prefix[start+count]-fusion_prefix[start]
-        if bank==7:
+        compact_count=compact_prefix[start+count]-compact_prefix[start]
+        if bank==11:
+            kind=digit&3;a=(digit>>2)&15;b=(digit>>6)&15
+            valid=(digit==nil and leaves[0]==nil) or (digit<1024 and leaves[0]<vocab and (
+                (kind==0 and a<6 and b==0) or (kind==1 and a<6 and b<d) or (kind==2 and a<d and b<d)))
+            v=val_prefix[start+count]-val_prefix[start]
+            if (p["schema"]!="x369.history-discovery.v3" or compact_count!=count or not 0<v<count or
+                count>1024 or not valid or leaves[1:]!=[nil,nil]):
+                raise ValueError("history compact geometry request")
+        elif bank==7:
             if fusion_count!=count or digit or leaves!=[nil]*3:
                 raise ValueError("history fusion reduction request")
         elif bank==4:
             kind=digit&3;a=(digit>>2)&15;b=(digit>>6)&15
             k,y,reserved=leaves
             valid=(kind==0 and a<6 and b==0 and (k==nil or k<vocab)) or (kind==1 and a<6 and b<d and k<4) or (kind==2 and a<d and b<d and k<16)
-            if p["schema"]!="x369.history-discovery.v3" or raw_count!=count or digit>=1024 or not valid or y>=vocab or reserved!=nil:
+            if p["schema"]!="x369.history-discovery.v3" or raw_count!=count or compact_count or digit>=1024 or not valid or y>=vocab or reserved!=nil:
                 raise ValueError("history raw fitting request")
         elif bank==3:
             if p["schema"]=="x369.history-discovery.v1" or fit_count!=count or not key_ok(digit) or leaves[0]>=vocab or leaves[1:]!=[nil,nil]:
@@ -436,7 +451,7 @@ def history_discovery_pages(plan):
                 i,k,y,ordinal,tag,_=r
                 q=ordinary[i]
                 if tag==0:
-                    if not (q[2]<3 or q[2]==7):raise ValueError("history decision references non-signed score")
+                    if not (q[2]<3 or q[2] in (7,11)):raise ValueError("history decision references incompatible score")
                 elif tag in (10,11):
                     if q[2]!=3 or q[3]!=0 or q[4]!=y:
                         raise ValueError("history geometry parent reference")
@@ -454,6 +469,15 @@ def history_discovery_pages(plan):
                     if q[2]!=4 or q[3]!=code or q[4]!=k or q[5]!=y:
                         raise ValueError("history geometry cell reference")
             for start,count,kind,*_ in p["requests"]:
+                if kind==12:
+                    qs=[ordinary[r[0]] for r in p["rows"][start:start+count]]
+                    codes=[c for a in range(6) for c in [a<<2]+[1|(a<<2)|(j<<6) for j in range(p["digits"])]]+[2|(a<<2)|(b<<6) for a in range(p["digits"]) for b in range(p["digits"])]
+                    if (any(q[2]!=11 for q in qs) or qs[0][3]!=0xffffffff or
+                        [q[3] for q in qs[1:]]!=codes or len({q[4] for q in qs[1:]})!=1):
+                        raise ValueError("history compact geometry code order")
+                elif kind in (5,6,8):
+                    if any(ordinary[r[0]][2]==11 for r in p["rows"][start:start+count]):
+                        raise ValueError("compact summary in signed decision")
                 if kind==10 and len({ordinary[r[0]][3] for r in p["rows"][start:start+count]})!=1:
                     raise ValueError("mixed event feature mode")
             decision_rows+=len(p["requests"])

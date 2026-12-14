@@ -9,6 +9,8 @@ layout(std430,binding=1) readonly buffer RetainedScores { uint prior[]; };
 layout(std430,binding=6) writeonly buffer Scores { uint scores[]; };
 layout(push_constant) uniform Params { uint width; uint words; uint rows; uint k; } p;
 shared uint gain[64];shared uint loss[64];shared uint disagreements[64];
+// 12 KiB of shared sparse original rows, not a vocabulary-sized table.
+shared uint compactKeys[1024],compactTargets[1024],compactWeights[1024];
 const uint NIL=0xffffffffu;
 uint address(uint j,uint i){
  uint pos=17u*i,word=pos/32u,offset=pos%32u;
@@ -107,6 +109,76 @@ void event_modes(uint q,uint start,uint count){
  for(uint k=0u;k<3u;k++)
   scores[3u*q+k]=bad?0xfffffffeu:(mass[k]>=2u?best[k]:NIL);
 }
+// Compact geometry summaries. Sort original records by (feature key,
+// target); the high bit of weight identifies the validation partition.
+// Padding has NIL target and follows all real records, including NIL keys.
+void compact_sort(uint count,uint start,uint code,uint lane){
+ uint cap=1u;while(cap<count)cap*=2u;
+ for(uint i=lane;i<cap;i+=64u){
+  if(i<count){
+   uint j=6u*(start+i);
+   compactKeys[i]=code==NIL?0u:raw_key(j,code);
+   compactTargets[i]=x[j+4u];
+   compactWeights[i]=x[j+5u]|((x[j+3u]&64u)!=0u?0x80000000u:0u);
+  }else{compactKeys[i]=NIL;compactTargets[i]=NIL;compactWeights[i]=0u;}
+ }
+ barrier();
+ for(uint size=2u;size<=cap;size*=2u){
+  for(uint stride=size/2u;stride>0u;stride/=2u){
+   for(uint i=lane;i<cap;i+=64u){
+    uint j=i^stride;
+    if(j>i){
+     uint a=compactKeys[i],b=compactKeys[j],u=compactTargets[i],v=compactTargets[j];
+     bool greater=a>b||(a==b&&u>v),less=a<b||(a==b&&u<v);
+     if(((i&size)==0u&&greater)||((i&size)!=0u&&less)){
+      uint w=compactWeights[i];
+      compactKeys[i]=b;compactTargets[i]=v;compactWeights[i]=compactWeights[j];
+      compactKeys[j]=a;compactTargets[j]=u;compactWeights[j]=w;
+     }
+    }
+   }
+   barrier();
+  }
+ }
+}
+// One complete bin is processed at a time. The parent is the same
+// original record span with constant key; its fit mode is independently
+// derived on device. No validation outcome participates in the mode.
+void compact_summary(uint q,uint start,uint count,uint code,uint base,uint lane){
+ if(count>1024u||count==0u){if(lane==0u)bad_decision(q);return;}
+ compact_sort(count,start,code,lane);
+ if(lane!=0u)return;
+ uint fitHits=0u,valHits=0u,at=0u;
+ while(at<count){
+  uint key=compactKeys[at],mass=0u,best=0u,bestTarget=NIL,bestVal=0u,baseVal=0u;
+  while(at<count&&compactKeys[at]==key){
+   uint y=compactTargets[at],f=0u,v=0u;
+   while(at<count&&compactKeys[at]==key&&compactTargets[at]==y){
+    uint w=compactWeights[at++];
+    if((w&0x80000000u)!=0u)v+=w&0x7fffffffu;else f+=w;
+   }
+   mass+=f;
+   if(f>best){best=f;bestTarget=y;bestVal=v;}
+   if(y==base)baseVal=v;
+  }
+  fitHits+=best;
+  if(code==NIL){base=bestTarget;valHits+=bestVal;}
+  else{valHits+=mass>=2u?bestVal:baseVal;}
+ }
+ scores[3u*q]=fitHits;scores[3u*q+1u]=valHits;scores[3u*q+2u]=base;
+}
+void compact_winner(uint q,uint start,uint count){
+ if(count<2u){bad_decision(q);return;}
+ uint p0=meta(start,0u),parent=prior[3u*p0],baseline=prior[3u*p0+1u],base=prior[3u*p0+2u];
+ if(parent==0u||parent>2000000u||baseline>2000000u||base>=65536u){bad_decision(q);return;}
+ uint best=0u,hits=baseline,gain0=0u;
+ for(uint i=1u;i<count;i++){
+  uint index=meta(start+i,0u),f=prior[3u*index],h=prior[3u*index+1u],b=prior[3u*index+2u];
+  if(f<parent||f>2000000u||h>2000000u||b!=base){bad_decision(q);return;}
+  if(f>parent&&h>hits){best=i;hits=h;gain0=f-parent;}
+ }
+ scores[3u*q]=best;scores[3u*q+1u]=hits;scores[3u*q+2u]=gain0;
+}
 void decide(uint q,uint start,uint count,uint kind){
  uint winner=0u,net=0u,g=0u,l=0u,n=0u,pos=0u,neg=0u;
  bool bad=false;
@@ -132,6 +204,8 @@ void main(){
  if(q>=p.width||p.words!=3u||p.k!=p.width)return;
  uint at=6u*p.rows+7u*q;
  uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
+ if(bank==11u){compact_summary(q,start,count,digit,x[at+4u],lane);return;}
+ if(bank==12u){if(lane==0u)compact_winner(q,start,count);return;}
  if(bank==9u){if(lane==0u)geometry(q,start,count);return;}
  if(bank==10u){if(lane==0u)event_modes(q,start,count);return;}
  if(bank==5u||bank==6u||bank==8u){if(lane==0u)decide(q,start,count,bank);return;}
