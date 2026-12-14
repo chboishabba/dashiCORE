@@ -125,7 +125,7 @@ def verify_lease_physical_device(physical_device, expected_pci_bdf: str) -> str:
     """
     import re
     if not isinstance(expected_pci_bdf,str) or not re.fullmatch(
-        r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]",expected_pci_bdf):
+        r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",expected_pci_bdf):
         raise ValueError("canonical PCI lease identity required")
     props=vk.vkGetPhysicalDeviceProperties(physical_device)
     if int(props.vendorID)!=0x1002:
