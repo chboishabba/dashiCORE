@@ -10,7 +10,8 @@ use crate::x369_task::{corpus_architecture,TokenCodebook};
 
 const H:usize=8;
 // Complete ordered score table cap; physical dispatch page cap remains 65,535.
-pub const MAX_DISCOVERY_SCORE_ROWS:usize=262_140;
+// Whole logical replay bound; each physical shard still has the former 262,140-row cap.
+pub const MAX_DISCOVERY_SCORE_ROWS:usize=4_194_240;
 const MISSING:u32=u32::MAX;
 type Counts=BTreeMap<u32,u64>;
 type Key=(u32,u32);

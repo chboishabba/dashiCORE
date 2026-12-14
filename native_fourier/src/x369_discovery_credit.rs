@@ -7,10 +7,17 @@ const MAX_REQUESTS:usize=65_535;
 const MAX_VISITS:usize=100_000_000;
 // Per-dispatch limits stay unchanged. Aggregate limits are a separate,
 // finite planning budget, not permission for unbounded source acquisition.
-const MAX_PLAN_ROWS:usize=4_000_000;
+const MAX_PLAN_ROWS:usize=12_000_000;
 const MAX_PLAN_REQUESTS:usize=MAX_DISCOVERY_SCORE_ROWS;
-const MAX_PLAN_VISITS:usize=400_000_000;
-const MAX_PLAN_BYTES:usize=96<<20;
+const MAX_PLAN_VISITS:usize=1_600_000_000;
+const MAX_PLAN_BYTES:usize=512<<20;
+// The previous aggregate limits are now the unchanged *resident shard*
+// limits. A shard never cuts a decision away from any score it reads.
+const MAX_SHARD_REQUESTS:usize=262_140;
+const MAX_SHARD_VISITS:usize=400_000_000;
+const MAX_SHARD_BYTES:usize=96<<20;
+const MAX_SHARDS:usize=128;
+const MAX_TOTAL_PAGES:usize=512;
 const MAX_PAGES:usize=64;
 const MAX_PAGE_BYTES:usize=24<<20;
 
@@ -56,16 +63,45 @@ fn discovery_pages(source:&[[u32;6]],queries:&[[u32;7]],caps:[usize;4])
         if !page.add(source,q,caps)?{
             if page.requests.is_empty(){return Err("single discovery request exceeds page budget");}
             bytes+=page.bytes();
-            if bytes>MAX_PLAN_BYTES||pages.len()+1>=MAX_PAGES{return Err("discovery aggregate page budget");}
+            if bytes>MAX_SHARD_BYTES||pages.len()+1>=MAX_PAGES{return Err("discovery aggregate page budget");}
             pages.push(std::mem::take(&mut page));
             if !page.add(source,q,caps)?{return Err("single discovery request exceeds page budget");}
         }
     }
     if page.requests.is_empty(){return Err("empty device discovery plan");}
-    if bytes+page.bytes()>MAX_PLAN_BYTES{return Err("discovery aggregate page bytes");}
+    if bytes+page.bytes()>MAX_SHARD_BYTES{return Err("discovery aggregate page bytes");}
     pages.push(page);Ok(pages)
 }
 
+// Safe boundaries of the ordered ordinary score carrier. A decision
+// can read sparse scores; its entire interval is indivisible even
+// if it contains other decisions. Last endpoints must retain the
+// producer's decision order for canonical suffix replay.
+fn dependency_cuts(rows:&[[u32;6]],requests:&[[u32;7]],scores:usize)
+    ->Result<(Vec<usize>,Vec<usize>),&'static str>{
+    if scores==0{return Err("empty discovery score carrier");}
+    let mut end_at=vec![0usize;scores];let mut lasts=Vec::with_capacity(requests.len());
+    for q in requests{
+        let a=q[0] as usize;let n=q[1] as usize;
+        let span=rows.get(a..a.checked_add(n).ok_or("decision extent")?).ok_or("decision span")?;
+        let first=span.first().ok_or("empty decision")?[0] as usize;
+        let last=(span.last().unwrap()[0] as usize).checked_add(1).ok_or("decision endpoint")?;
+        if last>scores||first>=last||span.windows(2).any(|r|r[0][0]>=r[1][0])||
+            lasts.last().is_some_and(|&old|old>last){
+            return Err("noncanonical discovery dependency order");
+        }
+        end_at[first]=end_at[first].max(last);lasts.push(last);
+    }
+    let mut cuts=vec![0];let mut until=0;
+    for (i,end) in end_at.into_iter().enumerate(){
+        until=until.max(end).max(i+1);
+        if until==i+1{cuts.push(until);}
+    }
+    Ok((cuts,lasts))
+}
+struct EncodedShard{
+    score_start:usize,decision_start:usize,pages:usize,bytes:usize,packet:String,
+}
 pub(super) struct DiscoveryCredit<'a>{
     record:bool,actual:Option<&'a [[u32;3]]>,cursor:usize,visits:usize,
     rows:Vec<[u32;6]>,requests:Vec<[u32;7]>,
@@ -78,6 +114,12 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn record()->Self{Self{record:true,..Self::native()}}
     pub(super) fn replay(actual:&'a [[u32;3]])->Self{Self{actual:Some(actual),..Self::native()}}
     pub(super) fn active(&self)->bool{self.record||self.actual.is_some()}
+    fn extent_refusal(&self,reason:&'static str)->&'static str{
+        eprintln!("discovery capacity refusal: {reason}; score_rows={} decision_rows={} original_rows={} decision_refs={} visits={}; logical limits requests={} rows={} visits={}",
+            self.requests.len(),self.decision_requests.len(),self.rows.len(),self.decision_rows.len(),self.visits,
+            MAX_PLAN_REQUESTS,MAX_PLAN_ROWS,MAX_PLAN_VISITS);
+        reason
+    }
     pub(super) fn replay_program(actual:&'a [[u32;3]])->Result<Self,&'static str>{
         if let Some(&[0x58334450,score,decision])=actual.first(){
             let n=score as usize;let m=decision as usize;
@@ -104,16 +146,19 @@ impl<'a> DiscoveryCredit<'a>{
     }
     fn decision_with_rows(&mut self,kind:u32,rows:&[[u32;6]],expected:[u32;3])->Result<[u32;3],&'static str>{
         if rows.is_empty()||!self.active(){return Ok(expected);}
-        if rows.len()>65_535{return Err("discovery decision span budget");}
+        if rows.len()>65_535{
+            eprintln!("indivisible decision span kind={kind} refs={} limit=65535",rows.len());
+            return Err(self.extent_refusal("discovery decision span budget"));
+        }
         if rows.windows(2).any(|w|w[0][0]>=w[1][0])||rows.iter().any(|r|r[0] as usize>=self.score_index()){
             return Err("discovery decision source indices");
         }
         if self.record{
             if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||
                 self.rows.len()+self.decision_rows.len()+rows.len()>MAX_PLAN_ROWS{
-                return Err("discovery decision extent");
+                return Err(self.extent_refusal("discovery decision extent"));
             }
-            self.visits=self.visits.checked_add(rows.len()).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery decision visit budget")?;
+            self.visits=self.visits.checked_add(rows.len()).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery decision visit budget"))?;
             let start=self.decision_rows.len();
             self.decision_rows.extend_from_slice(rows);
             self.decision_requests.push([start as u32,rows.len() as u32,kind,0,MISSING,MISSING,MISSING]);
@@ -169,7 +214,7 @@ impl<'a> DiscoveryCredit<'a>{
         if !self.record{return Ok((0,0));}
         let start=self.rows.len();
         for r in rs{
-            if self.rows.len()+self.decision_rows.len()>=MAX_PLAN_ROWS||r[5]==0||r[5]>2_000_000{return Err("discovery row extent");}
+            if self.rows.len()+self.decision_rows.len()>=MAX_PLAN_ROWS||r[5]==0||r[5]>2_000_000{return Err(self.extent_refusal("discovery row extent"));}
             self.rows.push(r);
         }
         Ok((start,self.rows.len()-start))
@@ -177,8 +222,8 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn request(&mut self,span:(usize,usize),tail:[u32;5],expected:Signed)
         ->Result<Signed,&'static str>{
         if self.record{
-            if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err("discovery request extent");}
-            self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_PLAN_VISITS).ok_or("discovery visit budget")?;
+            if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err(self.extent_refusal("discovery request extent"));}
+            self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
         }
         if let Some(actual)=self.actual{
@@ -284,26 +329,81 @@ impl<'a> DiscoveryCredit<'a>{
         if let Some(a)=self.decision_actual{if self.decision_cursor!=a.len(){return Err("extra device decisions");}}
         Ok(())
     }
+    fn encode_shard(&self,lo:usize,hi:usize,lasts:&[usize],vocab:u32,d:u32,limit:usize)
+        ->Result<EncodedShard,&'static str>{
+        let dl=lasts.partition_point(|&end|end<=lo);
+        let dh=lasts.partition_point(|&end|end<=hi);
+        if hi-lo+dh-dl>limit{return Err("resident shard request budget");}
+        let visits=self.requests[lo..hi].iter().chain(&self.decision_requests[dl..dh])
+            .map(|q|q[1] as usize).sum::<usize>();
+        if visits>MAX_SHARD_VISITS{return Err("resident shard visit budget");}
+        let pages=discovery_pages(&self.rows,&self.requests[lo..hi],[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
+        let mut page_count=pages.len();let mut bytes=pages.iter().map(|p|p.bytes()).sum::<usize>();
+        let packet=if dl==dh{
+            if pages.len()==1{pages[0].json(vocab,d)}else{
+                let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
+                format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}")
+            }
+        }else{
+            let mut rows=Vec::new();let mut requests=Vec::new();
+            for &q in &self.decision_requests[dl..dh]{
+                let mut local=q;local[0]=rows.len() as u32;
+                for &r in &self.decision_rows[q[0] as usize..q[0] as usize+q[1] as usize]{
+                    let index=r[0] as usize;
+                    if index<lo||index>=hi{return Err("discovery shard split dependency");}
+                    let mut rr=r;rr[0]=(index-lo) as u32;rows.push(rr);
+                }
+                requests.push(local);
+            }
+            let decisions=discovery_pages(&rows,&requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
+            page_count+=decisions.len();bytes+=decisions.iter().map(|p|p.bytes()).sum::<usize>();
+            if page_count>MAX_PAGES||bytes>MAX_SHARD_BYTES{return Err("resident shard page budget");}
+            let mut payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>();
+            for p in decisions{
+                payload.push(format!("{{\"schema\":\"x369.history-discovery-decisions.v1\",\"vocab\":{vocab},\"digits\":{d},\"prior_scores\":{},\"rows\":{:?},\"requests\":{:?}}}",hi-lo,p.rows,p.requests));
+            }
+            let payload=payload.join(",");
+            format!("{{\"schema\":\"x369.history-discovery-program.v1\",\"pages\":[{payload}]}}")
+        };
+        Ok(EncodedShard{score_start:lo,decision_start:dl,pages:page_count,bytes,packet})
+    }
+    fn split_shards(&self,cuts:&[usize],lasts:&[usize],vocab:u32,d:u32,limit:usize,out:&mut Vec<EncodedShard>)
+        ->Result<(),&'static str>{
+        let lo=cuts[0];let hi=*cuts.last().unwrap();
+        match self.encode_shard(lo,hi,lasts,vocab,d,limit){
+            Ok(shard)=>{
+                if out.len()>=MAX_SHARDS||
+                    out.iter().map(|s|s.pages).sum::<usize>()+shard.pages>MAX_TOTAL_PAGES||
+                    out.iter().map(|s|s.bytes).sum::<usize>()+shard.bytes>MAX_PLAN_BYTES{
+                    return Err(self.extent_refusal("discovery total shard budget"));
+                }
+                out.push(shard);Ok(())
+            }
+            Err(_e) if cuts.len()>2=>{
+                // Split nearest half of the SCORE extent, never inside
+                // a dependency interval. Every recursion shrinks.
+                let mid=cuts.partition_point(|&i|i<lo+(hi-lo)/2).clamp(1,cuts.len()-2);
+                self.split_shards(&cuts[..=mid],lasts,vocab,d,limit,out)?;
+                self.split_shards(&cuts[mid..],lasts,vocab,d,limit,out)
+            }
+            Err(e)=>{
+                eprintln!("indivisible discovery dependency scores=[{lo},{hi}) reason={e}");
+                Err(self.extent_refusal("indivisible discovery shard budget"))
+            }
+        }
+    }
     pub(super) fn json(&self,vocab:u32)->Result<String,&'static str>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
-        let pages=discovery_pages(&self.rows,&self.requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
-        if self.decision_requests.is_empty(){
-            if pages.len()==1{return Ok(pages[0].json(vocab,d));}
-            let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
-            return Ok(format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}"));
-        }
-        let decisions=discovery_pages(&self.decision_rows,&self.decision_requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
-        if pages.len()+decisions.len()>MAX_PAGES||
-            pages.iter().chain(&decisions).map(|p|p.bytes()).sum::<usize>()>MAX_PLAN_BYTES{
-            return Err("discovery program page budget");
-        }
-        let mut payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>();
-        for p in decisions{
-            payload.push(format!("{{\"schema\":\"x369.history-discovery-decisions.v1\",\"vocab\":{vocab},\"digits\":{d},\"prior_scores\":{},\"rows\":{:?},\"requests\":{:?}}}",self.requests.len(),p.rows,p.requests));
-        }
-        let payload=payload.join(",");
-        Ok(format!("{{\"schema\":\"x369.history-discovery-program.v1\",\"pages\":[{payload}]}}"))
+        let (cuts,lasts)=dependency_cuts(&self.decision_rows,&self.decision_requests,self.requests.len())?;
+        let mut shards=Vec::new();
+        self.split_shards(&cuts,&lasts,vocab,d,MAX_SHARD_REQUESTS,&mut shards)?;
+        eprintln!("discovery plan: score_rows={} decision_rows={} original_rows={} decision_refs={} visits={} shards={} pages={} binary_payload={}",
+            self.requests.len(),self.decision_requests.len(),self.rows.len(),self.decision_rows.len(),self.visits,shards.len(),
+            shards.iter().map(|s|s.pages).sum::<usize>(),shards.iter().map(|s|s.bytes).sum::<usize>());
+        if shards.len()==1{return Ok(shards.pop().unwrap().packet);}
+        let payload=shards.into_iter().map(|s|format!("{{\"score_start\":{},\"decision_start\":{},\"packet\":{}}}",s.score_start,s.decision_start,s.packet)).collect::<Vec<_>>().join(",");
+        Ok(format!("{{\"schema\":\"x369.history-discovery-shards.v1\",\"shards\":[{payload}]}}"))
     }
 }
 
@@ -328,5 +428,27 @@ mod page_tests {
         assert_eq!(i,queries.len());
         assert!(discovery_pages(&source,&queries,[2,2,6,1024]).is_err());
         assert!(discovery_pages(&source,&[[8,2,3,0,0,0,0]],[6,2,6,1024]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shard_tests{
+    use super::*;
+    #[test]
+    fn x369_discovery_dependency_shards_keep_original_ordinals(){
+        let rows=vec![[1,0,0,0,0,1],[3,0,0,0,0,1],[2,0,0,0,0,1],[5,0,0,0,0,1],[7,0,0,0,0,1]];
+        let q=vec![[0,2,5,0,0,0,0],[2,2,5,0,0,0,0],[4,1,6,0,0,0,0]];
+        let (cuts,lasts)=dependency_cuts(&rows,&q,9).unwrap();
+        assert_eq!(cuts,vec![0,1,6,7,8,9]);assert_eq!(lasts,vec![4,6,8]);
+        let mut c=DiscoveryCredit::record();
+        c.rows=vec![[0,1,2,0,1,1]];
+        c.requests=vec![[0,1,0,0,1,MISSING,MISSING];9];
+        c.decision_rows=rows;c.decision_requests=q;
+        let mut shards=Vec::new();
+        c.split_shards(&cuts,&lasts,3,1,7,&mut shards).unwrap();
+        assert!(shards.len()>1);
+        assert_eq!(shards[0].score_start,0);assert_eq!(shards[0].decision_start,0);
+        assert!(shards.iter().any(|s|s.score_start==6&&s.decision_start==2));
+        assert!(c.split_shards(&cuts,&lasts,3,1,6,&mut Vec::new()).is_err());
     }
 }

@@ -259,8 +259,8 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
             candidates.push((z,l,(index,signed)));
         }}
         let scores=candidates.iter().map(|c|c.2).collect::<Vec<_>>();
-        if let Some(i)=device.signed_winner(&scores)?{
-            let (z,mut l,_)=candidates[i];
+        if let Some(winner)=device.signed_winner(&scores)?{
+            let (z,mut l,_)=candidates[winner];
             for j in 0..3{
                 let Some(y)=l[j] else{continue;};
                 if root[i as usize]==Some(y){l[j]=None;continue;}
@@ -513,8 +513,8 @@ impl EventModel{
                 candidates.push((f,l,(index,signed)));
             }}
             let scores=candidates.iter().map(|c|c.2).collect::<Vec<_>>();
-            if let Some(i)=device.signed_winner(&scores)?{
-                let (f,mut l,(_,signed))=candidates[i];
+            if let Some(winner)=device.signed_winner(&scores)?{
+                let (f,mut l,(_,signed))=candidates[winner];
                 audit.discovered_fibres+=1;gate_gain+=signed.gain;gate_loss+=signed.loss;
                 if recursive{
                     if let Some(r)=recursive_rule(f,&l,&fit,&discovery,&confirm,d,&mut deep_audit,device)?{
