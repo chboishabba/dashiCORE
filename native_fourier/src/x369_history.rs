@@ -279,9 +279,19 @@ impl Model{
                 None=>features.as_slice(),
             };
             let device_select=cached.is_none()&&device.active();
-            // Compact GPU reduction on the complete original pair fibre.
-            // Large fibres retain the existing exact sparse-cell path.
-            let compact=device_select&&rs.len()<=1024;
+            // All newly fitted fibres use compact original-row summaries.
+            // Above the workgroup sorting capacity, only a sorted index
+            // permutation is supplied; the GPU still counts and selects.
+            let compact=device_select;
+            let large=compact&&rs.len()>1024;
+            let sorted_order=|feature:Option<Feature>|->Option<Vec<u32>>{
+                if !large{return None;}
+                let mut order=(0..rs.len() as u32).collect::<Vec<_>>();
+                order.sort_unstable_by_key(|&i|{
+                    let r=rs[i as usize];(feature.map_or(0,|f|f.value(r.h,&m.pack)),r.y,i)
+                });
+                Some(order)
+            };
             let (fit_span,val_span,all_span)=if device_select{
                 (if compact{(0,0)}else{history_fit_span(&rs,Some(false),device)?},
                  if compact{(0,0)}else{history_fit_span(&rs,Some(true),device)?},
@@ -292,7 +302,8 @@ impl Model{
                 let span=device.geometry_rows(rs.iter().map(|r|
                     (std::array::from_fn(|i|r.h.0[i+2]),r.y,r.n,held(r.g))))?;
                 compact_ids.push(device.score_index());
-                device.geometry_summary(span,MISSING,MISSING,[mode(&fit).unwrap().1 as u32,base_hits as u32,base])?;
+                device.geometry_summary(span,MISSING,MISSING,sorted_order(None).as_deref(),
+                    [mode(&fit).unwrap().1 as u32,base_hits as u32,base])?;
                 span
             }else{(0,0)};
             if device_select&&!compact{
@@ -314,7 +325,7 @@ impl Model{
                     let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y)
                         .map(|r|r.n).sum::<u64>();
                     compact_ids.push(device.score_index());
-                    device.geometry_summary(compact_span,f.fit_code(),base,
+                    device.geometry_summary(compact_span,f.fit_code(),base,sorted_order(Some(f)).as_deref(),
                         [(mode(&fit).unwrap().1+gain) as u32,hits as u32,base])?;
                     if gain>0&&hits>best_hits{best=Some(f);best_ordinal=Some(ordinal);best_hits=hits;best_gain=gain;}
                     continue;

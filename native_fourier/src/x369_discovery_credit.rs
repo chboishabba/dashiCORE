@@ -39,9 +39,19 @@ impl DiscoveryPage {
         if count==0{return Err("empty discovery page span");}
         let key=(start,count);
         let old=self.spans.get(&key).copied();
-        let rows=self.rows.len()+if old.is_some(){0}else{count};
+        // Large compact summaries additionally reference a packed
+        // permutation span. Both original source and permutation stay
+        // together and are rebased independently inside the same page.
+        let permutation=if q[2]==13{
+            let a=q[5] as usize;let n=q[6] as usize;
+            let b=a.checked_add(n).filter(|&n|n<=source.len()).ok_or("discovery permutation span")?;
+            if n==0||a<end&&start<b{return Err("overlapping discovery permutation");}
+            Some((a,n))
+        }else{None};
+        let extra=permutation.filter(|k|!self.spans.contains_key(k)).map_or(0,|k|k.1);
+        let rows=self.rows.len()+if old.is_some(){0}else{count}+extra;
         let requests=self.requests.len()+1;
-        let visits=self.visits+count;
+        let visits=self.visits+count+permutation.map_or(0,|k|k.1);
         if rows>caps[0]||requests>caps[1]||visits>caps[2]||
             4*(6*rows+7*requests)>caps[3]{return Ok(false);}
         q[0]=match old{Some(v)=>v,None=>{
@@ -49,6 +59,12 @@ impl DiscoveryPage {
             self.rows.extend_from_slice(&source[start..end]);
             self.spans.insert(key,v);v
         }};
+        if let Some(k)=permutation{
+            q[5]=if let Some(&v)=self.spans.get(&k){v}else{
+                let v=self.rows.len() as u32;self.rows.extend_from_slice(&source[k.0..k.0+k.1]);
+                self.spans.insert(k,v);v
+            };
+        }
         self.requests.push(q);self.visits=visits;Ok(true)
     }
     fn bytes(&self)->usize{4*(6*self.rows.len()+7*self.requests.len())}
@@ -185,8 +201,17 @@ impl<'a> DiscoveryCredit<'a>{
         }))
     }
     pub(super) fn geometry_summary(&mut self,span:(usize,usize),code:u32,base:u32,
-        expected:[u32;3])->Result<(),&'static str>{
-        let got=self.request(span,[11,code,base,MISSING,MISSING],
+        order:Option<&[u32]>,expected:[u32;3])->Result<(),&'static str>{
+        let tail=if let Some(order)=order{
+            if self.record&&order.len()!=span.1{return Err("compact geometry permutation extent");}
+            let perm=self.begin_rows(order.chunks(4).map(|c|{
+                let mut r=[MISSING,MISSING,MISSING,0x20000000,MISSING,1];
+                for (i,&v) in c.iter().enumerate(){r[[0,1,2,4][i]]=v;}
+                r
+            }))?;
+            [13,code,base,perm.0 as u32,perm.1 as u32]
+        }else{[11,code,base,MISSING,MISSING]};
+        let got=self.request(span,tail,
             Signed{gain:expected[0] as u64,loss:expected[1] as u64,disagreements:expected[2] as u64})?;
         if [got.gain as u32,got.loss as u32,got.disagreements as u32]!=expected{
             return Err("compact geometry summary mismatch");
@@ -251,7 +276,7 @@ impl<'a> DiscoveryCredit<'a>{
         ->Result<Signed,&'static str>{
         if self.record{
             if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err(self.extent_refusal("discovery request extent"));}
-            self.visits=self.visits.checked_add(span.1).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
+            self.visits=self.visits.checked_add(span.1+if tail[0]==13{tail[4] as usize}else{0}).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
         }
         if let Some(actual)=self.actual{
@@ -312,7 +337,7 @@ impl<'a> DiscoveryCredit<'a>{
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
-                if q[2]==11{
+                if q[2]==11||q[2]==13{
                     // Independent reference by sparse target/feature counts.
                     // Process the complete span once, below this row loop.
                     continue;
@@ -346,7 +371,7 @@ impl<'a> DiscoveryCredit<'a>{
                 let y=q[4+(a/3u32.pow(q[3])%3) as usize];
                 if y!=MISSING{s.add_weight(r[3],y,r[4],r[5] as u64);}
             }
-            if q[2]==11{
+            if q[2]==11||q[2]==13{
                 let mut fit=Bins::new();let mut val=Bins::new();
                 for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
                     let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
@@ -386,7 +411,7 @@ impl<'a> DiscoveryCredit<'a>{
         let dh=lasts.partition_point(|&end|end<=hi);
         if hi-lo+dh-dl>limit{return Err("resident shard request budget");}
         let visits=self.requests[lo..hi].iter().chain(&self.decision_requests[dl..dh])
-            .map(|q|q[1] as usize).sum::<usize>();
+            .map(|q|q[1] as usize+if q[2]==13{q[6] as usize}else{0}).sum::<usize>();
         if visits>MAX_SHARD_VISITS{return Err("resident shard visit budget");}
         let pages=discovery_pages(&self.rows,&self.requests[lo..hi],[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
         let mut page_count=pages.len();let mut bytes=pages.iter().map(|p|p.bytes()).sum::<usize>();
