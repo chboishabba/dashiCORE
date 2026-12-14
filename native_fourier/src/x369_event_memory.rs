@@ -788,6 +788,32 @@ mod weld_device;
 mod tests{
     use super::*;
     #[test]
+    fn x369_integrated_recursive_two_event_relation(){
+        // Two different evicted tokens, identical last eight inputs.
+        // The joint target needs two independent event coordinates.
+        let mut s=Source{vocab:81,rows:Vec::new()};
+        for g in 0..20{for a in 0..3{for z in 0..3{for _ in 0..4{
+            let mut row=vec![3*a,3*z+1];row.extend([70,71,72,73,74,75,76,77]);
+            row.push(10+3*a+z);s.rows.push((g,row));
+        }}}}
+        let b=Budget{cells:1_000_000,work:100_000_000,scope:24};
+        let m=EventModel::learn_weld(&s,b).unwrap();
+        assert!(m.deep.contains_key(&(76,77)));
+        assert!(m.deep_audit.accepted>0);
+        for a in 0..3{for z in 0..3{
+            let mut live=EventSession::new(&m).unwrap();let mut state=EventState::empty();let mut y=0;
+            for x in [27+3*a,28+3*z,70,71,72,73,74,75,76,77]{
+                state.advance(x);y=live.step(x).unwrap();live.verify(state).unwrap();
+            }
+            assert_eq!(y,10+3*a+z);
+            assert_eq!(m.reference(state),y);
+            let h=live.decode(&live.state).unwrap();
+            assert!(crate::x369::DevicePorts::lower(NATIVE_WIDTH,&[live.port(h).unwrap()]).is_ok());
+        }}
+        let id="c".repeat(64);let raw=m.snapshot(&id).unwrap();
+        assert_eq!(EventModel::restore(&raw,&id,b).unwrap().snapshot(&id).unwrap(),raw);
+    }
+    #[test]
     fn x369_weld_intervention_partition_exact(){
         for suffix in 0..4{for event in 0..4{for fusion in 0..4{for y in 0..4{
             let weld=if event!=suffix{event}else{fusion};

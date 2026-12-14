@@ -38,6 +38,7 @@ def main():
               ROOT/"scripts/check_x369_parallel_reference.py",
               ROOT/"scripts/check_x369_consumer_projection_reference.py",
               ROOT/"scripts/check_x369_credit_batch.py",
+              ROOT/"scripts/check_x369_integrated_reference.py",
               ROOT/"scripts/check_x369_generation_packet.py",
               ROOT/"scripts/check_x369_block_section.py",
               ROOT/"scripts/check_x369_ranked_block_reference.py",
@@ -99,6 +100,7 @@ def main():
     step("consumer-projection-reference",[sys.executable,ROOT/"scripts/check_x369_consumer_projection_reference.py"])
     binary=out/"rust"/"release"/"x369_corpus"
     step("native-corpus-functional",[sys.executable,ROOT/"scripts/check_x369_corpus_native.py",binary])
+    step("integrated-reference",[sys.executable,ROOT/"scripts/check_x369_integrated_reference.py"])
     step("credit-batch-functional",[sys.executable,ROOT/"scripts/check_x369_credit_batch.py",binary,out/"generation-control"])
     step("generation-packet-functional",[sys.executable,ROOT/"scripts/check_x369_generation_packet.py",out/"generation-control"])
     step("ranked-block-reference",[sys.executable,ROOT/"scripts/check_x369_ranked_block_reference.py"])
