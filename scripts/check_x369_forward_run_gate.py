@@ -41,6 +41,7 @@ def main():
               ROOT/"scripts/check_x369_integrated_reference.py",
               ROOT/"scripts/check_x369_weighted_discovery_reference.py",
               ROOT/"scripts/check_x369_local_fibre_reference.py",
+              ROOT/"scripts/check_x369_event_locality_reference.py",
               ROOT/"scripts/check_x369_generation_packet.py",
               ROOT/"scripts/check_x369_block_section.py",
               ROOT/"scripts/check_x369_ranked_block_reference.py",
@@ -106,6 +107,7 @@ def main():
     step("integrated-reference",[sys.executable,ROOT/"scripts/check_x369_integrated_reference.py"])
     step("weighted-discovery-reference",[sys.executable,ROOT/"scripts/check_x369_weighted_discovery_reference.py"])
     step("local-fibre-reference",[sys.executable,ROOT/"scripts/check_x369_local_fibre_reference.py"])
+    step("event-locality-reference",[sys.executable,ROOT/"scripts/check_x369_event_locality_reference.py"])
     step("credit-batch-functional",[sys.executable,ROOT/"scripts/check_x369_credit_batch.py",binary,out/"generation-control"])
     step("generation-packet-functional",[sys.executable,ROOT/"scripts/check_x369_generation_packet.py",out/"generation-control"])
     step("ranked-block-reference",[sys.executable,ROOT/"scripts/check_x369_ranked_block_reference.py"])
