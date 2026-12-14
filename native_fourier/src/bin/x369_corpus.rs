@@ -1103,7 +1103,7 @@ fn run()->R<()>{
             };
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
-        Some("history-event-quality"|"history-event-confirmed-quality") if args.len()==6=>{
+        Some("history-event-quality"|"history-event-confirmed-quality"|"history-weld-quality") if args.len()==6=>{
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
                 let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
                 if raw.len()>64<<20{return fail("event history bytes");}
@@ -1111,7 +1111,9 @@ fn run()->R<()>{
             };
             let train=load(&args[1])?;let dev=load(&args[2])?;
             let b=budget(&args[3..6])?;
-            let m=if args[0]=="history-event-confirmed-quality"{
+            let m=if args[0]=="history-weld-quality"{
+                dashi_native_fourier::x369_history::EventModel::learn_weld(&train,b)?
+            }else if args[0]=="history-event-confirmed-quality"{
                 dashi_native_fourier::x369_history::EventModel::learn_confirmed(&train,b)?
             }else{dashi_native_fourier::x369_history::EventModel::learn(&train,b)?};
             println!("{}",m.report(&dev)?);Ok(())
@@ -1224,7 +1226,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|history-quality|history-fusion-quality|history-event-quality|history-event-confirmed-quality|history-persist-quality|history-reopen-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|history-quality|history-fusion-quality|history-event-quality|history-event-confirmed-quality|history-weld-quality|history-persist-quality|history-reopen-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}

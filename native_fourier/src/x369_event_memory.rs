@@ -68,6 +68,7 @@ pub struct EventModel{
     model:Model,rules:BTreeMap<Key,Rule>,live:[bool;BANKS],
     gate_tokens:u64,gate_gain:u64,gate_loss:u64,work:usize,
     confirmed:Option<Confirmation>,
+    fusion:Option<BTreeMap<Stratum,Signed>>,
 }
 impl EventModel{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
@@ -108,7 +109,7 @@ impl EventModel{
         drop(base);drop(shadow);drop(obs);
         let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("event refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("event final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None})
     }
     /// Three disjoint training asset roles: fit, discovery, confirmation.
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
@@ -175,7 +176,30 @@ impl EventModel{
         // is still needed for transfer of the signed confirmation.
         let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit)})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None})
+    }
+    /// Weld the two existing independently acquired consumers without
+    /// selecting a new policy on development labels. Full-train model
+    /// identity must be exact, not just equal aggregate accuracy.
+    pub fn learn_weld(s:&Source,b:Budget)->Result<Self,&'static str>{
+        let f=Fusion::learn(s,b)?;
+        let remaining=b.work.checked_sub(f.work).ok_or("weld fusion work budget")?;
+        let mut e=Self::learn_confirmed(s,Budget{work:remaining,..b})?;
+        let id="0".repeat(64);
+        if e.model.snapshot(&id)?!=f.model.snapshot(&id)?{
+            return Err("weld full-train model identity mismatch");
+        }
+        e.work=e.work.checked_add(f.work).ok_or("weld work overflow")?;
+        e.fusion=Some(f.gate);
+        Ok(e)
+    }
+    fn fusion_readout(&self,h:History)->u32{
+        let (suffix,depth,support)=self.model.suffix_evidence(h);
+        self.fusion.as_ref().map_or(suffix,|gate|self.model.fusion_choice(gate,h,suffix,depth,support,self.model.predict(h).0))
+    }
+    fn event_readout(&self,s:EventState)->u32{
+        let base=self.fallback(s.h);
+        self.rules.get(&s.h.key()).map_or(base,|r|select(r.feature,&r.leaves,s,base))
     }
     fn fallback(&self,h:History)->u32{
         if self.confirmed.is_some(){self.model.suffix(h)}else{self.model.predict(h).0}
@@ -188,8 +212,13 @@ impl EventModel{
         (s.h,used.iter().map(|&(bank,digit)|s.digit(bank,digit)).collect())
     }
     fn reference(&self,s:EventState)->u32{
-        let base=self.fallback(s.h);
-        self.rules.get(&s.h.key()).map_or(base,|r|select(r.feature,&r.leaves,s,base))
+        let event=self.event_readout(s);
+        if self.fusion.is_some(){
+            // Preserve every confirmed event intervention. Fusion may
+            // intervene only on the remaining suffix-equal fibre.
+            // This priority is structural, not a learned oracle.
+            if event==self.model.suffix(s.h){self.fusion_readout(s.h)}else{event}
+        }else{event}
     }
     pub fn report(&self,s:&Source)->Result<String,&'static str>{
         if s.vocab as usize!=self.model.pack.len(){return Err("event evaluation vocabulary");}
@@ -197,6 +226,10 @@ impl EventModel{
         let mut signed=Signed::default();let mut relative_suffix=Signed::default();
         let mut old_context_tokens=0u64;let mut old_context_exact=0u64;let mut old_context_geometry=0u64;
         let mut reopen=0usize;
+        let mut event_exact=0u64;let mut fusion_exact=0u64;
+        let mut event_relative=Signed::default();let mut fusion_relative=Signed::default();
+        let mut overlap=0u64;let mut conflicts=0u64;let mut fusion_on_event_idle=0u64;
+        let mut event_relative_suffix=Signed::default();let mut fusion_relative_suffix=Signed::default();
         for (_,row) in &s.rows{
             let mut live=EventSession::new(self)?;let mut r=EventState::empty();
             for (i,p) in row.windows(2).enumerate(){
@@ -210,6 +243,13 @@ impl EventModel{
                 tokens+=1;exact+=(y==p[1]) as u64;geometry+=(g==p[1]) as u64;
                 suffix+=(a==p[1]) as u64;backoff+=(self.model.backoff(r.h)==p[1]) as u64;
                 signed.add(g,y,p[1]);relative_suffix.add(a,y,p[1]);
+                let e=self.event_readout(r);let f=self.fusion_readout(r.h);
+                event_exact+=(e==p[1]) as u64;fusion_exact+=(f==p[1]) as u64;
+                event_relative.add(e,y,p[1]);fusion_relative.add(f,y,p[1]);
+                event_relative_suffix.add(a,e,p[1]);fusion_relative_suffix.add(a,f,p[1]);
+                overlap+=(e!=a&&f!=a) as u64;
+                conflicts+=(e!=a&&f!=a&&e!=f) as u64;
+                fusion_on_event_idle+=(e==a&&f!=a) as u64;
                 if r.bank.iter().any(|&x|x!=MISSING){
                     old_context_tokens+=1;old_context_exact+=(y==p[1]) as u64;old_context_geometry+=(g==p[1]) as u64;
                 }
@@ -218,18 +258,31 @@ impl EventModel{
         if exact+signed.loss!=geometry+signed.gain||exact+relative_suffix.loss!=suffix+relative_suffix.gain{
             return Err("event signed residual identity");
         }
+        if exact+event_relative.loss!=event_exact+event_relative.gain||
+            exact+fusion_relative.loss!=fusion_exact+fusion_relative.gain||
+            event_exact+event_relative_suffix.loss!=suffix+event_relative_suffix.gain||
+            fusion_exact+fusion_relative_suffix.loss!=suffix+fusion_relative_suffix.gain{
+            return Err("weld signed composition identity");
+        }
+        if self.fusion.is_some()&&event_relative.disagreements!=fusion_on_event_idle{
+            return Err("weld nonoverlap intervention identity");
+        }
         let mut samples=Vec::new();let mut cycle32=0usize;let mut cycle128=0usize;
         let mut unique32=0usize;let mut unique128=0usize;let mut repeat8=0usize;let mut baseline_repeat128=0usize;
         let mut baseline_repeat8=0usize;let mut baseline_unique128=0usize;
         let used=self.rules.values().map(|r|(r.feature.bank,r.feature.digit)).collect::<BTreeSet<_>>();
         let mut physical_repeat128=0usize;
         let mut suffix_repeat128=0usize;let mut suffix_unique128=0usize;let mut suffix_repeat8=0usize;
+        let mut event_repeat128=0usize;let mut event_unique128=0usize;let mut event_repeat8=0usize;
+        let mut fusion_repeat128=0usize;let mut fusion_unique128=0usize;let mut fusion_repeat8=0usize;
         for (_,row) in s.rows.iter().take(64){
             let mut live=EventSession::new(self)?;let mut r=EventState::empty();
             let n=row.len().saturating_sub(1).min(4);let prompt=&row[..n];
             let mut y=0;for &x in prompt{r.advance(x);y=live.step(x)?;live.verify(r)?;}
             let mut base=r.h;let mut base_seen=BTreeSet::new();let mut base_repeat=false;let mut base_out=Vec::new();
             let mut suffix_state=r.h;let mut suffix_seen=BTreeSet::new();let mut suffix_repeat=false;let mut suffix_out=Vec::new();
+            let mut event_state=r;let mut event_seen=BTreeSet::new();let mut event_repeat=false;let mut event_out=Vec::new();
+            let mut fusion_state=r.h;let mut fusion_seen=BTreeSet::new();let mut fusion_repeat=false;let mut fusion_out=Vec::new();
             let mut seen=BTreeSet::new();let mut physical=BTreeSet::new();let mut windows=BTreeSet::new();
             let mut repeat=false;let mut physical_repeat=false;let mut early=false;let mut out=Vec::new();
             for i in 0..128{
@@ -237,6 +290,10 @@ impl EventModel{
                 let base_y=self.model.predict(base).0;base_out.push(base_y);base.advance(base_y);
                 if !suffix_seen.insert(suffix_state){suffix_repeat=true;}
                 let suffix_y=self.model.suffix(suffix_state);suffix_out.push(suffix_y);suffix_state.advance(suffix_y);
+                if !event_seen.insert(self.cycle_key(event_state,&used)){event_repeat=true;}
+                let event_y=self.event_readout(event_state);event_out.push(event_y);event_state.advance(event_y);
+                if !fusion_seen.insert(fusion_state){fusion_repeat=true;}
+                let fusion_y=self.fusion_readout(fusion_state);fusion_out.push(fusion_y);fusion_state.advance(fusion_y);
                 if !physical.insert(live.state.as_words().to_vec()){physical_repeat=true;}
                 // The quotient itself is closed under advance, since
                 // every retained event digit either persists or is
@@ -257,15 +314,27 @@ impl EventModel{
             suffix_repeat128+=suffix_repeat as usize;
             suffix_unique128+=suffix_out.iter().copied().collect::<BTreeSet<_>>().len();
             let mut sw=BTreeSet::new();suffix_repeat8+=suffix_out.windows(8).any(|w|!sw.insert(w.to_vec())) as usize;
+            event_repeat128+=event_repeat as usize;fusion_repeat128+=fusion_repeat as usize;
+            event_unique128+=event_out.iter().copied().collect::<BTreeSet<_>>().len();
+            fusion_unique128+=fusion_out.iter().copied().collect::<BTreeSet<_>>().len();
+            let mut ew=BTreeSet::new();event_repeat8+=event_out.windows(8).any(|w|!ew.insert(w.to_vec())) as usize;
+            let mut fw=BTreeSet::new();fusion_repeat8+=fusion_out.windows(8).any(|w|!fw.insert(w.to_vec())) as usize;
             cycle32+=early as usize;cycle128+=repeat as usize;physical_repeat128+=physical_repeat as usize;
             unique32+=out[..32].iter().copied().collect::<BTreeSet<_>>().len();
             unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],early));}
         }
-        let extra=if let Some(a)=&self.confirmed{
+        let mut extra=if let Some(a)=&self.confirmed{
             format!(",\"confirmation_asset_counts\":{:?},\"confirmation_tokens\":{},\"discovered_fibres\":{},\"proposed_leaves\":{},\"confirmed_leaves\":{},\"confirmation_gain\":{},\"confirmation_loss\":{}",a.asset_counts,a.tokens,a.discovered_fibres,a.proposed_leaves,a.accepted_leaves,a.gain,a.loss)
         }else{String::new()};
-        let schema=if self.confirmed.is_some(){"x369.history-event-confirmed-quality.v1"}else{"x369.history-event-quality.v1"};
+        if self.fusion.is_some(){
+            use std::fmt::Write;
+            write!(&mut extra,",\"confirmed_event_exact\":{},\"fusion_exact\":{},\"weld_vs_event_gain\":{},\"weld_vs_event_loss\":{},\"weld_vs_fusion_gain\":{},\"weld_vs_fusion_loss\":{},\"intervention_overlap\":{},\"intervention_conflicts\":{},\"fusion_on_event_idle\":{},\"event_repeated_state_prompts_128\":{},\"event_repeated_output_8gram_prompts_128\":{},\"event_unique_token_sum_128\":{},\"fusion_repeated_state_prompts_128\":{},\"fusion_repeated_output_8gram_prompts_128\":{},\"fusion_unique_token_sum_128\":{}",
+                event_exact,fusion_exact,event_relative.gain,event_relative.loss,fusion_relative.gain,fusion_relative.loss,
+                overlap,conflicts,fusion_on_event_idle,event_repeat128,event_repeat8,event_unique128,
+                fusion_repeat128,fusion_repeat8,fusion_unique128).unwrap();
+        }
+        let schema=if self.fusion.is_some(){"x369.history-weld-quality.v1"}else if self.confirmed.is_some(){"x369.history-event-confirmed-quality.v1"}else{"x369.history-event-quality.v1"};
         Ok(format!("{{\"schema\":\"{}\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"consumer_event_digits\":{},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"physical_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"baseline_repeated_output_8gram_prompts_128\":{},\"baseline_unique_token_sum_128\":{},\"suffix_repeated_state_prompts_128\":{},\"suffix_repeated_output_8gram_prompts_128\":{},\"suffix_unique_token_sum_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]{}}}",
             schema,tokens,exact,geometry,suffix,backoff,signed.gain,signed.loss,relative_suffix.gain,relative_suffix.loss,
             old_context_tokens,old_context_exact,old_context_geometry,self.rules.len(),self.live,used.len(),
@@ -341,6 +410,19 @@ impl<'a> EventSession<'a>{
         if self.model.confirmed.is_some(){
             f.output=push(&mut f.gates,Gate::Literal(self.native.token_field(self.model.fallback(h))?));
         }
+        // The event branches must retain their original exact suffix
+        // fallback when deciding whether an intervention exists.
+        let suffix_output=f.output;
+        if self.model.fusion.is_some(){
+            // Geometry is already the original packed native F
+            // program; suffix is a legal literal. Use that program
+            // output for fusion rather than substitute its address.
+            let geometry=self.native.program(h)?;
+            if self.model.fusion_readout(h)!=self.model.fallback(h){
+                // Same program prefix as f, before suffix literal.
+                f.output=geometry.output;
+            }else{f.output=suffix_output;}
+        }
         if let Some(rule)=self.model.rules.get(&h.key()){
             // Inline the actual T program into F with input order
             // swapped: the selected memory is the post-input memory.
@@ -365,7 +447,13 @@ impl<'a> EventSession<'a>{
             let present=push(&mut f.gates,Gate::Gather{source:updated,map:vec![at+self.native.d;NATIVE_WIDTH]});
             let base=f.output;let mut l=[base;3];
             for (i,y) in rule.leaves.iter().enumerate(){
-                if let Some(y)=y{l[i]=push(&mut f.gates,Gate::Literal(self.native.token_field(*y)?));}
+                if let Some(y)=y{
+                    // A confirmed leaf equal to the suffix is not an
+                    // override, so it leaves the fusion branch live.
+                    if self.model.fusion.is_none()||*y!=self.model.fallback(h){
+                        l[i]=push(&mut f.gates,Gate::Literal(self.native.token_field(*y)?));
+                    }
+                }
             }
             let out=choose(&mut f.gates,digit,l[0],l[1],l[2]);
             f.output=choose(&mut f.gates,present,base,base,out);

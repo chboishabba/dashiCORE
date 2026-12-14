@@ -298,10 +298,18 @@ impl Model{
         (depth,support_bucket(support),family,support_bucket(leaf))
     }
 }
+impl Model{
+    fn fusion_choice(&self,gate:&BTreeMap<Stratum,Signed>,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
+        if suffix!=geometry&&gate.get(&self.stratum(h,depth,support)).map_or(false,|v|v.admits()){
+            geometry
+        }else{suffix}
+    }
+}
 pub struct Fusion{
     model:Model,gate:BTreeMap<Stratum,Signed>,
     gate_groups:usize,shadow_groups:usize,gate_tokens:u64,
     gate_geometry_gain:u64,gate_geometry_loss:u64,gate_suffix_exact:u64,gate_fused_exact:u64,
+    work:usize,
 }
 impl Fusion{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
@@ -332,13 +340,12 @@ impl Fusion{
         // development, not the selection score, assesses transfer.
         let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
         let model=Model::learn(s,Budget{work:remaining,..b})?;
+        let work=spent.checked_add(model.work).ok_or("fusion final work")?;
         Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
-            gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact})
+            gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact,work})
     }
     fn choose(&self,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
-        if suffix!=geometry&&self.gate.get(&self.model.stratum(h,depth,support)).map_or(false,|v|v.admits()){
-            geometry
-        }else{suffix}
+        self.model.fusion_choice(&self.gate,h,suffix,depth,support,geometry)
     }
     pub fn predict(&self,h:History)->Result<u32,&'static str>{
         let (suffix,depth,support)=self.model.suffix_evidence(h);
