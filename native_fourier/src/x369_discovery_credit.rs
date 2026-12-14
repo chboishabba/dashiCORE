@@ -171,6 +171,34 @@ impl<'a> DiscoveryCredit<'a>{
         }
         Ok(expected)
     }
+    // Original weighted observations, with a validation-role bit in the
+    // unused packed-address word. No histogram counts or feature winners.
+    pub(super) fn geometry_rows(&mut self,rows:impl Iterator<Item=([u32;6],u32,u64,bool)>)
+        ->Result<(usize,usize),&'static str>{
+        self.begin_rows(rows.map(|(addresses,y,n,val)|{
+            let mut raw=0u128;
+            for (i,x) in addresses.into_iter().enumerate(){
+                raw|=((if x==MISSING{65536}else{x}) as u128)<<(17*i);
+            }
+            [raw as u32,(raw>>32) as u32,(raw>>64) as u32,
+                ((raw>>96) as u32)|0x80000080|((val as u32)<<6),y,n as u32]
+        }))
+    }
+    pub(super) fn geometry_summary(&mut self,span:(usize,usize),code:u32,base:u32,
+        expected:[u32;3])->Result<(),&'static str>{
+        let got=self.request(span,[11,code,base,MISSING,MISSING],
+            Signed{gain:expected[0] as u64,loss:expected[1] as u64,disagreements:expected[2] as u64})?;
+        if [got.gain as u32,got.loss as u32,got.disagreements as u32]!=expected{
+            return Err("compact geometry summary mismatch");
+        }
+        Ok(())
+    }
+    pub(super) fn compact_geometry_winner(&mut self,ids:&[usize],winner:Option<usize>,hits:u64,gain:u64)
+        ->Result<Option<usize>,&'static str>{
+        let expected=[winner.map_or(0,|i|i as u32+1),hits as u32,gain as u32];
+        let actual=self.decision(12,ids,expected)?;
+        Ok(actual[0].checked_sub(1).map(|i|i as usize))
+    }
     pub(super) fn geometry_winner(&mut self,rows:&[[u32;6]],winner:Option<usize>,hits:u64,gain:u64)
         ->Result<Option<usize>,&'static str>{
         let expected=[winner.map_or(0,|i|i as u32+1),hits as u32,gain as u32];
@@ -284,6 +312,11 @@ impl<'a> DiscoveryCredit<'a>{
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                if q[2]==11{
+                    // Independent reference by sparse target/feature counts.
+                    // Process the complete span once, below this row loop.
+                    continue;
+                }
                 if q[2]==7{
                     if r[3]==0x40000001{
                         s.gain+=r[0] as u64;s.loss+=r[1] as u64;s.disagreements+=r[2] as u64;
@@ -312,6 +345,24 @@ impl<'a> DiscoveryCredit<'a>{
                 if a==MISSING{continue;}
                 let y=q[4+(a/3u32.pow(q[3])%3) as usize];
                 if y!=MISSING{s.add_weight(r[3],y,r[4],r[5] as u64);}
+            }
+            if q[2]==11{
+                let mut fit=Bins::new();let mut val=Bins::new();
+                for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                    let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
+                    let addr=|i:u32|((raw>>(17*i))&0x1ffff) as u32;
+                    let digit=|x:u32,j:u32|if x==65536{3}else{x/3u32.pow(j)%3};
+                    let code=q[3];let a=(code>>2)&15;let b=(code>>6)&15;
+                    let k=if code==MISSING{0}else{match code&3{
+                        0=>{let x=addr(a);if x==65536{MISSING}else{x}},
+                        1=>digit(addr(a),b),2=>digit(addr(0),a)+4*digit(addr(1),b),_=>unreachable!(),
+                    }};
+                    add_weight((if r[3]&64!=0{&mut val}else{&mut fit}).entry(k).or_default(),r[4],r[5] as u64);
+                }
+                let base=if q[3]==MISSING{mode(&fit[&0]).unwrap().0}else{q[4]};
+                s.gain=fit.values().map(|c|mode(c).unwrap().1).sum();
+                s.loss=val.iter().map(|(&k,c)|c.get(&predict_bin(&fit,k,base)).copied().unwrap_or(0)).sum();
+                s.disagreements=base as u64;
             }
             for x in [s.gain,s.loss,s.disagreements]{out.extend((x as u32).to_le_bytes());}
         }
