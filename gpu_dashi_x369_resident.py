@@ -27,7 +27,7 @@ class ResidentX369(ResidentFourier):
         self.generation=self.weld_generation or (isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1')
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
         self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
-        self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2')
+        self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3')
         self.table=self.credit or self.block or self.repair or self.discovery
         bank,h,steps=(validate_history_discovery_packet if self.discovery else validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_weld_generation_packet if self.weld_generation else validate_generation_packet if self.generation else validate_packet)(packet)
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')

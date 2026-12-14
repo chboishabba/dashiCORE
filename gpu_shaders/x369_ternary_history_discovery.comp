@@ -8,6 +8,23 @@ layout(std430,binding=6) writeonly buffer Scores { uint scores[]; };
 layout(push_constant) uniform Params { uint width; uint words; uint rows; uint k; } p;
 shared uint gain[64];shared uint loss[64];shared uint disagreements[64];
 const uint NIL=0xffffffffu;
+uint address(uint j,uint i){
+ uint pos=17u*i,word=pos/32u,offset=pos%32u;
+ uint v=x[j+word]>>offset;
+ if(offset>15u)v|=x[j+word+1u]<<(32u-offset);
+ return v&0x1ffffu;
+}
+uint trit(uint v,uint d){
+ if(v==65536u)return 3u;
+ for(uint i=0u;i<d;i++)v/=3u;
+ return v%3u;
+}
+uint raw_key(uint j,uint code){
+ uint kind=code&3u,a=(code>>2u)&15u,b=(code>>6u)&15u;
+ if(kind==0u){uint v=address(j,a);return v==65536u?NIL:v;}
+ if(kind==1u)return trit(address(j,a),b);
+ return trit(address(j,0u),a)+4u*trit(address(j,1u),b);
+}
 void main(){
  uint q=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
  if(q>=p.width||p.words!=3u||p.k!=p.width)return;
@@ -16,6 +33,10 @@ void main(){
  uint g=0u,l=0u,n=0u;
  for(uint i=lane;i<count;i+=64u){
   uint j=6u*(start+i),target=x[j+4u],weight=x[j+5u];
+  if(bank==4u){
+   if(raw_key(j,digit)==x[at+4u]){n+=weight;g+=target==x[at+5u]?weight:0u;}
+   continue;
+  }
   if(bank==3u){
    if(x[j]==digit){n+=weight;g+=target==x[at+4u]?weight:0u;}
    continue;

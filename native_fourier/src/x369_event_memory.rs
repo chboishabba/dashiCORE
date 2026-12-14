@@ -243,11 +243,12 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
         if fit.iter().map(|r|r.n).sum::<u64>()<16||discover.iter().map(|(r,_)|r.n).sum::<u64>()<8||verify.iter().map(|(r,_)|r.n).sum::<u64>()<8||
             fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
         let span=device.begin(discover.iter().map(|&(r,suffix)|(r,root[i as usize].unwrap_or(suffix))))?;
+        let fit_span=event_fit_span(&fit,device)?;
         let mut best=None;let mut best_net=0i64;
         for bank in 0..BANKS{for digit in 0..d{
             let z=ReadFeature{bank,digit};
             if z==f{continue;}
-            let l=leaves(&fitted_event_table(&fit,z,device)?);
+            let l=leaves(&fitted_event_table(&fit,z,fit_span,device)?);
             let mut signed=Signed::default();
             for &(r,suffix) in &discover{
                 let parent=root[i as usize].unwrap_or(suffix);
@@ -283,12 +284,13 @@ fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
     }
     out
 }
-fn fitted_event_table(rows:&[&EventObs],f:ReadFeature,device:&mut DiscoveryCredit<'_>)->Result<[Counts;3],&'static str>{
+fn event_fit_span(rows:&[&EventObs],device:&mut DiscoveryCredit<'_>)->Result<(usize,usize),&'static str>{
+    device.begin_fit(rows.iter().map(|r|([r.state.bank[0],r.state.bank[1],r.state.bank[2],MISSING,MISSING,MISSING],r.y,r.n)))
+}
+fn fitted_event_table(rows:&[&EventObs],f:ReadFeature,span:(usize,usize),device:&mut DiscoveryCredit<'_>)->Result<[Counts;3],&'static str>{
     let expected=table(rows,f,false);
     let bins=expected.into_iter().enumerate().filter(|(_,c)|!c.is_empty()).map(|(k,c)|(k as u32,c)).collect();
-    let mut got=device.histogram(rows.iter().filter_map(|r|{
-        let k=r.state.digit(f.bank,f.digit);(k<3).then_some((k,r.y,r.n))
-    }),bins)?;
+    let mut got=device.raw_histogram(span,1|((f.bank as u32)<<2)|((f.digit as u32)<<6),bins)?;
     Ok(std::array::from_fn(|i|got.remove(&(i as u32)).unwrap_or_default()))
 }
 fn leaves(c:&[Counts;3])->[Option<u32>;3]{
@@ -494,9 +496,10 @@ impl EventModel{
             let before=FibreAudit::totals(gate_tokens,gate_gain,gate_loss,&audit,&deep_audit);
             gate_tokens+=discovery.iter().map(|(r,_)|r.n).sum::<u64>();audit.tokens+=confirm.iter().map(|(r,_)|r.n).sum::<u64>();
             let span=device.begin(discovery.iter().copied())?;
+            let fit_span=event_fit_span(&fit,device)?;
             let mut best=None;let mut best_net=0i64;
             for bank in 0..BANKS{for digit in 0..d{
-                let f=ReadFeature{bank,digit};let l=leaves(&fitted_event_table(&fit,f,device)?);
+                let f=ReadFeature{bank,digit};let l=leaves(&fitted_event_table(&fit,f,fit_span,device)?);
                 let mut signed=Signed::default();
                 for &(r,y0) in &discovery{signed.add_weight(y0,select(f,&l,r.state,y0),r.y,r.n);}
                 let signed=device.score(span,f,&l,signed)?;

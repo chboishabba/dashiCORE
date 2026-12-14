@@ -40,6 +40,32 @@ impl<'a> DiscoveryCredit<'a>{
         }
         Ok(expected)
     }
+    // Six original u17 addresses (65536 is missing) occupy 102 bits.
+    // The fourth word's high bit distinguishes raw fitting rows from
+    // signed observations and v2 projected rows.
+    pub(super) fn begin_fit(&mut self,rows:impl Iterator<Item=([u32;6],u32,u64)>)
+        ->Result<(usize,usize),&'static str>{
+        self.begin_rows(rows.map(|(addresses,y,n)|{
+            let mut raw=0u128;
+            for (i,x) in addresses.into_iter().enumerate(){
+                raw|=((if x==MISSING{65536}else{x}) as u128)<<(17*i);
+            }
+            [raw as u32,(raw>>32) as u32,(raw>>64) as u32,((raw>>96) as u32)|0x80000000,y,n as u32]
+        }))
+    }
+    pub(super) fn raw_histogram(&mut self,span:(usize,usize),code:u32,expected:Bins)
+        ->Result<Bins,&'static str>{
+        if !self.active()||expected.is_empty(){return Ok(expected);}
+        let mut result=Bins::new();
+        for (&k,counts) in &expected{
+            let mass=counts.values().sum::<u64>();
+            for (&y,&n) in counts{
+                let v=self.request(span,[4,code,k,y,MISSING],Signed{gain:n,loss:0,disagreements:mass})?;
+                result.entry(k).or_default().insert(y,v.gain);
+            }
+        }
+        Ok(result)
+    }
     // One request per occupied (feature address,target) cell.
     // Input rows contain projected ORIGINAL observations, never counts
     // precomputed by the oracle. Output = target count, zero, bin mass.
@@ -63,6 +89,20 @@ impl<'a> DiscoveryCredit<'a>{
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                if q[2]==4{
+                    let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
+                    let addr=|i:u32|((raw>>(17*i))&0x1ffff) as u32;
+                    let digit=|x:u32,j:u32|if x==65536{3}else{x/3u32.pow(j)%3};
+                    let a=(q[3]>>2)&15;let b=(q[3]>>6)&15;
+                    let key=match q[3]&3{
+                        0=>{let v=addr(a);if v==65536{MISSING}else{v}},
+                        1=>digit(addr(a),b),
+                        2=>digit(addr(0),a)+4*digit(addr(1),b),
+                        _=>unreachable!(),
+                    };
+                    if key==q[4]{s.disagreements+=r[5] as u64;if r[4]==q[5]{s.gain+=r[5] as u64;}}
+                    continue;
+                }
                 if q[2]==3{
                     if r[0]==q[3]{s.disagreements+=r[5] as u64;if r[4]==q[4]{s.gain+=r[5] as u64;}}
                     continue;
@@ -84,6 +124,6 @@ impl<'a> DiscoveryCredit<'a>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
         if 4*(6*self.rows.len()+7*self.requests.len())>24<<20{return Err("device learning payload bytes");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
-        Ok(format!("{{\"schema\":\"x369.history-discovery.v2\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests))
+        Ok(format!("{{\"schema\":\"x369.history-discovery.v3\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests))
     }
 }

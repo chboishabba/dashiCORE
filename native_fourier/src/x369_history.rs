@@ -95,6 +95,13 @@ fn packed(mut x:u32,d:usize)->u32{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Feature{Token(usize),Digit(usize,usize),Pair(usize,usize)}
 impl Feature{
+    fn fit_code(self)->u32{
+        match self{
+            Self::Token(lag)=>((lag-2) as u32)<<2,
+            Self::Digit(lag,i)=>1|(((lag-2) as u32)<<2)|((i as u32)<<6),
+            Self::Pair(i,j)=>2|((i as u32)<<2)|((j as u32)<<6),
+        }
+    }
     fn value(self,h:History,pack:&[u32])->u32{
         let digit=|lag:usize,i:usize|if h.0[lag]==MISSING{3}else{(pack[h.0[lag] as usize]>>(2*i))&3};
         match self{
@@ -113,12 +120,17 @@ fn bins(rows:&[&Obs],feature:Feature,pack:&[u32],fit_only:bool)->Bins{
     for r in rows{if !fit_only||!held(r.g){add_weight(b.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}}
     b
 }
-fn device_bins(rows:&[&Obs],feature:Feature,pack:&[u32],role:Option<bool>,
+fn history_fit_span(rows:&[&Obs],role:Option<bool>,device:&mut DiscoveryCredit<'_>)
+    ->Result<(usize,usize),&'static str>{
+    device.begin_fit(rows.iter().copied().filter(|r|role.map_or(true,|v|held(r.g)==v))
+        .map(|r|(std::array::from_fn(|i|r.h.0[i+2]),r.y,r.n)))
+}
+fn device_bins(rows:&[&Obs],feature:Feature,pack:&[u32],role:Option<bool>,span:(usize,usize),
     device:&mut DiscoveryCredit<'_>)->Result<Bins,&'static str>{
     let selected=||rows.iter().copied().filter(|r|role.map_or(true,|v|held(r.g)==v));
     let mut expected=Bins::new();
     for r in selected(){add_weight(expected.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}
-    device.histogram(selected().map(|r|(feature.value(r.h,pack),r.y,r.n)),expected)
+    device.raw_histogram(span,feature.fit_code(),expected)
 }
 fn predict_bin(b:&Bins,k:u32,base:u32)->u32{
     b.get(&k).filter(|c|c.values().sum::<u64>()>=2).and_then(mode).map_or(base,|v|v.0)
@@ -254,12 +266,15 @@ impl Model{
                 Some(old)=>old.refined.get(&key).map(|r|std::slice::from_ref(&r.feature)).unwrap_or(&[]),
                 None=>features.as_slice(),
             };
+            let (fit_span,val_span,all_span)=if cached.is_none()&&device.active(){
+                (history_fit_span(&rs,Some(false),device)?,history_fit_span(&rs,Some(true),device)?,history_fit_span(&rs,None,device)?)
+            }else{((0,0),(0,0),(0,0))};
             for &f in candidates{
-                let child=if cached.is_some(){bins(&rs,f,&m.pack,true)}else{device_bins(&rs,f,&m.pack,Some(false),device)?};
+                let child=if cached.is_some(){bins(&rs,f,&m.pack,true)}else{device_bins(&rs,f,&m.pack,Some(false),fit_span,device)?};
                 let gain=split_gain(&child,&fit)?;
                 if gain==0{continue;}
                 let hits=if cached.is_none()&&device.active(){
-                    let validation=device_bins(&rs,f,&m.pack,Some(true),device)?;
+                    let validation=device_bins(&rs,f,&m.pack,Some(true),val_span,device)?;
                     validation.iter().map(|(&k,c)|c.get(&predict_bin(&child,k,base)).copied().unwrap_or(0)).sum()
                 }else{rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y).map(|r|r.n).sum::<u64>()};
                 if hits>best_hits{best=Some(f);best_hits=hits;best_gain=gain;}
@@ -269,7 +284,7 @@ impl Model{
             }
             m.validation_tokens+=val;m.validation_base+=base_hits;m.validation_selected+=best_hits;
             if let Some(f)=best{
-                let child=if cached.is_some(){bins(&rs,f,&m.pack,false)}else{device_bins(&rs,f,&m.pack,None,device)?};
+                let child=if cached.is_some(){bins(&rs,f,&m.pack,false)}else{device_bins(&rs,f,&m.pack,None,all_span,device)?};
                 split_gain(&child,&all)?;
                 if let Some(old)=cached{
                     if old.refined.get(&key).map(|r|&r.bins)!=Some(&child){
