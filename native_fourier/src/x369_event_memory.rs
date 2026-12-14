@@ -846,6 +846,33 @@ mod weld_device;
 mod tests{
     use super::*;
     #[test]
+    fn x369_local_continuation_preserves_untouched_selected_fibre(){
+        // Distinct original local fibres in a common lexical chart.
+        // The old model must contain an actual selected refinement.
+        let mut old=Source{vocab:81,rows:Vec::new()};
+        for g in 0..20{for a in 0..3{for _ in 0..16{
+            old.rows.push((g,vec![3*a,60,61,10+a]));
+        }}}
+        let mut delta=Source{vocab:81,rows:Vec::new()};
+        for g in 20..40{for a in 0..3{for _ in 0..16{
+            delta.rows.push((g,vec![30+3*a,70,71,40+a]));
+        }}}
+        let b=Budget{cells:1_000_000,work:100_000_000,scope:24};
+        let prior=EventCredit::from_source(&old).unwrap().learn(b).unwrap();
+        assert!(prior.model.refined.contains_key(&(60,61)));
+        let id="d".repeat(64);
+        let prior=EventModel::restore(&prior.snapshot(&id).unwrap(),&id,b).unwrap();
+        let mut credit=EventCredit::from_source(&old).unwrap();
+        let (m,affected,reused)=credit.extend_local(EventCredit::from_source(&delta).unwrap(),&prior,b).unwrap();
+        assert!(affected>0&&reused>0);
+        assert!(m.model.refined.contains_key(&(60,61)));
+        let full=extend_source(&old,&delta).unwrap();
+        let exact=EventCredit::from_source(&full).unwrap().learn(b).unwrap();
+        assert_eq!(m.snapshot(&id).unwrap(),exact.snapshot(&id).unwrap());
+        assert_eq!(credit.snapshot(&id).unwrap(),EventCredit::from_source(&full).unwrap().snapshot(&id).unwrap());
+        assert_eq!(m.report(&full).unwrap(),exact.report(&full).unwrap());
+    }
+    #[test]
     fn x369_integrated_recursive_two_event_relation(){
         // Two different evicted tokens, identical last eight inputs.
         // The joint target needs two independent event coordinates.
