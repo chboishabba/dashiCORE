@@ -7,7 +7,7 @@ use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
-use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
+use std::{fs,io::{BufRead,Read,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ARCH:&str="radix-local-v1";
@@ -315,6 +315,48 @@ fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
         start,end,h.windows,h.transitions,n);
     Ok(())
 }
+// Host-only session: reuse the exact parsed source and original range
+// owners. No GPU, new objective, or change to terminal checkpoint replay.
+// Parent binds source bytes before/after and each cumulative artifact.
+fn batch_session(c:&ParallelCorpus,root:&Path,start:usize,cap:usize,previous:&str)->R<()>{
+    if !c.transported||start>=cap||cap>c.rows.len()||!root.is_dir()||
+        (start==0)!=(previous=="-"){return fail("credit session scope");}
+    let mut cursor=start;
+    let mut prior=previous.to_owned();
+    let mut pending=None;
+    let stdin=std::io::stdin();
+    let mut input=stdin.lock();
+    println!("{{\"schema\":\"x369.credit-session.v1\",\"start\":{},\"cap\":{}}}",start,cap);
+    std::io::stdout().flush()?;
+    loop{
+        let mut line=String::new();
+        // Bound input even on an unterminated command.
+        let n=(&mut input).take(65).read_line(&mut line)?;
+        if n==0||n>64||!line.ends_with('\n'){return fail("credit session command extent");}
+        match line.trim_end_matches('\n'){
+            "plan" if pending.is_none()&&cursor<cap=>{
+                let end=(cursor+256).min(cap);
+                println!("{}",batch_range(c,cursor,end)?.json());
+                pending=Some(end);
+            },
+            "merge" if pending.is_some()=>{
+                let end=pending.ok_or("credit session pending range")?;
+                let sub=root.join(format!("{:08}-{:08}",cursor,end));
+                let merged=sub.join("cumulative.u32");
+                batch_merge_range(c,cursor,end,&prior,&sub.join("delta.u32"),&merged)?;
+                prior=merged.to_str().ok_or("credit session path encoding")?.to_owned();
+                cursor=end;pending=None;
+            },
+            "finish" if pending.is_none()=>{
+                println!("{{\"schema\":\"x369.credit-session-finished.v1\",\"cursor\":{}}}",cursor);
+                std::io::stdout().flush()?;
+                return Ok(());
+            },
+            _=>return fail("credit session command/order"),
+        }
+        std::io::stdout().flush()?;
+    }
+}
 fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget)->R<()>{
     let start=std::time::Instant::now();
     let h=batch_prefix(c,windows)?;
@@ -511,6 +553,10 @@ fn run()->R<()>{
             fs::write(dir.join("oracle.json"),oracle)?;
             Ok(())
         },
+        Some("parallel-credit-session") if args.len()==6=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            batch_session(&c,Path::new(&args[2]),args[3].parse()?,args[4].parse()?,&args[5])
+        },
         Some("parallel-credit-range-plan") if args.len()==4=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             println!("{}",batch_range(&c,args[2].parse()?,args[3].parse()?)?.json());Ok(())
@@ -618,7 +664,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-session|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}

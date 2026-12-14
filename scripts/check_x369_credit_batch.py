@@ -104,6 +104,29 @@ def main(binary,artifact_dir):
         rejected=subprocess.run([str(binary),"parallel-credit-merge-range",str(src),"1","2",str(c0),
             str(d1),str(d/"rejected.u32")],capture_output=True,timeout=45)
         assert rejected.returncode!=0 and not (d/"rejected.u32").exists()
+        # A retained source session must emit byte-identical plans and
+        # cumulative tables; its state machine refuses out-of-order work.
+        ranges=d/"session";ranges.mkdir()
+        sub=ranges/"00000000-00000002";sub.mkdir()
+        (sub/"delta.u32").write_bytes(f.read_bytes())
+        q=subprocess.run([str(binary),"parallel-credit-session",str(src),str(ranges),"0","2","-"],
+            input="plan\nmerge\nfinish\n",capture_output=True,text=True,check=True,timeout=45)
+        ready,packet,merge,finish=q.stdout.splitlines()
+        assert json.loads(ready)==dict(schema="x369.credit-session.v1",start=0,cap=2)
+        direct=subprocess.check_output([str(binary),"parallel-credit-range-plan",str(src),"0","2"],timeout=45)
+        assert (packet+"\n").encode()==direct
+        assert json.loads(merge)["end"]==2 and json.loads(finish)["cursor"]==2
+        assert (sub/"cumulative.u32").read_bytes()==f.read_bytes()
+        # Resume from the same actual first range, not a re-acquired prefix.
+        sub=ranges/"00000001-00000002";sub.mkdir()
+        (sub/"delta.u32").write_bytes(quotient(p1).tobytes())
+        cmd=[str(binary),"parallel-credit-session",str(src),str(ranges),"1","2",str(c0)]
+        q=subprocess.run(cmd,input="plan\nmerge\nfinish\n",capture_output=True,text=True,check=True,timeout=45)
+        assert json.loads(q.stdout.splitlines()[-1])["cursor"]==2
+        assert (sub/"cumulative.u32").read_bytes()==f.read_bytes()
+        for bad in ("merge\n","plan\nplan\n","plan\nfinish\n","x"*65+"\n"):
+            q=subprocess.run(cmd,input=bad,capture_output=True,text=True,timeout=45)
+            assert q.returncode!=0
         cp=d/"batch"/z["checkpoint"]
         call("parallel-generation-plan",src,identity,cp,16,artifact_dir,*limits,0,2)
         shutil.copyfile(src,artifact_dir/"block-source.tokens")
