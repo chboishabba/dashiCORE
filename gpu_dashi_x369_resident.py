@@ -82,12 +82,17 @@ class ResidentX369(ResidentFourier):
             pPoolSizes=[vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,descriptorCount=8*len(steps))]),None),vk.vkDestroyDescriptorPool)
         sets=vk.vkAllocateDescriptorSets(d,vk.VkDescriptorSetAllocateInfo(
             sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,descriptorPool=pool,descriptorSetCount=len(steps),pSetLayouts=[sl]*len(steps)))
-        module=self._own(vk.vkCreateShaderModule(d,vk.VkShaderModuleCreateInfo(
-            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,codeSize=len(code),pCode=code),None),vk.vkDestroyShaderModule)
-        pipeline=self._own(vk.vkCreateComputePipelines(d,vk.VK_NULL_HANDLE,1,[
-            vk.VkComputePipelineCreateInfo(sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            stage=vk.VkPipelineShaderStageCreateInfo(sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=module,pName="main"),layout=layout)],None)[0],vk.vkDestroyPipeline)
+        shader_info=vk.VkShaderModuleCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,codeSize=len(code),pCode=code)
+        module=self._own(vk.vkCreateShaderModule(d,shader_info,None),vk.vkDestroyShaderModule)
+        entry_name=vk.ffi.new("char[]",b"main")
+        stage_info=vk.VkPipelineShaderStageCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=module,pName=entry_name)
+        pipeline_info=vk.VkComputePipelineCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage=stage_info,layout=layout)
+        pipeline=self._own(vk.vkCreateComputePipelines(d,vk.VK_NULL_HANDLE,1,[pipeline_info],None)[0],vk.vkDestroyPipeline)
         cmd=self._command();self._begin(cmd);effects=[]
         def alloc(n):
             if n<=0 or n%4 or n>props.maxStorageBufferRange:raise ValueError("X369 storage range")
