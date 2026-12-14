@@ -125,6 +125,31 @@ impl AuditMetrics{
             self.tokens,self.native,self.majority,self.bigram,self.context,self.repair,self.repaired,self.seen_context,self.invalid)
     }
 }
+// Original context evidence is a sparse relation on token addresses.
+// Its emitted value is a legal original codeword, not a learned float.
+// On the declared reset domain, preserve the base when no improvement
+// is supported. When base refuses, back off through admitted evidence.
+struct ContextReadout{
+    majority:u32,
+    bigram:BTreeMap<u32,u32>,
+    mode:BTreeMap<Context,u32>,
+    repair:BTreeMap<Context,u32>,
+}
+impl ContextReadout{
+    fn from_evidence(global:&Evidence,bi:&BTreeMap<u32,Evidence>,contexts:&BTreeMap<Context,Evidence>)->R<Self>{
+        Ok(Self{majority:global.mode().ok_or("empty training transitions")?.0,
+            bigram:bi.iter().filter_map(|(&k,e)|e.mode().map(|v|(k,v.0))).collect(),
+            mode:contexts.iter().filter_map(|(&k,e)|e.mode().map(|v|(k,v.0))).collect(),
+            repair:contexts.iter().filter_map(|(&k,e)|e.repair().map(|id|(k,id))).collect()})
+    }
+    fn select(&self,key:Context,base:Option<u32>)->(u32,usize){
+        if let Some(&id)=self.repair.get(&key){return (id,0);}
+        if let Some(id)=base{return (id,1);}
+        if let Some(&id)=self.mode.get(&key){return (id,2);}
+        if let Some(&id)=self.bigram.get(&key.1){return (id,3);}
+        (self.majority,4)
+    }
+}
 fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budget)->R<()>{
     if train.vocab!=eval.vocab||bank.windows()==0||bank.windows()>train.rows.len(){
         return fail("audit training prefix identity or vocabulary");
@@ -144,9 +169,9 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
             contexts.entry(key).or_default().add(y,p.token);h=p.next_history;
         }
     }
-    let (majority,_)=global.mode().ok_or("empty training transitions")?;
-    let repair=contexts.iter().filter_map(|(&k,e)|e.repair().map(|id|(k,id)))
-        .collect::<BTreeMap<_,_>>();
+    let candidate=ContextReadout::from_evidence(&global,&bi,&contexts)?;
+    let majority=candidate.majority;
+    let repair=&candidate.repair;
     // Every proposed output must resolve through the original codebook.
     for &id in repair.values(){a.output_codes.encode(id)?;}
     let mut total=AuditMetrics::default();let mut novel=AuditMetrics::default();
@@ -183,6 +208,85 @@ fn audit(train:&Corpus,eval:&Corpus,bank:&CreditBank,a:&TaskArchitecture,b:Budge
     println!("{{\"training_windows\":{},\"training_transitions\":{},\"evaluation_windows\":{},\"exact_prefix_window_overlap\":{},\"repair_contexts\":{},\"prefix_majority_address\":{},\"train\":{},\"evaluation\":{},\"unseen_windows\":{},\"unseen_contexts\":{}}}",
         prefix.len(),global.n,eval.rows.len(),eval_overlap,repair.len(),majority,
         train_metrics.json(),total.json(),novel.json(),unseen_context.json());
+    // New candidate is only evaluated on the one/two-step reset domain.
+    // Longer lexical episodes retain the original audit contract.
+    if prefix.iter().chain(eval.rows.iter()).all(|r|(2..=3).contains(&r.len())){
+        context_quality(&candidate,&m,a,prefix,&eval.rows)?;
+    }
+    Ok(())
+}
+// Compare a train-only contextual consumer on the exact reset domain.
+// The free run uses its last one/two *own* lexical inputs, recomputing
+// the reset history. This is deliberately not a claim of equivalence
+// to the original continuous recurrent generator.
+fn context_quality(c:&ContextReadout,m:&TaskModel,a:&TaskArchitecture,
+                   train:&[Vec<u32>],eval:&[Vec<u32>])->R<()>{
+    let reset=a.reset_history()?;
+    let mut cache=HashMap::<Context,Option<u32>>::new();
+    let mut base=|key:Context|->R<Option<u32>>{
+        if let Some(&p)=cache.get(&key){return Ok(p);}
+        let h=if let Some(prev)=key.0{m.predict(prev,&reset)?.next_history}else{reset.clone()};
+        let p=m.predict(key.1,&h)?.token;
+        cache.insert(key,p);Ok(p)
+    };
+    // Seal all emitted addresses through the original codebook.
+    for id in c.repair.values().chain(c.mode.values()).chain(c.bigram.values()).chain(std::iter::once(&c.majority)){
+        a.output_codes.encode(*id)?;
+    }
+    let mut train_exact=0u64;let mut train_native=0u64;let mut tokens=0u64;
+    let mut exact=0u64;let mut native=0u64;let mut invalid=0u64;let mut used=[0u64;5];
+    let mut unseen=0u64;let mut unseen_exact=0u64;
+    let mut position_tokens=[0u64;2];let mut position_exact=[0u64;2];let mut position_native=[0u64;2];
+    for (learning,rows) in [(true,train),(false,eval)]{
+        for row in rows{
+            for (i,pair) in row.windows(2).enumerate(){
+                let key=(if i==0{None}else{Some(row[i-1])},pair[0]);
+                let p=base(key)?;let (y,how)=c.select(key,p);
+                let hit=(y==pair[1]) as u64;let old=(p==Some(pair[1])) as u64;
+                if learning{train_exact+=hit;train_native+=old;}
+                else{
+                    tokens+=1;exact+=hit;native+=old;invalid+=p.is_none() as u64;used[how]+=1;
+                    position_tokens[i]+=1;position_exact[i]+=hit;position_native[i]+=old;
+                    if !c.mode.contains_key(&key){unseen+=1;unseen_exact+=hit;}
+                }
+            }
+        }
+    }
+    if train_exact<train_native{return fail("context candidate reduced original train exact score");}
+    // Deterministic prompt sample; neither targets nor future inputs
+    // enter feedback. Track cycles explicitly, not just valid length.
+    let mut seeds=BTreeSet::new();
+    let mut sample_rows=Vec::new();
+    let mut native_complete=0usize;let mut candidate_complete=0usize;
+    let mut native_valid=0usize;let mut candidate_unique=0usize;
+    let mut candidate_cycles=0usize;
+    for row in eval{
+        if seeds.len()==64{break;}
+        let seed=row[0];if !seeds.insert(seed){continue;}
+        let mut old=seed;let mut h=reset.clone();let mut native_out=Vec::new();
+        for _ in 0..32{
+            let p=m.predict(old,&h)?;
+            if let Some(y)=p.token{native_out.push(y);old=y;h=p.next_history;}else{break;}
+        }
+        native_valid+=native_out.len();native_complete+=(native_out.len()==32) as usize;
+        let mut key=(None,seed);
+        let mut states=BTreeSet::new();let mut out=Vec::new();let mut cycle=false;
+        for _ in 0..32{
+            if !states.insert(key){cycle=true;}
+            let (y,_)=c.select(key,base(key)?);
+            a.output_codes.encode(y)?;
+            out.push(y);key=(Some(key.1),y);
+        }
+        candidate_complete+=(out.len()==32) as usize;
+        candidate_unique+=out.iter().copied().collect::<BTreeSet<_>>().len();
+        candidate_cycles+=cycle as usize;
+        if sample_rows.len()<8{
+            sample_rows.push(format!("{{\"prompt\":{},\"native\":{:?},\"candidate\":{:?},\"candidate_repeated_state\":{}}}",seed,native_out,out,cycle));
+        }
+    }
+    println!("{{\"schema\":\"x369.context-quality.v1\",\"train_native_exact\":{},\"train_candidate_exact\":{},\"tokens\":{},\"native_exact\":{},\"candidate_exact\":{},\"native_invalid\":{},\"candidate_invalid\":0,\"selection_counts\":{:?},\"position_tokens\":{:?},\"position_native_exact\":{:?},\"position_candidate_exact\":{:?},\"unseen_context_tokens\":{},\"unseen_context_exact\":{},\"prompt_count\":{},\"horizon\":32,\"native_completed\":{},\"native_valid_tokens\":{},\"candidate_completed\":{},\"candidate_unique_token_sum\":{},\"candidate_repeated_state_prompts\":{},\"samples\":[{}]}}",
+        train_native,train_exact,tokens,native,exact,invalid,used,position_tokens,position_native,position_exact,
+        unseen,unseen_exact,seeds.len(),native_complete,native_valid,candidate_complete,candidate_unique,candidate_cycles,sample_rows.join(","));
     Ok(())
 }
 // Explicit independently admitted context stream. Source references,
@@ -306,6 +410,38 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
         baseline+=row.iter().filter(|s|s.target==base).count() as u64;
     }
     print_metrics(all,baseline,now.elapsed().as_nanos());Ok(())
+}
+// Reuse the original contextual audit only for its exact lexical reset
+// domain, after checking the original V2 frames, no evidence present.
+fn parallel_audit_lexical(c:&ParallelCorpus,limit:usize)->R<Corpus>{
+    if !c.transported||limit==0||limit>c.rows.len(){return fail("parallel audit scope");}
+    let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+    let mut rows=Vec::with_capacity(limit);
+    for row in &c.rows[..limit]{
+        if row.is_empty()||row.len()>2||row.iter().any(|s|s.axes.iter().any(|a|*a!=zero)){
+            return fail("parallel audit requires all-missing V2 reset episodes");
+        }
+        let mut r=vec![row[0].token];r.extend(row.iter().map(|s|s.target));rows.push(r);
+    }
+    Ok(Corpus{vocab:c.vocab,rows})
+}
+fn parallel_quality(train:&ParallelCorpus,eval:&ParallelCorpus,id:&str,path:&Path,b:Budget)->R<()>{
+    if train.vocab!=eval.vocab||train.width!=eval.width||!train.transported||!eval.transported{
+        return fail("parallel quality source chart identity");
+    }
+    let chart=ParallelChart::new(train.vocab,train.width)?;
+    let a=chart.transported_architecture(train.vocab)?;
+    let bank=restore_arch(path,id,train.vocab,&format!("parallel-panel-v2-w{}",train.width),b)?;
+    // Audit only the actual acquired prefix, not subsequent train rows.
+    let prefix=parallel_audit_lexical(train,bank.windows())?;
+    let development=parallel_audit_lexical(eval,eval.rows.len())?;
+    let zero=[SupportAxis{present:false,positive:false,negative:false,authenticated:false};SUPPORT_AXES];
+    for token in 0..train.vocab{
+        if chart.frame(&a,token,&zero)?!=a.input_codes.encode(token)?{
+            return fail("parallel audit lexical frame differs from source");
+        }
+    }
+    audit(&prefix,&development,&bank,&a,b)
 }
 // The actual ablated V2 source is a bounded exact histogram of the
 // causal lexical transitions. No evidence-present or longer episode
@@ -654,6 +790,12 @@ fn run()->R<()>{
             if !identity(id){return fail("parallel corpus identity");}
             parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8])
         },
+        Some("parallel-quality") if args.len()==8=>{
+            let train=parallel_corpus(Path::new(&args[1]))?;
+            let eval=parallel_corpus(Path::new(&args[2]))?;
+            if !identity(&args[3]){return fail("parallel quality corpus identity");}
+            parallel_quality(&train,&eval,&args[3],Path::new(&args[4]),budget(&args[5..8])?)
+        },
         Some("parallel-eval") if args.len()==8=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("parallel corpus identity");}
@@ -739,7 +881,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
