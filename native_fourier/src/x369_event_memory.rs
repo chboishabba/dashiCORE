@@ -439,7 +439,24 @@ mod tests{
         // For this fixture the exact suffix control can be as strong as
         // the geometry on some leaves; do not force any unearned gain.
         let a=confirmed.confirmed.as_ref().unwrap();
-        assert_eq!(a.asset_counts,[4,4,12]);assert!(a.gain>=a.loss);
+        assert_eq!(a.asset_counts,[4,4,12]);assert!(a.gain>a.loss);
+        let rule=confirmed.rules.get(&(76,77)).unwrap();
+        assert_eq!(rule.feature,ReadFeature{bank:0,digit:1});
+        assert_eq!(rule.leaves,[None,Some(11),Some(12)]);
+        for digit in 0..3{
+            let mut live=EventSession::new(&confirmed).unwrap();let mut r=EventState::empty();let mut y=0;
+            for x in [27+3*digit,70,71,72,73,74,75,76,77]{
+                r.advance(x);y=live.step(x).unwrap();live.verify(r).unwrap();
+            }
+            assert_eq!(y,10+digit);
+        }
         assert!(confirmed.report(&s).unwrap().contains("\"packed_ft_parity_tokens\":2160"));
+        // Same fitting/discovery evidence; reverse only confirmation
+        // targets to the suffix fallback. No alternative leaf search.
+        for (g,r) in &mut s.rows{if role(*g)==1{*r.last_mut().unwrap()=10;}}
+        let refused=EventModel::learn_confirmed(&s,b).unwrap();
+        assert!(!refused.rules.contains_key(&(76,77)));
+        assert_eq!(refused.gate_gain,confirmed.gate_gain);
+        assert_eq!(refused.gate_loss,confirmed.gate_loss);
     }
 }

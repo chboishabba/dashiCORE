@@ -246,6 +246,13 @@ def main(binary,artifact_dir):
         assert evt["gate_gain"]>evt["gate_loss"]
         assert evt["exact"]+evt["geometry_loss"]==evt["geometry_exact"]+evt["geometry_gain"]
         assert evt["exact"]+evt["suffix_loss"]==evt["long_suffix_exact"]+evt["suffix_gain"]
+        confirmed=call("history-event-confirmed-quality",event,event_dev,*limits)[0]
+        assert confirmed["confirmation_asset_counts"]==[4,4,12]
+        assert confirmed["packed_ft_parity_tokens"]==confirmed["tokens"]==27
+        assert confirmed["older_context_exact"]==confirmed["older_context_tokens"]==3
+        assert confirmed["confirmed_leaves"]<confirmed["proposed_leaves"]
+        assert confirmed["confirmation_gain"]>confirmed["confirmation_loss"]
+        assert confirmed["exact"]+confirmed["suffix_loss"]==confirmed["long_suffix_exact"]+confirmed["suffix_gain"]
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
