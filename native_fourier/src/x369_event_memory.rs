@@ -45,21 +45,26 @@ fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
 /// Counts merge associatively, with original asset groups immutable.
 pub struct EventCredit{
     vocab:u32,counts:BTreeMap<EventObs,u32>,mass:usize,
+    groups:BTreeSet<u32>,fibres:BTreeSet<Key>,
 }
 impl EventCredit{
     pub fn from_source(s:&Source)->Result<Self,&'static str>{
         let mut mass=0usize;
         let mut counts=BTreeMap::<EventObs,u32>::new();
-        visit_events(s,|r|{mass+=1;*counts.entry(r).or_default()+=1;Ok(())})?;
+        let mut groups=BTreeSet::new();let mut fibres=BTreeSet::new();
+        visit_events(s,|r|{mass+=1;groups.insert(r.g);fibres.insert(r.state.h.key());*counts.entry(r).or_default()+=1;Ok(())})?;
         if mass==0{return Err("event credit mass");}
-        Ok(Self{vocab:s.vocab,counts,mass})
+        Ok(Self{vocab:s.vocab,counts,mass,groups,fibres})
+    }
+    fn extension_mass(&self,delta:&Self)->Result<usize,&'static str>{
+        if self.vocab!=delta.vocab{return Err("event credit vocabulary");}
+        if delta.groups.iter().any(|g|self.groups.contains(g)){return Err("event credit repeated group");}
+        self.mass.checked_add(delta.mass).filter(|&n|n<=2_000_000).ok_or("event credit extent")
     }
     pub fn extend(&mut self,delta:Self)->Result<(),&'static str>{
-        if self.vocab!=delta.vocab{return Err("event credit vocabulary");}
-        let groups=self.counts.keys().map(|r|r.g).collect::<BTreeSet<_>>();
-        if delta.counts.keys().any(|r|groups.contains(&r.g)){return Err("event credit repeated group");}
-        let mass=self.mass.checked_add(delta.mass).filter(|&n|n<=2_000_000).ok_or("event credit extent")?;
-        self.counts.extend(delta.counts);self.mass=mass;Ok(())
+        let mass=self.extension_mass(&delta)?;
+        self.counts.extend(delta.counts);self.groups.extend(delta.groups);
+        self.fibres.extend(delta.fibres);self.mass=mass;Ok(())
     }
     pub fn learn(&self,b:Budget)->Result<EventModel,&'static str>{
         if self.mass.saturating_mul(12)>b.cells{return Err("event credit cell budget");}
@@ -78,42 +83,56 @@ impl EventCredit{
     }
     /// Exact incremental full-model feature selection, conditional on
     /// the prior checkpoint being admitted against this exact credit.
-    /// Shadow fitting and event/fusion gates deliberately remain global.
+    /// Only affected selections are reopened; aggregate counts still scan.
+    /// Do not mutate retained evidence until all native/device checks pass.
     pub fn extend_local(&mut self,delta:Self,prior:&EventModel,b:Budget)
         ->Result<(EventModel,usize,usize),&'static str>{
-        self.extend_local_with(delta,prior,b,&mut DiscoveryCredit::native())
+        let out=self.extend_local_with(&delta,prior,b,&mut DiscoveryCredit::native())?;
+        self.extend(delta)?;Ok(out)
     }
-    fn extend_local_with(&mut self,delta:Self,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
+    fn extend_local_with(&self,delta:&Self,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
         ->Result<(EventModel,usize,usize),&'static str>{
         if prior.fusion.is_none()||prior.confirmed.is_none()||prior.event_shadow.is_none()||
             prior.fusion_shadow.is_none()||prior.model.pack.len()!=self.vocab as usize{
             return Err("local continuation prior model");
         }
-        let old_keys=self.counts.keys().map(|r|r.state.h.key()).collect::<BTreeSet<_>>();
-        if old_keys.len()!=prior.model.two.len()||old_keys.iter().any(|k|!prior.model.two.contains_key(k)){
+        if self.fibres.len()!=prior.model.two.len()||self.fibres.iter().any(|k|!prior.model.two.contains_key(k)){
             return Err("local continuation prior fibre domain");
         }
-        let affected=delta.counts.keys().map(|r|r.state.h.key()).collect::<BTreeSet<_>>();
-        let reused=old_keys.difference(&affected).count();
-        self.extend(delta)?;
-        if self.mass.saturating_mul(12)>b.cells{return Err("local continuation cell budget");}
-        let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
-        if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("local continuation mass");}
-        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device,Some((prior,&affected)))?;
+        let affected=&delta.fibres;
+        let reused=self.fibres.len()-affected.iter().filter(|k|self.fibres.contains(*k)).count();
+        let mass=self.extension_mass(delta)?;
+        if mass.saturating_mul(12)>b.cells{return Err("local continuation cell budget");}
+        // Preserve the exact one-shot ordered relation without mutating it.
+        let mut old=self.counts.iter().peekable();let mut new=delta.counts.iter().peekable();
+        let mut rows=Vec::with_capacity(self.counts.len()+delta.counts.len());
+        while old.peek().is_some()||new.peek().is_some(){
+            let next=match (old.peek(),new.peek()){
+                (Some((a,_)),Some((z,_))) if a<z=>old.next(),
+                (Some(_),Some(_))=>new.next(),
+                (Some(_),None)=>old.next(),(None,Some(_))=>new.next(),
+                (None,None)=>unreachable!(),
+            };
+            let (&r,&n)=next.unwrap();rows.push(EventObs{n:n as u64,..r});
+        }
+        if rows.iter().map(|r|r.n).sum::<u64>()!=mass as u64{return Err("local continuation mass");}
+        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device,Some((prior,affected)))?;
         device.finish()?;
         Ok((model,affected.len(),reused))
     }
     pub fn discovery_plan_local(&mut self,delta:Self,prior:&EventModel,b:Budget)->Result<String,&'static str>{
         let mut device=DiscoveryCredit::record();
-        self.extend_local_with(delta,prior,b,&mut device)?;
-        device.json(self.vocab)
+        self.extend_local_with(&delta,prior,b,&mut device)?;
+        let packet=device.json(self.vocab)?;
+        self.extend(delta)?;Ok(packet)
     }
     pub fn learn_device_local(&mut self,delta:Self,prior:&EventModel,b:Budget,raw:&[u8])
         ->Result<EventModel,&'static str>{
         if raw.is_empty()||raw.len()%12!=0||raw.len()/12>65_535{return Err("local device discovery table extent");}
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
-        Ok(self.extend_local_with(delta,prior,b,&mut DiscoveryCredit::replay(&rows))?.0)
+        let out=self.extend_local_with(&delta,prior,b,&mut DiscoveryCredit::replay(&rows))?.0;
+        self.extend(delta)?;Ok(out)
     }
     pub fn discovery_plan(&self,b:Budget)->Result<String,&'static str>{
         let mut device=DiscoveryCredit::record();
@@ -161,7 +180,9 @@ impl EventCredit{
             total=total.checked_add(count as usize).ok_or("event credit overflow")?;
         }
         if total!=mass{return Err("event credit total");}
-        let out=Self{vocab,counts,mass};
+        let groups=counts.keys().map(|r|r.g).collect();
+        let fibres=counts.keys().map(|r|r.state.h.key()).collect();
+        let out=Self{vocab,counts,mass,groups,fibres};
         if out.snapshot(id)?!=raw{return Err("noncanonical event credit");}Ok(out)
     }
 }
@@ -213,14 +234,8 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
                 let Some(y)=l[j] else{continue;};
                 if root[i as usize]==Some(y){l[j]=None;continue;}
                 audit.proposed+=1;
-                let mut suffix_credit=BTreeMap::<u32,Signed>::new();
-                let mut parent_credit=BTreeMap::<u32,Signed>::new();
-                for &(r,suffix) in &verify{
-                    if r.state.digit(z.bank,z.digit)==j as u32{
-                        suffix_credit.entry(r.g).or_default().add_weight(suffix,y,r.y,r.n);
-                        parent_credit.entry(r.g).or_default().add_weight(root[i as usize].unwrap_or(suffix),y,r.y,r.n);
-                    }
-                }
+                let suffix_credit=confirmation_credit(&verify,z,j,y,None,device)?;
+                let parent_credit=confirmation_credit(&verify,z,j,y,root[i as usize],device)?;
                 let (a,credit)=confirm_leaf(&suffix_credit);
                 let (b,_)=confirm_leaf(&parent_credit);
                 if a&&b{audit.accepted+=1;audit.gain+=credit.gain;audit.loss+=credit.loss;}
@@ -251,6 +266,29 @@ fn role(g:u32)->usize{match g%5{0=>0,1=>1,_=>2}}
 struct Confirmation{
     asset_counts:[usize;3],tokens:u64,discovered_fibres:usize,proposed_leaves:usize,
     accepted_leaves:usize,gain:u64,loss:u64,
+}
+// Original independent asset group remains the unit of confirmation.
+// The same integer shader scores the frozen single-leaf candidate for
+// each group; no host answer is put in the packet. Recursive candidates
+// request two independent baselines. The native score remains an oracle.
+fn confirmation_credit(rows:&[(&EventObs,u32)],f:ReadFeature,leaf:usize,y:u32,
+    parent:Option<u32>,device:&mut DiscoveryCredit<'_>)
+    ->Result<BTreeMap<u32,Signed>,&'static str>{
+    let mut groups=BTreeMap::<u32,Vec<(&EventObs,u32)>>::new();
+    for &(r,base) in rows{
+        if r.state.digit(f.bank,f.digit)==leaf as u32{
+            groups.entry(r.g).or_default().push((r,parent.unwrap_or(base)));
+        }
+    }
+    let mut proposal=[None;3];proposal[leaf]=Some(y);
+    let mut out=BTreeMap::new();
+    for (g,rs) in groups{
+        let mut expected=Signed::default();
+        for &(r,base) in &rs{expected.add_weight(base,y,r.y,r.n);}
+        let span=device.begin(rs.iter().copied())?;
+        out.insert(g,device.score(span,f,&proposal,expected)?);
+    }
+    Ok(out)
 }
 fn confirm_leaf(groups:&BTreeMap<u32,Signed>)->(bool,Signed){
     let mut total=Signed::default();let mut positive=0usize;let mut negative=0usize;
@@ -417,12 +455,7 @@ impl EventModel{
                 // feature or target. It only accepts/refuses frozen leaves.
                 for i in 0..3{
                     let Some(y)=l[i] else{continue;};audit.proposed_leaves+=1;
-                    let mut evidence=BTreeMap::<u32,Signed>::new();
-                    for &(r,y0) in &confirm{
-                        if r.state.digit(f.bank,f.digit)==i as u32{
-                            evidence.entry(r.g).or_default().add_weight(y0,y,r.y,r.n);
-                        }
-                    }
+                    let evidence=confirmation_credit(&confirm,f,i,y,None,device)?;
                     let (ok,credit)=confirm_leaf(&evidence);
                     if ok{
                         audit.accepted_leaves+=1;audit.gain+=credit.gain;audit.loss+=credit.loss;
@@ -1157,6 +1190,12 @@ mod tests{
         let bytes=credit.snapshot(&id).unwrap();
         credit=EventCredit::restore(&bytes,&id).unwrap();
         assert!(credit.extend(EventCredit::from_source(&old).unwrap()).is_err());
+        let prior=credit.learn(b).unwrap();
+        let before=credit.snapshot(&id).unwrap();
+        assert!(credit.extend_local(EventCredit::from_source(&new).unwrap(),&prior,Budget{cells:0,..b}).is_err());
+        assert_eq!(before,credit.snapshot(&id).unwrap());
+        assert!(credit.learn_device_local(EventCredit::from_source(&new).unwrap(),&prior,b,&[0u8;12]).is_err());
+        assert_eq!(before,credit.snapshot(&id).unwrap());
         credit.extend(EventCredit::from_source(&new).unwrap()).unwrap();
         assert_eq!(credit.snapshot(&id).unwrap(),EventCredit::from_source(&s).unwrap().snapshot(&id).unwrap());
         assert!(credit.counts.len()<credit.mass);

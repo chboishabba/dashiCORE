@@ -1,4 +1,4 @@
-//! Weighted event discovery credit: original native signed score is
+//! Weighted event discovery and independent confirmation credit: original native signed score is
 //! an independent oracle, not a device input. Device scores, when
 //! supplied, must match every original candidate before selection.
 use super::*;
