@@ -137,7 +137,16 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn record()->Self{Self{record:true,..Self::native()}}
     pub(super) fn replay(actual:&'a [[u32;3]])->Self{Self{actual:Some(actual),..Self::native()}}
     pub(super) fn active(&self)->bool{self.record||self.actual.is_some()}
+    fn log_request_inventory(&self){
+        let mut counts=[0usize;16];let mut decisions=[0usize;16];let mut max_span=[0u32;16];
+        for q in &self.requests{
+            let k=q[2] as usize;if k<counts.len(){counts[k]+=1;max_span[k]=max_span[k].max(q[1]);}
+        }
+        for q in &self.decision_requests{let k=q[2] as usize;if k<decisions.len(){decisions[k]+=1;}}
+        eprintln!("discovery request inventory (kind index 0..15): scores={counts:?}; decisions={decisions:?}; max_source_span={max_span:?}");
+    }
     fn extent_refusal(&self,reason:&'static str)->&'static str{
+        self.log_request_inventory();
         eprintln!("discovery capacity refusal: {reason}; score_rows={} decision_rows={} original_rows={} decision_refs={} visits={}; logical limits requests={} rows={} visits={}",
             self.requests.len(),self.decision_requests.len(),self.rows.len(),self.decision_rows.len(),self.visits,
             MAX_PLAN_REQUESTS,MAX_PLAN_ROWS,MAX_PLAN_VISITS);
@@ -496,6 +505,7 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn json(&self,vocab:u32)->Result<String,&'static str>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
+        self.log_request_inventory();
         let (cuts,lasts)=dependency_cuts(&self.decision_rows,&self.decision_requests,self.requests.len())?;
         let mut shards=Vec::new();
         self.split_shards(&cuts,&lasts,vocab,d,MAX_SHARD_REQUESTS,&mut shards)?;
