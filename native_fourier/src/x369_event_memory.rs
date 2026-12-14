@@ -95,7 +95,7 @@ impl EventCredit{
         let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
         if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("local continuation mass");}
         let model=EventModel::learn_weld_with(self.vocab,&rows,b,&mut DiscoveryCredit::native(),
-            Some((&prior.model,&affected)))?;
+            Some((prior,&affected)))?;
         Ok((model,affected.len(),reused))
     }
     pub fn discovery_plan(&self,b:Budget)->Result<String,&'static str>{
@@ -150,9 +150,11 @@ impl EventCredit{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct ReadFeature{bank:usize,digit:usize}
+#[derive(Clone)]
 struct Rule{feature:ReadFeature,leaves:[Option<u32>;3]}
+#[derive(Clone)]
 struct DeepRule{root:ReadFeature,children:BTreeMap<u32,Rule>}
-#[derive(Default)]
+#[derive(Clone,Copy,Default)]
 struct DeepAudit{proposed:usize,accepted:usize,gain:u64,loss:u64}
 fn recursive_readout(r:&DeepRule,s:EventState,base:u32)->u32{
     r.children.get(&s.digit(r.root.bank,r.root.digit))
@@ -242,12 +244,37 @@ fn confirm_leaf(groups:&BTreeMap<u32,Signed>)->(bool,Signed){
     // Fixed conservative group-support guard, not a statistical CI.
     (total.admits()&&positive>=2&&positive>negative,total)
 }
+// Additive metrics for every eligible fibre, including refusals.
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
+struct FibreAudit([u64;13]);
+impl FibreAudit{
+    fn totals(tokens:u64,gain:u64,loss:u64,a:&Confirmation,d:&DeepAudit)->Self{
+        Self([tokens,gain,loss,a.tokens,a.discovered_fibres as u64,a.proposed_leaves as u64,
+            a.accepted_leaves as u64,a.gain,a.loss,d.proposed as u64,d.accepted as u64,d.gain,d.loss])
+    }
+    fn difference(self,old:Self)->Self{Self(std::array::from_fn(|i|self.0[i]-old.0[i]))}
+    fn add_to(self,t:&mut u64,g:&mut u64,l:&mut u64,a:&mut Confirmation,d:&mut DeepAudit){
+        let v=self.0;
+        *t+=v[0];*g+=v[1];*l+=v[2];a.tokens+=v[3];a.discovered_fibres+=v[4] as usize;
+        a.proposed_leaves+=v[5] as usize;a.accepted_leaves+=v[6] as usize;
+        a.gain+=v[7];a.loss+=v[8];d.proposed+=v[9] as usize;d.accepted+=v[10] as usize;d.gain+=v[11];d.loss+=v[12];
+    }
+    fn valid(self,root:Option<&Rule>,deep:Option<&DeepRule>)->bool{
+        let v=self.0;
+        v.iter().all(|&x|x<=2_000_000)&&v[0]>=8&&v[3]>=8&&v[1]+v[2]<=v[0]&&v[4]<=1&&
+        v[5]<=3*v[4]&&v[6]<=v[5]&&v[7]+v[8]<=v[3]&&v[7]>=v[8]&&
+        v[9]<=9*v[4]&&v[10]<=v[9]&&v[11]+v[12]<=v[3]&&v[11]>=v[12]&&
+        v[6]==root.map_or(0,|r|r.leaves.iter().flatten().count()) as u64&&
+        v[10]==deep.map_or(0,|r|r.children.values().map(|c|c.leaves.iter().flatten().count()).sum::<usize>()) as u64
+    }
+}
 pub struct EventModel{
     model:Model,rules:BTreeMap<Key,Rule>,live:[bool;BANKS],
     gate_tokens:u64,gate_gain:u64,gate_loss:u64,work:usize,
     confirmed:Option<Confirmation>,
     fusion:Option<BTreeMap<Stratum,Signed>>,
     deep:BTreeMap<Key,DeepRule>,deep_audit:DeepAudit,
+    event_shadow:Option<Model>,fusion_shadow:Option<Model>,fibre_audit:BTreeMap<Key,FibreAudit>,
 }
 impl EventModel{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
@@ -288,7 +315,7 @@ impl EventModel{
         drop(base);drop(shadow);drop(obs);
         let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("event refit budget")?,..b})?;
         let work=spent.checked_add(model.work).ok_or("event final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None,deep:BTreeMap::new(),deep_audit:DeepAudit::default()})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:None,fusion:None,deep:BTreeMap::new(),deep_audit:DeepAudit::default(),event_shadow:None,fusion_shadow:None,fibre_audit:BTreeMap::new()})
     }
     /// Three disjoint training asset roles: fit, discovery, confirmation.
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
@@ -297,7 +324,7 @@ impl EventModel{
         Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b,false,&mut DiscoveryCredit::native(),None)
     }
     fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>,
-        reuse:Option<(&Model,&BTreeSet<Key>)>)->Result<Self,&'static str>{
+        reuse:Option<(&EventModel,&BTreeSet<Key>)>)->Result<Self,&'static str>{
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
         let mass=obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
@@ -309,13 +336,14 @@ impl EventModel{
         let asset_counts:[usize;3]=std::array::from_fn(|i|obs.iter().filter(|r|role(r.g)==i)
             .map(|r|r.g).collect::<BTreeSet<_>>().len());
         if asset_counts.iter().any(|&n|n<2){return Err("confirmed event needs three disjoint asset roles");}
-        let base=Model::learn_observations(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b})?;
+        let shadow_reuse=reuse.and_then(|(old,keys)|old.event_shadow.as_ref().map(|m|(m,keys)));
+        let base=Model::learn_observations_reuse(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse)?;
         let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
         for r in obs{groups.entry(r.state.h.key()).or_default().push(r);}
         let mut rules=BTreeMap::new();let mut live=[false;BANKS];
         let mut gate_tokens=0u64;let mut gate_gain=0u64;let mut gate_loss=0u64;
         let mut audit=Confirmation{asset_counts,..Confirmation::default()};
-        let mut deep=BTreeMap::new();let mut deep_audit=DeepAudit::default();
+        let mut deep=BTreeMap::new();let mut deep_audit=DeepAudit::default();let mut fibre_audit=BTreeMap::new();
         for (key,rs) in groups{
             let fit=rs.iter().copied().filter(|r|role(r.g)==2).collect::<Vec<_>>();
             let discovery=rs.iter().copied().filter(|r|role(r.g)==0)
@@ -324,6 +352,30 @@ impl EventModel{
                 .map(|r|(r,base.suffix(r.state.h))).collect::<Vec<_>>();
             if key.0==MISSING||fit.iter().map(|r|r.n).sum::<u64>()<16||discovery.iter().map(|(r,_)|r.n).sum::<u64>()<8||confirm.iter().map(|(r,_)|r.n).sum::<u64>()<8||
                 fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
+            // All suffix keys contain this pair, and fit support
+            // guarantees the pair fallback exists. An untouched pair
+            // cannot acquire a changed fitted suffix. Check it anyway
+            // on the exact original discovery and confirmation rows.
+            if let Some((old,_))=reuse.filter(|(_,keys)|!keys.contains(&key)){
+                let old_base=old.event_shadow.as_ref().ok_or("missing prior event shadow")?;
+                if discovery.iter().chain(confirm.iter()).any(|(r,y)|old_base.suffix(r.state.h)!=*y){
+                    return Err("unchanged event suffix mismatch");
+                }
+                let a=*old.fibre_audit.get(&key).ok_or("missing unchanged event fibre audit")?;
+                if !a.valid(old.rules.get(&key),old.deep.get(&key)){return Err("prior event fibre audit");}
+                if a.0[0]!=discovery.iter().map(|(r,_)|r.n).sum::<u64>()||
+                    a.0[3]!=confirm.iter().map(|(r,_)|r.n).sum::<u64>(){
+                    return Err("unchanged event evidence mass");
+                }
+                a.add_to(&mut gate_tokens,&mut gate_gain,&mut gate_loss,&mut audit,&mut deep_audit);
+                if let Some(r)=old.rules.get(&key){live[r.feature.bank]=true;rules.insert(key,r.clone());}
+                if let Some(r)=old.deep.get(&key){
+                    live[r.root.bank]=true;for c in r.children.values(){live[c.feature.bank]=true;}
+                    deep.insert(key,r.clone());
+                }
+                fibre_audit.insert(key,a);continue;
+            }
+            let before=FibreAudit::totals(gate_tokens,gate_gain,gate_loss,&audit,&deep_audit);
             gate_tokens+=discovery.iter().map(|(r,_)|r.n).sum::<u64>();audit.tokens+=confirm.iter().map(|(r,_)|r.n).sum::<u64>();
             let span=device.begin(discovery.iter().copied())?;
             let mut best=None;let mut best_net=0i64;
@@ -363,16 +415,19 @@ impl EventModel{
                     live[f.bank]=true;rules.insert(key,Rule{feature:f,leaves:l});
                 }
             }
+            let a=FibreAudit::totals(gate_tokens,gate_gain,gate_loss,&audit,&deep_audit).difference(before);
+            if !a.valid(rules.get(&key),deep.get(&key)){return Err("new event fibre audit");}
+            fibre_audit.insert(key,a);
         }
         let spent=feature_work.checked_add(base.work).ok_or("confirmed event total work")?;
-        drop(base);drop(fit_source);
+        drop(fit_source);
         let full=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
-        let model=Model::learn_observations_reuse(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse)?;
+        let model=Model::learn_observations_reuse(vocab,&full,Budget{work:b.work.checked_sub(spent).ok_or("confirmed refit budget")?,..b},reuse.map(|(old,keys)|(&old.model,keys)))?;
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
-        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit})
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit,event_shadow:Some(base),fusion_shadow:None,fibre_audit})
     }
     /// Weld the two existing independently acquired consumers without
     /// selecting a new policy on development labels. Full-train model
@@ -384,9 +439,10 @@ impl EventModel{
         Self::learn_weld_with(vocab,obs,b,&mut DiscoveryCredit::native(),None)
     }
     fn learn_weld_with(vocab:u32,obs:&[EventObs],b:Budget,device:&mut DiscoveryCredit<'_>,
-        reuse:Option<(&Model,&BTreeSet<Key>)>)->Result<Self,&'static str>{
+        reuse:Option<(&EventModel,&BTreeSet<Key>)>)->Result<Self,&'static str>{
         let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
-        let (gate,_,_,_,_,_,_,spent)=Fusion::acquire_gate(vocab,&ordinary,b)?;
+        let shadow_reuse=reuse.and_then(|(old,keys)|old.fusion_shadow.as_ref().map(|m|(m,keys)));
+        let (gate,_,_,_,_,_,_,spent,shadow)=Fusion::acquire_gate(vocab,&ordinary,b,shadow_reuse)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
         let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true,device,reuse)?;
@@ -394,7 +450,7 @@ impl EventModel{
         // construction. The independent standalone fusion remains a
         // regression oracle; it need not fit a second full model here.
         e.work=e.work.checked_add(spent).ok_or("weld work overflow")?;
-        e.fusion=Some(gate);
+        e.fusion=Some(gate);e.fusion_shadow=Some(shadow);
         Ok(e)
     }
     /// Complete combined inference checkpoint. No train data is
@@ -404,8 +460,10 @@ impl EventModel{
         let a=self.confirmed.as_ref().ok_or("weld snapshot requires confirmed event")?;
         let gate=self.fusion.as_ref().ok_or("weld snapshot requires fusion")?;
         let base=self.model.snapshot(id)?;
-        let mut out=format!("X369WELD2 {id} {}\n",base.len());
-        out.push_str(&base);
+        let event=self.event_shadow.as_ref().ok_or("weld event shadow")?.snapshot(id)?;
+        let fusion=self.fusion_shadow.as_ref().ok_or("weld fusion shadow")?.snapshot(id)?;
+        let mut out=format!("X369WELD3 {id} {} {} {}\n",base.len(),event.len(),fusion.len());
+        out.push_str(&base);out.push_str(&event);out.push_str(&fusion);
         writeln!(out,"{} {} {} {}",self.gate_tokens,self.gate_gain,self.gate_loss,self.work).unwrap();
         writeln!(out,"{} {} {} {} {} {} {} {} {}",a.asset_counts[0],a.asset_counts[1],a.asset_counts[2],
             a.tokens,a.discovered_fibres,a.proposed_leaves,a.accepted_leaves,a.gain,a.loss).unwrap();
@@ -428,6 +486,12 @@ impl EventModel{
                     c.leaves[0].unwrap_or(MISSING),c.leaves[1].unwrap_or(MISSING),c.leaves[2].unwrap_or(MISSING)).unwrap();
             }
         }
+        writeln!(out,"{}",self.fibre_audit.len()).unwrap();
+        for (&(p,x),a) in &self.fibre_audit{
+            write!(out,"{p} {x}").unwrap();
+            for v in a.0{write!(out," {v}").unwrap();}
+            out.push('\n');
+        }
         if out.len()>128<<20{return Err("weld snapshot bytes");}
         Ok(out)
     }
@@ -435,13 +499,20 @@ impl EventModel{
         if raw.len()>128<<20||!snapshot_identity(id){return Err("weld snapshot extent/identity");}
         let (header,rest)=raw.split_once('\n').ok_or("weld header")?;
         let mut it=header.split_whitespace();
-        if it.next()!=Some("X369WELD2")||it.next()!=Some(id){return Err("weld checkpoint identity");}
-        let n:usize=number(&mut it)?;
-        if it.next().is_some()||n>rest.len()||!rest.is_char_boundary(n){return Err("weld base extent");}
+        if it.next()!=Some("X369WELD3")||it.next()!=Some(id){return Err("weld checkpoint identity");}
+        let n:usize=number(&mut it)?;let e:usize=number(&mut it)?;let f:usize=number(&mut it)?;
+        let end_event=n.checked_add(e).ok_or("weld event extent")?;
+        let end=end_event.checked_add(f).ok_or("weld fusion extent")?;
+        if it.next().is_some()||end>rest.len()||![n,end_event,end].iter().all(|&k|rest.is_char_boundary(k)){
+            return Err("weld model extents");
+        }
         let model=Model::restore(&rest[..n],id,b)?;
+        let event_shadow=Model::restore(&rest[n..end_event],id,b)?;
+        let fusion_shadow=Model::restore(&rest[end_event..end],id,b)?;
+        if event_shadow.pack.len()!=model.pack.len()||fusion_shadow.pack.len()!=model.pack.len(){return Err("weld shadow vocabulary");}
         let vocab=model.pack.len() as u32;
         let d=model.codes.encode(0)?.width();
-        let mut it=rest[n..].split_whitespace();
+        let mut it=rest[end..].split_whitespace();
         let gate_tokens:u64=number(&mut it)?;let gate_gain:u64=number(&mut it)?;
         let gate_loss:u64=number(&mut it)?;let work:usize=number(&mut it)?;
         let a=Confirmation{asset_counts:[number(&mut it)?,number(&mut it)?,number(&mut it)?],
@@ -513,8 +584,24 @@ impl EventModel{
             live[root.bank]=true;
             if deep.insert((p,x),DeepRule{root,children}).is_some(){return Err("recursive duplicate root");}
         }
-        if count!=deep_audit.accepted||it.next().is_some(){return Err("recursive checkpoint accounting/trailing");}
-        let out=Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(a),fusion:Some(gate),deep,deep_audit};
+        if count!=deep_audit.accepted{return Err("recursive checkpoint accounting");}
+        let mut fibre_audit=BTreeMap::new();let mut total=[0u64;13];
+        for _ in 0..extent(&mut it,&mut cells,b.cells)?{
+            let p:u32=number(&mut it)?;let x:u32=number(&mut it)?;let key=(p,x);
+            let mut v=[0u64;13];for z in &mut v{*z=number(&mut it)?;}
+            let fa=FibreAudit(v);
+            if p>=vocab||x>=vocab||!model.two.contains_key(&key)||!event_shadow.two.contains_key(&key)||
+                !fa.valid(rules.get(&key),deep.get(&key))||fibre_audit.insert(key,fa).is_some(){
+                return Err("weld fibre audit domain/accounting");
+            }
+            for i in 0..13{total[i]=total[i].checked_add(v[i]).ok_or("weld fibre audit overflow")?;}
+        }
+        if total!=FibreAudit::totals(gate_tokens,gate_gain,gate_loss,&a,&deep_audit).0||
+            rules.keys().chain(deep.keys()).any(|k|!fibre_audit.contains_key(k))||it.next().is_some(){
+            return Err("weld fibre audit sum/trailing");
+        }
+        let out=Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(a),fusion:Some(gate),deep,deep_audit,
+            event_shadow:Some(event_shadow),fusion_shadow:Some(fusion_shadow),fibre_audit};
         if out.snapshot(id)?!=raw{return Err("noncanonical weld checkpoint");}
         Ok(out)
     }

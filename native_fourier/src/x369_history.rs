@@ -376,8 +376,8 @@ pub struct Fusion{
 impl Fusion{
     pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
         let rows=observations(s)?;
-        let (gate,gate_groups,shadow_groups,gate_tokens,gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,spent)=
-            Self::acquire_gate(s.vocab,&rows,b)?;
+        let (gate,gate_groups,shadow_groups,gate_tokens,gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,spent,_shadow)=
+            Self::acquire_gate(s.vocab,&rows,b,None)?;
         let gate_fused_exact=gate_suffix_exact+gate_geometry_gain-gate_geometry_loss;
         let remaining=b.work.checked_sub(spent).ok_or("fusion work budget")?;
         let model=Model::learn_observations(s.vocab,&rows,Budget{work:remaining,..b})?;
@@ -385,14 +385,14 @@ impl Fusion{
         Ok(Self{model,gate,gate_groups,shadow_groups,gate_tokens,
             gate_geometry_gain,gate_geometry_loss,gate_suffix_exact,gate_fused_exact,work})
     }
-    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget)
-        ->Result<(BTreeMap<Stratum,Signed>,usize,usize,u64,u64,u64,u64,usize),&'static str>{
+    fn acquire_gate(vocab:u32,rows:&[Obs],b:Budget,reuse:Option<(&Model,&BTreeSet<Key>)>)
+        ->Result<(BTreeMap<Stratum,Signed>,usize,usize,u64,u64,u64,u64,usize,Model),&'static str>{
         let shadow=rows.iter().filter(|r|!gate_held(r.g)).copied().collect::<Vec<_>>();
         let gate_rows=rows.iter().filter(|r|gate_held(r.g)).copied().collect::<Vec<_>>();
         if shadow.is_empty()||gate_rows.is_empty(){return Err("fusion needs disjoint training asset groups");}
         let shadow_groups=shadow.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
         let gate_groups=gate_rows.iter().map(|r|r.g).collect::<BTreeSet<_>>().len();
-        let shadow_model=Model::learn_observations(vocab,&shadow,b)?;
+        let shadow_model=Model::learn_observations_reuse(vocab,&shadow,b,reuse)?;
         let mut gate=BTreeMap::<Stratum,Signed>::new();
         let mut gate_suffix_exact=0u64;
         for r in &gate_rows{
@@ -406,7 +406,7 @@ impl Fusion{
         let loss=gate.values().filter(|v|v.admits()).map(|v|v.loss).sum::<u64>();
         let gate_mass=gate_rows.iter().map(|r|r.n).sum::<u64>();
         let spent=shadow_model.work.checked_add((gate_mass as usize).saturating_mul(16)).ok_or("fusion work overflow")?;
-        Ok((gate,gate_groups,shadow_groups,gate_mass,gain,loss,gate_suffix_exact,spent))
+        Ok((gate,gate_groups,shadow_groups,gate_mass,gain,loss,gate_suffix_exact,spent,shadow_model))
     }
     fn choose(&self,h:History,suffix:u32,depth:usize,support:u64,geometry:u32)->u32{
         self.model.fusion_choice(&self.gate,h,suffix,depth,support,geometry)
