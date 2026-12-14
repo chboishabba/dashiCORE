@@ -27,6 +27,7 @@ struct DiscoveryPage {
     requests:Vec<[u32;7]>,
     spans:std::collections::BTreeMap<(usize,usize),u32>,
     visits:usize,
+    sort_work:usize,sort_requests:usize,ordered_work:usize,
 }
 impl DiscoveryPage {
     // A logical request is indivisible. No host score addition or
@@ -52,7 +53,12 @@ impl DiscoveryPage {
         let rows=self.rows.len()+if old.is_some(){0}else{count}+extra;
         let requests=self.requests.len()+1;
         let visits=self.visits+count+permutation.map_or(0,|k|k.1);
-        if rows>caps[0]||requests>caps[1]||visits>caps[2]||
+        let log=count.next_power_of_two().trailing_zeros() as usize;
+        let sort_work=self.sort_work+if q[2]==11{count.next_power_of_two()*(1+log*(log+1)/2)}else{0};
+        let sort_requests=self.sort_requests+usize::from(q[2]==11);
+        let ordered_work=self.ordered_work+if q[2]==13{count}else{0};
+        if sort_work>32_000_000||sort_requests>8192||ordered_work>8_000_000||
+            rows>caps[0]||requests>caps[1]||visits>caps[2]||
             4*(6*rows+7*requests)>caps[3]{return Ok(false);}
         q[0]=match old{Some(v)=>v,None=>{
             let v=self.rows.len() as u32;
@@ -65,7 +71,8 @@ impl DiscoveryPage {
                 self.spans.insert(k,v);v
             };
         }
-        self.requests.push(q);self.visits=visits;Ok(true)
+        self.requests.push(q);self.visits=visits;
+        self.sort_work=sort_work;self.sort_requests=sort_requests;self.ordered_work=ordered_work;Ok(true)
     }
     fn bytes(&self)->usize{4*(6*self.rows.len()+7*self.requests.len())}
     fn json(&self,vocab:u32,d:u32)->String{
