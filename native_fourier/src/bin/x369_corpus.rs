@@ -1208,6 +1208,38 @@ fn run()->R<()>{
             }
             println!("{}",report);Ok(())
         },
+        // Local device continuation: exact prior inference/shadow
+        // checkpoint and prior counted evidence are both required.
+        Some("history-local-discovery-plan"|"history-local-discovery-commit") if
+            (args[0]=="history-local-discovery-plan"&&args.len()==9)||
+            (args[0]=="history-local-discovery-commit"&&args.len()==12)=>{
+            use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
+            let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
+                let mut raw=Vec::new();fs::File::open(p)?.take(cap as u64+1).read_to_end(&mut raw)?;
+                if raw.len()>cap{return fail("local device continuation bytes");}Ok(raw)
+            };
+            let planning=args[0]=="history-local-discovery-plan";
+            let old_id=if planning{&args[4]}else{&args[5]};
+            let b=if planning{budget(&args[6..9])?}else{budget(&args[9..12])?};
+            let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
+            let mut credit=EventCredit::restore(&bytes(&args[1],128<<20)?,old_id)?;
+            let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
+            if planning{
+                let packet=credit.discovery_plan_local(delta,&prior,b)?;
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[5])?;
+                f.write_all(packet.as_bytes())?;f.sync_all()?;return Ok(());
+            }
+            let dev=parse(&bytes(&args[4],64<<20)?)?;let id=&args[6];let path=Path::new(&args[8]);
+            if !identity(id){return fail("local device continuation identity");}
+            let m=credit.learn_device_local(delta,&prior,b,&bytes(&args[7],65_535*12)?)?;
+            let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
+            let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("local device continuation parity");}
+            for (p,bytes) in [(path.to_path_buf(),raw.into_bytes()),(path.with_extension("credit"),credit.snapshot(id)?)]{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+                f.write_all(&bytes)?;f.sync_all()?;drop(f);
+            }
+            println!("{}",report);Ok(())
+        },
         Some("history-credit-extend-local") if args.len()==12=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{

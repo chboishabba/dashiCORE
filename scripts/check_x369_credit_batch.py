@@ -331,6 +331,16 @@ def main(binary,artifact_dir):
             identity,identity,table_file,device_extended,*limits)==[weld]
         assert device_extended.read_bytes()==combined.read_bytes()
         assert device_extended.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
+        local_plan=d/"discovery-local.json"
+        call("history-local-discovery-plan",first.with_suffix(".credit"),first,new,identity,local_plan,*limits)
+        # All original pair keys are touched in this fixture. The
+        # local plan therefore equals full discovery, including order.
+        assert local_plan.read_bytes()==device_delta.read_bytes()
+        local_device=d/"local-device.x369"
+        assert call("history-local-discovery-commit",first.with_suffix(".credit"),first,new,event_dev,
+            identity,identity,table_file,local_device,*limits)==[weld]
+        assert local_device.read_bytes()==combined.read_bytes()
+        assert local_device.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
         q=subprocess.run([str(binary),"history-credit-extend",str(first.with_suffix(".credit")),str(old),str(event_dev),
             identity,identity,str(d/"repeated.x369"),*limits,"disjoint-assets"],capture_output=True,timeout=45)
         assert q.returncode!=0 and not (d/"repeated.x369").exists()

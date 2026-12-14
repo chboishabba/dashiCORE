@@ -81,7 +81,12 @@ impl EventCredit{
     /// Shadow fitting and event/fusion gates deliberately remain global.
     pub fn extend_local(&mut self,delta:Self,prior:&EventModel,b:Budget)
         ->Result<(EventModel,usize,usize),&'static str>{
-        if prior.fusion.is_none()||prior.confirmed.is_none()||prior.model.pack.len()!=self.vocab as usize{
+        self.extend_local_with(delta,prior,b,&mut DiscoveryCredit::native())
+    }
+    fn extend_local_with(&mut self,delta:Self,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
+        ->Result<(EventModel,usize,usize),&'static str>{
+        if prior.fusion.is_none()||prior.confirmed.is_none()||prior.event_shadow.is_none()||
+            prior.fusion_shadow.is_none()||prior.model.pack.len()!=self.vocab as usize{
             return Err("local continuation prior model");
         }
         let old_keys=self.counts.keys().map(|r|r.state.h.key()).collect::<BTreeSet<_>>();
@@ -94,9 +99,21 @@ impl EventCredit{
         if self.mass.saturating_mul(12)>b.cells{return Err("local continuation cell budget");}
         let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
         if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("local continuation mass");}
-        let model=EventModel::learn_weld_with(self.vocab,&rows,b,&mut DiscoveryCredit::native(),
-            Some((prior,&affected)))?;
+        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device,Some((prior,&affected)))?;
+        device.finish()?;
         Ok((model,affected.len(),reused))
+    }
+    pub fn discovery_plan_local(&mut self,delta:Self,prior:&EventModel,b:Budget)->Result<String,&'static str>{
+        let mut device=DiscoveryCredit::record();
+        self.extend_local_with(delta,prior,b,&mut device)?;
+        device.json(self.vocab)
+    }
+    pub fn learn_device_local(&mut self,delta:Self,prior:&EventModel,b:Budget,raw:&[u8])
+        ->Result<EventModel,&'static str>{
+        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>65_535{return Err("local device discovery table extent");}
+        let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
+            u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
+        Ok(self.extend_local_with(delta,prior,b,&mut DiscoveryCredit::replay(&rows))?.0)
     }
     pub fn discovery_plan(&self,b:Budget)->Result<String,&'static str>{
         let mut device=DiscoveryCredit::record();
@@ -958,6 +975,31 @@ mod tests{
         assert_eq!(m.snapshot(&id).unwrap(),exact.snapshot(&id).unwrap());
         assert_eq!(credit.snapshot(&id).unwrap(),EventCredit::from_source(&full).unwrap().snapshot(&id).unwrap());
         assert_eq!(m.report(&full).unwrap(),exact.report(&full).unwrap());
+    }
+    #[test]
+    fn x369_local_continuation_preserves_confirmed_event_and_refusals(){
+        let mut old=Source{vocab:81,rows:Vec::new()};
+        let mut delta=Source{vocab:81,rows:Vec::new()};
+        for g in 0..20{for a in 0..3{for _ in 0..4{
+            let mut r=vec![3*a];r.extend(60..68);r.push(10+a);old.rows.push((g,r));
+            let mut r=vec![30+3*a];r.extend(70..78);r.push(40+a);delta.rows.push((20+g,r));
+        }}}
+        let b=Budget{cells:1_000_000,work:100_000_000,scope:24};
+        let id="e".repeat(64);
+        let mut credit=EventCredit::from_source(&old).unwrap();
+        let prior=credit.learn(b).unwrap();
+        assert!(prior.rules.contains_key(&(66,67)));
+        assert!(prior.fibre_audit.len()>prior.rules.len());
+        let prior=EventModel::restore(&prior.snapshot(&id).unwrap(),&id,b).unwrap();
+        let (m,affected,reused)=credit.extend_local(EventCredit::from_source(&delta).unwrap(),&prior,b).unwrap();
+        assert!(affected>0&&reused>0);
+        assert_eq!(m.fibre_audit.get(&(66,67)),prior.fibre_audit.get(&(66,67)));
+        let exact=EventCredit::from_source(&extend_source(&old,&delta).unwrap()).unwrap().learn(b).unwrap();
+        assert_eq!(m.snapshot(&id).unwrap(),exact.snapshot(&id).unwrap());
+        let mut credit=EventCredit::from_source(&old).unwrap();
+        let local=credit.discovery_plan_local(EventCredit::from_source(&delta).unwrap(),&prior,b).unwrap();
+        let whole=credit.discovery_plan(b).unwrap();
+        assert!(local.len()<whole.len());
     }
     #[test]
     fn x369_integrated_recursive_two_event_relation(){
