@@ -316,6 +316,16 @@ def main(binary,artifact_dir):
         assert call("history-credit-extend",first.with_suffix(".credit"),new,event_dev,identity,identity,extended,*limits,"disjoint-assets")==[weld]
         assert extended.read_bytes()==combined.read_bytes()
         assert extended.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
+        device_delta=d/"discovery-delta.json"
+        call("history-credit-discovery-plan",first.with_suffix(".credit"),new,identity,device_delta,*limits)
+        assert device_delta.read_bytes()==discovery_plan.read_bytes()
+        scores[0][0]^=1 # restore the uncorrupted independent CPU reference
+        table_file.write_bytes(np.asarray(scores,dtype="<u4").tobytes())
+        device_extended=d/"device-extended.x369"
+        assert call("history-credit-discovery-commit",first.with_suffix(".credit"),new,event_dev,
+            identity,identity,table_file,device_extended,*limits)==[weld]
+        assert device_extended.read_bytes()==combined.read_bytes()
+        assert device_extended.with_suffix(".credit").read_bytes()==combined.with_suffix(".credit").read_bytes()
         q=subprocess.run([str(binary),"history-credit-extend",str(first.with_suffix(".credit")),str(old),str(event_dev),
             identity,identity,str(d/"repeated.x369"),*limits,"disjoint-assets"],capture_output=True,timeout=45)
         assert q.returncode!=0 and not (d/"repeated.x369").exists()
