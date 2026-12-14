@@ -469,3 +469,56 @@ def history_discovery_pages(plan):
     if program and not decision_rows:raise ValueError("empty nonlinear decision stage")
     return pages,dict(candidate_count=requests,weighted_rows=rows,discovery_pages=len(pages),
         score_rows=score_rows,decision_rows=decision_rows)
+
+
+# Whole logical programme limits are separate from the unchanged limits
+# of a resident shard. No physical shard may reference another shard.
+MAX_DISCOVERY_LOGICAL_ROWS = 4_194_240
+MAX_DISCOVERY_LOGICAL_VISITS = 1_600_000_000
+MAX_DISCOVERY_LOGICAL_PAYLOAD = 512 << 20
+MAX_DISCOVERY_LOGICAL_PAGES = 512
+MAX_DISCOVERY_SHARDS = 128
+
+def history_discovery_shards(plan):
+    """Admit all dependency-closed shards before any physical submission.
+
+    Each shard's scores and decisions occupy separate contiguous intervals
+    in the original native replay table. The score prefix in its ordinary
+    program is local; no decision can address an earlier shard.
+    """
+    if type(plan) is not dict:
+        raise ValueError("history discovery logical plan")
+    if plan.get("schema") == "x369.history-discovery-shards.v1":
+        if set(plan) != {"schema", "shards"} or type(plan["shards"]) is not list or not 2 <= len(plan["shards"]) <= MAX_DISCOVERY_SHARDS:
+            raise ValueError("history discovery shard envelope")
+        shards = plan["shards"]
+    else:
+        shards = [dict(score_start=0, decision_start=0, packet=plan)]
+    score_rows = decision_rows = rows = page_count = visits = payload = 0
+    chart = None
+    admitted = []
+    for s in shards:
+        if type(s) is not dict or set(s) != {"score_start", "decision_start", "packet"}:
+            raise ValueError("history discovery shard metadata")
+        _ints([s["score_start"], s["decision_start"]], 2)
+        if (s["score_start"], s["decision_start"]) != (score_rows, decision_rows):
+            raise ValueError("history discovery shard gap, overlap or reordering")
+        pages, e = history_discovery_pages(s["packet"])
+        here = (pages[0]["vocab"], pages[0]["digits"])
+        if chart is not None and chart != here:
+            raise ValueError("history discovery mixed shard charts")
+        chart = here
+        score_rows += e["score_rows"]
+        decision_rows += e["decision_rows"]
+        rows += e["weighted_rows"]
+        page_count += e["discovery_pages"]
+        visits += sum(q[1] for p in pages for q in p["requests"])
+        payload += sum(4 * (6 * len(p["rows"]) + 7 * len(p["requests"])) for p in pages)
+        if (score_rows + decision_rows > MAX_DISCOVERY_LOGICAL_ROWS or
+            page_count > MAX_DISCOVERY_LOGICAL_PAGES or
+            visits > MAX_DISCOVERY_LOGICAL_VISITS or payload > MAX_DISCOVERY_LOGICAL_PAYLOAD):
+            raise ValueError("history discovery logical shard budget")
+        admitted.append((s, e))
+    return admitted, dict(candidate_count=score_rows+decision_rows, weighted_rows=rows,
+        discovery_pages=page_count, discovery_shards=len(shards),
+        score_rows=score_rows, decision_rows=decision_rows)
