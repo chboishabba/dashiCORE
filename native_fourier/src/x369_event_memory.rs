@@ -5,6 +5,9 @@
 use super::*;
 use std::collections::BTreeMap;
 const BANKS:usize=3;
+#[path="x369_discovery_credit.rs"]
+mod discovery_credit;
+use discovery_credit::DiscoveryCredit;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct EventState{h:History,bank:[u32;BANKS]}
 impl EventState{
@@ -64,9 +67,25 @@ impl EventCredit{
         // multiplicity. Every fitted count and signed gate is weighted.
         // Keep logical mass charging for canonical checkpoint equality
         // with the expanded reference; no resource limit is relaxed.
+        self.learn_with(b,&mut DiscoveryCredit::native())
+    }
+    fn learn_with(&self,b:Budget,device:&mut DiscoveryCredit<'_>)->Result<EventModel,&'static str>{
+        if self.mass.saturating_mul(12)>b.cells{return Err("event credit cell budget");}
         let rows=self.counts.iter().map(|(&r,&n)|EventObs{n:n as u64,..r}).collect::<Vec<_>>();
         if rows.iter().map(|r|r.n).sum::<u64>()!=self.mass as u64{return Err("event credit mass mismatch");}
-        EventModel::learn_weld_observations(self.vocab,&rows,b)
+        let model=EventModel::learn_weld_with(self.vocab,&rows,b,device)?;
+        device.finish()?;Ok(model)
+    }
+    pub fn discovery_plan(&self,b:Budget)->Result<String,&'static str>{
+        let mut device=DiscoveryCredit::record();
+        self.learn_with(b,&mut device)?;
+        device.json(self.vocab)
+    }
+    pub fn learn_device_discovery(&self,b:Budget,raw:&[u8])->Result<EventModel,&'static str>{
+        if raw.is_empty()||raw.len()%12!=0||raw.len()/12>65_535{return Err("device discovery table extent");}
+        let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
+            u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
+        self.learn_with(b,&mut DiscoveryCredit::replay(&rows))
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
         if !snapshot_identity(id){return Err("event credit identity");}
@@ -123,8 +142,9 @@ fn recursive_readout(r:&DeepRule,s:EventState,base:u32)->u32{
 // on independent original asset groups, so refusal of the root cannot
 // manufacture confirmation credit. This is a depth-two bound.
 fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
-    discovery:&[(&EventObs,u32)],confirm:&[(&EventObs,u32)],d:usize,audit:&mut DeepAudit)
-    ->Option<DeepRule>{
+    discovery:&[(&EventObs,u32)],confirm:&[(&EventObs,u32)],d:usize,audit:&mut DeepAudit,
+    device:&mut DiscoveryCredit<'_>)
+    ->Result<Option<DeepRule>,&'static str>{
     let mut children=BTreeMap::new();
     for i in 0..3u32{
         let fit=fit.iter().copied().filter(|r|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
@@ -132,6 +152,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
         let verify=confirm.iter().copied().filter(|(r,_)|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
         if fit.iter().map(|r|r.n).sum::<u64>()<16||discover.iter().map(|(r,_)|r.n).sum::<u64>()<8||verify.iter().map(|(r,_)|r.n).sum::<u64>()<8||
             fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
+        let span=device.begin(discover.iter().map(|&(r,suffix)|(r,root[i as usize].unwrap_or(suffix))))?;
         let mut best=None;let mut best_net=0i64;
         for bank in 0..BANKS{for digit in 0..d{
             let z=ReadFeature{bank,digit};
@@ -142,6 +163,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
                 let parent=root[i as usize].unwrap_or(suffix);
                 signed.add_weight(parent,select(z,&l,r.state,parent),r.y,r.n);
             }
+            let signed=device.score(span,z,&l,signed)?;
             let net=signed.gain as i64-signed.loss as i64;
             if signed.admits()&&net>best_net{best=Some((z,l));best_net=net;}
         }}
@@ -166,7 +188,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
             if l.iter().any(Option::is_some){children.insert(i,Rule{feature:z,leaves:l});}
         }
     }
-    if children.is_empty(){None}else{Some(DeepRule{root:f,children})}
+    Ok(if children.is_empty(){None}else{Some(DeepRule{root:f,children})})
 }
 fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
     let mut out:[Counts;3]=std::array::from_fn(|_|Counts::new());
@@ -250,9 +272,9 @@ impl EventModel{
     /// Freeze each leaf BEFORE confirmation; no refit of that leaf using
     /// confirmation outcomes. Fall back to the stronger suffix control.
     pub fn learn_confirmed(s:&Source,b:Budget)->Result<Self,&'static str>{
-        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b,false)
+        Self::learn_confirmed_observations(s.vocab,&event_observations(s)?,b,false,&mut DiscoveryCredit::native())
     }
-    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool)->Result<Self,&'static str>{
+    fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
         let mass=obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
@@ -280,18 +302,20 @@ impl EventModel{
             if key.0==MISSING||fit.iter().map(|r|r.n).sum::<u64>()<16||discovery.iter().map(|(r,_)|r.n).sum::<u64>()<8||confirm.iter().map(|(r,_)|r.n).sum::<u64>()<8||
                 fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
             gate_tokens+=discovery.iter().map(|(r,_)|r.n).sum::<u64>();audit.tokens+=confirm.iter().map(|(r,_)|r.n).sum::<u64>();
+            let span=device.begin(discovery.iter().copied())?;
             let mut best=None;let mut best_net=0i64;
             for bank in 0..BANKS{for digit in 0..d{
                 let f=ReadFeature{bank,digit};let l=leaves(&table(&fit,f,false));
                 let mut signed=Signed::default();
                 for &(r,y0) in &discovery{signed.add_weight(y0,select(f,&l,r.state,y0),r.y,r.n);}
+                let signed=device.score(span,f,&l,signed)?;
                 let net=signed.gain as i64-signed.loss as i64;
                 if signed.admits()&&net>best_net{best=Some((f,l,signed));best_net=net;}
             }}
             if let Some((f,mut l,signed))=best{
                 audit.discovered_fibres+=1;gate_gain+=signed.gain;gate_loss+=signed.loss;
                 if recursive{
-                    if let Some(r)=recursive_rule(f,&l,&fit,&discovery,&confirm,d,&mut deep_audit){
+                    if let Some(r)=recursive_rule(f,&l,&fit,&discovery,&confirm,d,&mut deep_audit,device)?{
                         live[r.root.bank]=true;
                         for child in r.children.values(){live[child.feature.bank]=true;}
                         deep.insert(key,r);
@@ -334,11 +358,14 @@ impl EventModel{
         Self::learn_weld_observations(s.vocab,&event_observations(s)?,b)
     }
     fn learn_weld_observations(vocab:u32,obs:&[EventObs],b:Budget)->Result<Self,&'static str>{
+        Self::learn_weld_with(vocab,obs,b,&mut DiscoveryCredit::native())
+    }
+    fn learn_weld_with(vocab:u32,obs:&[EventObs],b:Budget,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
         let ordinary=obs.iter().map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
         let (gate,_,_,_,_,_,_,spent)=Fusion::acquire_gate(vocab,&ordinary,b)?;
         drop(ordinary);
         let remaining=b.work.checked_sub(spent).ok_or("weld fusion work budget")?;
-        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true)?;
+        let mut e=Self::learn_confirmed_observations(vocab,obs,Budget{work:remaining,..b},true,device)?;
         // Both consumers share the same full-training geometry by
         // construction. The independent standalone fusion remains a
         // regression oracle; it need not fit a second full model here.

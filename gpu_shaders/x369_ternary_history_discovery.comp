@@ -1,0 +1,31 @@
+#version 450
+// One workgroup owns one original weighted candidate. Input contains
+// actual causal bank addresses and frozen leaf proposals, not scores.
+// No float type, atomics across candidates, or host oracle upload.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Source { uint x[]; };
+layout(std430,binding=6) writeonly buffer Scores { uint scores[]; };
+layout(push_constant) uniform Params { uint width; uint words; uint rows; uint k; } p;
+shared uint gain[64];shared uint loss[64];shared uint disagreements[64];
+const uint NIL=0xffffffffu;
+void main(){
+ uint q=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+ if(q>=p.width||p.words!=3u||p.k!=p.width)return;
+ uint at=6u*p.rows+7u*q;
+ uint start=x[at],count=x[at+1u],bank=x[at+2u],digit=x[at+3u];
+ uint g=0u,l=0u,n=0u;
+ for(uint i=lane;i<count;i+=64u){
+  uint j=6u*(start+i),a=x[j+bank],base=x[j+3u],target=x[j+4u],weight=x[j+5u];
+  if(a==NIL)continue;
+  for(uint b=0u;b<digit;b++)a/=3u;
+  uint candidate=x[at+4u+a%3u];
+  if(candidate==NIL||candidate==base)continue;
+  n+=weight;g+=candidate==target?weight:0u;l+=base==target?weight:0u;
+ }
+ gain[lane]=g;loss[lane]=l;disagreements[lane]=n;barrier();
+ for(uint step=32u;step>0u;step>>=1u){
+  if(lane<step){gain[lane]+=gain[lane+step];loss[lane]+=loss[lane+step];disagreements[lane]+=disagreements[lane+step];}
+  barrier();
+ }
+ if(lane==0u){scores[3u*q]=gain[0];scores[3u*q+1u]=loss[0];scores[3u*q+2u]=disagreements[0];}
+}

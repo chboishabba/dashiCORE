@@ -1149,6 +1149,36 @@ fn run()->R<()>{
             }
             Ok(())
         },
+        Some("history-discovery-plan") if args.len()==6=>{
+            use dashi_native_fourier::x369_history::{EventCredit,parse};
+            let mut raw=Vec::new();fs::File::open(&args[1])?.take((64<<20)+1).read_to_end(&mut raw)?;
+            if raw.len()>64<<20{return fail("history discovery source bytes");}
+            let credit=EventCredit::from_source(&parse(&raw)?)?;
+            let packet=credit.discovery_plan(budget(&args[3..6])?)?;
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[2])?;
+            f.write_all(packet.as_bytes())?;f.sync_all()?;Ok(())
+        },
+        Some("history-discovery-commit") if args.len()==9=>{
+            use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse,encode_source};
+            let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
+                let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
+                if raw.len()>64<<20{return fail("history discovery source bytes");}Ok(parse(&raw)?)
+            };
+            let train=load(&args[1])?;let dev=load(&args[2])?;let id=&args[3];let path=Path::new(&args[5]);
+            let b=budget(&args[6..9])?;
+            if !identity(id){return fail("history discovery identity");}
+            let mut raw=Vec::new();fs::File::open(&args[4])?.take(65_535*12+1).read_to_end(&mut raw)?;
+            let credit=EventCredit::from_source(&train)?;
+            let m=credit.learn_device_discovery(b,&raw)?;
+            let snapshot=m.snapshot(id)?;let reopened=EventModel::restore(&snapshot,id,b)?;
+            let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("device discovery checkpoint parity");}
+            for (p,bytes) in [(path.to_path_buf(),snapshot.into_bytes()),
+                (path.with_extension("credit"),credit.snapshot(id)?),(path.with_extension("evidence"),encode_source(&train)?)]{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+                f.write_all(&bytes)?;f.sync_all()?;
+            }
+            println!("{}",report);Ok(())
+        },
         Some("history-credit-extend") if args.len()==11=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
