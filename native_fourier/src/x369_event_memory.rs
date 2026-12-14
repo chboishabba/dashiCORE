@@ -1,0 +1,300 @@
+//! Bounded learned event-memory extension of the qualified history F/T.
+//! Original Leech-LILA: Anatolii Kornienko, DOI 10.5281/zenodo.18784424.
+//! The trigger family is explicit, not a learned semantic embedding.
+//! Backward selection acquires register/digit dependencies on train only.
+use super::*;
+use std::collections::BTreeMap;
+const BANKS:usize=3;
+#[derive(Clone,Copy)]
+struct EventState{h:History,bank:[u32;BANKS]}
+impl EventState{
+    fn empty()->Self{Self{h:History::empty(),bank:[MISSING;BANKS]}}
+    fn advance(&mut self,x:u32){
+        let old=self.h.0[H-1];
+        if old!=MISSING{self.bank[(old%3) as usize]=old;}
+        self.h.advance(x);
+    }
+    fn digit(&self,bank:usize,digit:usize)->u32{
+        let x=self.bank[bank];
+        if x==MISSING{3}else{x/3u32.pow(digit as u32)%3}
+    }
+}
+#[derive(Clone,Copy)]
+struct EventObs{state:EventState,y:u32,g:u32}
+fn event_observations(s:&Source)->Result<Vec<EventObs>,&'static str>{
+    if !(2..=65536).contains(&s.vocab)||s.rows.is_empty(){return Err("event source domain");}
+    let mut rows=Vec::new();
+    for (g,r) in &s.rows{
+        if r.len()<2||r.iter().any(|&x|x>=s.vocab){return Err("event source row");}
+        let mut state=EventState::empty();
+        for p in r.windows(2){state.advance(p[0]);rows.push(EventObs{state,y:p[1],g:*g});}
+    }
+    Ok(rows)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ReadFeature{bank:usize,digit:usize}
+struct Rule{feature:ReadFeature,leaves:[Option<u32>;3]}
+fn table(rows:&[&EventObs],f:ReadFeature,fit_only:bool)->[Counts;3]{
+    let mut out:[Counts;3]=std::array::from_fn(|_|Counts::new());
+    for r in rows{
+        if fit_only&&gate_held(r.g){continue;}
+        let digit=r.state.digit(f.bank,f.digit);
+        if digit<3{add(&mut out[digit as usize],r.y);}
+    }
+    out
+}
+fn leaves(c:&[Counts;3])->[Option<u32>;3]{
+    std::array::from_fn(|i|if c[i].values().sum::<u64>()>=2{mode(&c[i]).map(|v|v.0)}else{None})
+}
+fn select(f:ReadFeature,l:&[Option<u32>;3],s:EventState,base:u32)->u32{
+    l.get(s.digit(f.bank,f.digit) as usize).copied().flatten().unwrap_or(base)
+}
+pub struct EventModel{
+    model:Model,rules:BTreeMap<Key,Rule>,live:[bool;BANKS],
+    gate_tokens:u64,gate_gain:u64,gate_loss:u64,work:usize,
+}
+impl EventModel{
+    pub fn learn(s:&Source,b:Budget)->Result<Self,&'static str>{
+        let obs=event_observations(s)?;
+        let mut d=1usize;while 3u32.pow(d as u32)<s.vocab{d+=1;}
+        if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("event state carrier");}
+        if obs.len().saturating_mul(12)>b.cells{return Err("event cells budget");}
+        let feature_work=obs.len().checked_mul(BANKS*d*4+16).ok_or("event work overflow")?;
+        let shadow=Source{vocab:s.vocab,rows:s.rows.iter().filter(|(g,_)|!gate_held(*g)).cloned().collect()};
+        if shadow.rows.is_empty()||shadow.rows.len()==s.rows.len(){return Err("event disjoint asset gate");}
+        let remaining=b.work.checked_sub(feature_work).ok_or("event feature budget")?;
+        let base=Model::learn(&shadow,Budget{work:remaining,..b})?;
+        let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
+        for r in &obs{groups.entry(r.state.h.key()).or_default().push(r);}
+        let mut rules=BTreeMap::new();let mut live=[false;BANKS];
+        let mut gate_tokens=0;let mut gate_gain=0;let mut gate_loss=0;
+        for (key,rs) in groups{
+            let fit_groups=rs.iter().filter(|r|!gate_held(r.g)).map(|r|r.g).collect::<BTreeSet<_>>();
+            let val_groups=rs.iter().filter(|r|gate_held(r.g)).map(|r|r.g).collect::<BTreeSet<_>>();
+            let fit=rs.iter().filter(|r|!gate_held(r.g)).count();
+            let val=rs.iter().filter(|r|gate_held(r.g)).map(|&r|(r,base.predict(r.state.h).0)).collect::<Vec<_>>();
+            if key.0==MISSING||fit<16||fit_groups.len()<2||val.len()<8||val_groups.is_empty(){continue;}
+            gate_tokens+=val.len() as u64;
+            let mut best=None;let mut best_net=0i64;
+            for bank in 0..BANKS{for digit in 0..d{
+                let f=ReadFeature{bank,digit};let l=leaves(&table(&rs,f,true));
+                let mut signed=Signed::default();
+                for &(r,y0) in &val{signed.add(y0,select(f,&l,r.state,y0),r.y);}
+                let net=signed.gain as i64-signed.loss as i64;
+                if signed.admits()&&net>best_net{best=Some((f,signed));best_net=net;}
+            }}
+            if let Some((f,signed))=best{
+                live[f.bank]=true;gate_gain+=signed.gain;gate_loss+=signed.loss;
+                rules.insert(key,Rule{feature:f,leaves:leaves(&table(&rs,f,false))});
+            }
+        }
+        let spent=feature_work.checked_add(base.work).ok_or("event total work")?;
+        drop(base);drop(shadow);drop(obs);
+        let model=Model::learn(s,Budget{work:b.work.checked_sub(spent).ok_or("event refit budget")?,..b})?;
+        let work=spent.checked_add(model.work).ok_or("event final work")?;
+        Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work})
+    }
+    fn reference(&self,s:EventState)->u32{
+        let base=self.model.predict(s.h).0;
+        self.rules.get(&s.h.key()).map_or(base,|r|select(r.feature,&r.leaves,s,base))
+    }
+    pub fn report(&self,s:&Source)->Result<String,&'static str>{
+        if s.vocab as usize!=self.model.pack.len(){return Err("event evaluation vocabulary");}
+        let mut exact=0u64;let mut geometry=0u64;let mut suffix=0u64;let mut backoff=0u64;let mut tokens=0u64;
+        let mut signed=Signed::default();let mut relative_suffix=Signed::default();
+        let mut old_context_tokens=0u64;let mut old_context_exact=0u64;let mut old_context_geometry=0u64;
+        let mut reopen=0usize;
+        for (_,row) in &s.rows{
+            let mut live=EventSession::new(self)?;let mut r=EventState::empty();
+            for (i,p) in row.windows(2).enumerate(){
+                if i==row.len()/2{
+                    let words=live.state.as_words().to_vec();
+                    live=EventSession::new(self)?;live.restore(words)?;live.verify(r)?;reopen+=1;
+                }
+                r.advance(p[0]);let y=live.step(p[0])?;live.verify(r)?;
+                if y!=self.reference(r){return Err("event F reference mismatch");}
+                let g=self.model.predict(r.h).0;let a=self.model.suffix(r.h);
+                tokens+=1;exact+=(y==p[1]) as u64;geometry+=(g==p[1]) as u64;
+                suffix+=(a==p[1]) as u64;backoff+=(self.model.backoff(r.h)==p[1]) as u64;
+                signed.add(g,y,p[1]);relative_suffix.add(a,y,p[1]);
+                if r.bank.iter().any(|&x|x!=MISSING){
+                    old_context_tokens+=1;old_context_exact+=(y==p[1]) as u64;old_context_geometry+=(g==p[1]) as u64;
+                }
+            }
+        }
+        if exact+signed.loss!=geometry+signed.gain||exact+relative_suffix.loss!=suffix+relative_suffix.gain{
+            return Err("event signed residual identity");
+        }
+        let mut samples=Vec::new();let mut cycle32=0usize;let mut cycle128=0usize;
+        let mut unique32=0usize;let mut unique128=0usize;let mut repeat8=0usize;let mut baseline_repeat128=0usize;
+        for (_,row) in s.rows.iter().take(64){
+            let mut live=EventSession::new(self)?;let mut r=EventState::empty();
+            let n=row.len().saturating_sub(1).min(4);let prompt=&row[..n];
+            let mut y=0;for &x in prompt{r.advance(x);y=live.step(x)?;live.verify(r)?;}
+            let mut base=r.h;let mut base_seen=BTreeSet::new();let mut base_repeat=false;
+            let mut seen=BTreeSet::new();let mut windows=BTreeSet::new();let mut repeat=false;let mut early=false;let mut out=Vec::new();
+            for i in 0..128{
+                if !base_seen.insert(base){base_repeat=true;}
+                base.advance(self.model.predict(base).0);
+                // State includes exactly the coordinates used by the
+                // transition, not a clock or unused sentinel counter.
+                if !seen.insert(live.state.as_words().to_vec()){repeat=true;if i<32{early=true;}}
+                if y!=self.reference(r){return Err("event generation reference");}
+                out.push(y);
+                r.advance(y);y=live.step(y)?;live.verify(r)?;
+                if i==63{
+                    let words=live.state.as_words().to_vec();live=EventSession::new(self)?;live.restore(words)?;live.verify(r)?;
+                }
+            }
+            let repeated_output=out.windows(8).any(|w|!windows.insert(w.to_vec()));
+            repeat8+=repeated_output as usize;baseline_repeat128+=base_repeat as usize;
+            cycle32+=early as usize;cycle128+=repeat as usize;
+            unique32+=out[..32].iter().copied().collect::<BTreeSet<_>>().len();
+            unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
+            if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],early));}
+        }
+        Ok(format!("{{\"schema\":\"x369.history-event-quality.v1\",\"tokens\":{},\"exact\":{},\"geometry_exact\":{},\"long_suffix_exact\":{},\"two_token_exact\":{},\"geometry_gain\":{},\"geometry_loss\":{},\"suffix_gain\":{},\"suffix_loss\":{},\"older_context_tokens\":{},\"older_context_exact\":{},\"older_context_geometry_exact\":{},\"selected_fibres\":{},\"active_event_banks\":{:?},\"gate_tokens\":{},\"gate_gain\":{},\"gate_loss\":{},\"work_bound\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"baseline_repeated_state_prompts_128\":{},\"repeated_output_8gram_prompts_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
+            tokens,exact,geometry,suffix,backoff,signed.gain,signed.loss,relative_suffix.gain,relative_suffix.loss,
+            old_context_tokens,old_context_exact,old_context_geometry,self.rules.len(),self.live,
+            self.gate_tokens,self.gate_gain,self.gate_loss,self.work,tokens,reopen,s.rows.len().min(64),
+            cycle32,cycle128,baseline_repeat128,repeat8,unique32,unique128,samples.join(",")))
+    }
+}
+struct EventSession<'a>{
+    model:&'a EventModel,native:NativeSession<'a>,state:Field,transition:Program,
+}
+fn push(g:&mut Vec<Gate>,gate:Gate)->usize{let k=g.len();g.push(gate);k}
+fn choose(g:&mut Vec<Gate>,s:usize,n:usize,z:usize,p:usize)->usize{
+    push(g,Gate::Choose{selector:s,negative:n,zero:z,positive:p})
+}
+impl<'a> EventSession<'a>{
+    fn new(model:&'a EventModel)->Result<Self,&'static str>{
+        let native=NativeSession::new(&model.model)?;let d=native.d;let stride=d+1;
+        let live=H*stride;let sentinel=NATIVE_WIDTH-1;
+        let mut t=native.transition.clone();
+        // The original padding gather pointed at the first unused
+        // chronological coordinate; event banks now occupy that space.
+        t.gates[2]=Gate::Gather{source:0,map:(0..NATIVE_WIDTH).map(|i|
+            if i<stride||i>=live{sentinel}else{i-stride}).collect()};
+        let mut out=t.output;
+        let old=(H-1)*stride;
+        let trigger=push(&mut t.gates,Gate::Gather{source:0,map:vec![old;NATIVE_WIDTH]});
+        let presence=push(&mut t.gates,Gate::Gather{source:0,map:vec![old+d;NATIVE_WIDTH]});
+        for bank in 0..BANKS{
+            if !model.live[bank]{continue;}
+            let at=live+bank*stride;
+            let gather=|source:usize|(0..NATIVE_WIDTH).map(|i|
+                if (at..at+stride).contains(&i){source+i-at}else{sentinel}).collect();
+            let saved=push(&mut t.gates,Gate::Gather{source:0,map:gather(at)});
+            let evicted=push(&mut t.gates,Gate::Gather{source:0,map:gather(old)});
+            let mut options=[saved;3];options[bank]=evicted;
+            let hit=choose(&mut t.gates,trigger,options[0],options[1],options[2]);
+            let update=choose(&mut t.gates,presence,saved,saved,hit);
+            out=push(&mut t.gates,Gate::Add(out,update));
+        }
+        t.output=out;
+        Ok(Self{model,native,state:Field::constant(NATIVE_WIDTH,0)?,transition:t})
+    }
+    fn decode(&self,f:&Field)->Result<History,&'static str>{
+        let mut trits=f.trits();let stride=self.native.d+1;let live=H*stride;
+        if f.width()!=NATIVE_WIDTH||trits[(H+BANKS)*stride..].iter().any(|&v|v!=0){return Err("event padding");}
+        for bank in 0..BANKS{
+            let a=live+bank*stride;let slot=&trits[a..a+stride];
+            if !self.model.live[bank]||slot[self.native.d]==0{
+                if slot.iter().any(|&v|v!=0){return Err("event dead or absent register");}
+            }else if slot[self.native.d]!=1||
+                self.model.model.codes.decode(&Field::from_trits(&slot[..self.native.d])?)?%3!=bank as u32{
+                return Err("event register identity");
+            }
+        }
+        trits[live..].fill(0);
+        self.native.decode_history(&Field::from_trits(&trits)?)
+    }
+    fn restore(&mut self,words:Vec<crate::x369::Pair>)->Result<(),&'static str>{
+        let f=Field::from_words(NATIVE_WIDTH,words)?;self.decode(&f)?;self.state=f;Ok(())
+    }
+    fn verify(&self,s:EventState)->Result<(),&'static str>{
+        let mut t=vec![0;NATIVE_WIDTH];let stride=self.native.d+1;
+        for (i,x) in s.h.0.into_iter().chain(s.bank.into_iter().enumerate().map(|(i,x)|
+            if self.model.live[i]{x}else{MISSING})).enumerate(){
+            if x==MISSING{continue;}
+            let at=i*stride;let input=self.native.token_field(x)?.trits();
+            t[at..at+stride].copy_from_slice(&input[..stride]);
+        }
+        if Field::from_trits(&t)?!=self.state{return Err("event T reference mismatch");}Ok(())
+    }
+    fn port(&self,h:History)->Result<Port,&'static str>{
+        let mut f=self.native.program(h)?;
+        if let Some(rule)=self.model.rules.get(&h.key()){
+            // Inline the actual T program into F with input order
+            // swapped: the selected memory is the post-input memory.
+            // No target, counter or future lexical address enters it.
+            let offset=f.gates.len();
+            for g in &self.transition.gates{
+                let r=|i:usize|offset+i;
+                let g=match g{
+                    Gate::Input(i) if *i<2=>Gate::Input(1-*i),
+                    Gate::Gather{source,map}=>Gate::Gather{source:r(*source),map:map.clone()},
+                    Gate::Literal(x)=>Gate::Literal(x.clone()),
+                    Gate::Choose{selector,negative,zero,positive}=>Gate::Choose{selector:r(*selector),
+                        negative:r(*negative),zero:r(*zero),positive:r(*positive)},
+                    Gate::Add(a,b)=>Gate::Add(r(*a),r(*b)),
+                    _=>return Err("event transition lowering"),
+                };
+                f.gates.push(g);
+            }
+            let updated=offset+self.transition.output;
+            let at=(H+rule.feature.bank)*(self.native.d+1);
+            let digit=push(&mut f.gates,Gate::Gather{source:updated,map:vec![at+rule.feature.digit;NATIVE_WIDTH]});
+            let present=push(&mut f.gates,Gate::Gather{source:updated,map:vec![at+self.native.d;NATIVE_WIDTH]});
+            let base=f.output;let mut l=[base;3];
+            for (i,y) in rule.leaves.iter().enumerate(){
+                if let Some(y)=y{l[i]=push(&mut f.gates,Gate::Literal(self.native.token_field(*y)?));}
+            }
+            let out=choose(&mut f.gates,digit,l[0],l[1],l[2]);
+            f.output=choose(&mut f.gates,present,base,base,out);
+        }
+        Ok(Port{output:f,history:self.transition.clone()})
+    }
+    fn step(&mut self,x:u32)->Result<u32,&'static str>{
+        let mut h=self.decode(&self.state)?;h.advance(x);
+        let input=self.native.token_field(x)?;
+        let r=execute_selected(&input,std::slice::from_ref(&self.state),&[self.port(h)?],
+            &Decision{ids:vec![0],signs:vec![1]})?;
+        let next=r.next_history.into_iter().next().ok_or("event next state")?;
+        if self.decode(&next)?!=h{return Err("event chronological mismatch");}
+        let out=self.native.decode_history(&r.unweighted[0])?;
+        if out.0[0]==MISSING||out.0[1]!=MISSING{return Err("event F output");}
+        self.state=next;Ok(out.0[0])
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn x369_event_memory_older_than_eight(){
+        let mut s=Source{vocab:81,rows:Vec::new()};
+        // The final eight inputs are identical for all three labels.
+        // The older token differs only in digit 1, and is evicted into
+        // bank zero when the eighth identical suffix token arrives.
+        for g in 0..20{for a in 0..3{for _ in 0..4{
+            let mut r=vec![3*a];r.extend([70,71,72,73,74,75,76,77]);r.push(10+a);
+            s.rows.push((g,r));
+        }}}
+        let b=Budget{cells:100_000,work:10_000_000,scope:24};
+        let m=EventModel::learn(&s,b).unwrap();
+        assert!(m.live[0]&&m.gate_gain>m.gate_loss);
+        assert!(m.rules.contains_key(&(76,77)));
+        for a in 0..3{
+            let mut live=EventSession::new(&m).unwrap();let mut r=EventState::empty();let mut out=0;
+            for x in [27+3*a,70,71,72,73,74,75,76,77]{
+                r.advance(x);out=live.step(x).unwrap();live.verify(r).unwrap();
+            }
+            assert_eq!(out,10+a);
+            let words=live.state.as_words().to_vec();
+            live=EventSession::new(&m).unwrap();live.restore(words).unwrap();live.verify(r).unwrap();
+        }
+        let report=m.report(&s).unwrap();
+        assert!(report.contains("\"packed_ft_parity_tokens\":2160"));
+    }
+}

@@ -757,6 +757,10 @@ impl Model{
     }
 }
 
+#[path="x369_event_memory.rs"]
+mod event_memory;
+pub use event_memory::EventModel;
+
 #[cfg(test)]
 mod tests{
     use super::*;

@@ -1103,6 +1103,16 @@ fn run()->R<()>{
             };
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
+        Some("history-event-quality") if args.len()==6=>{
+            let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
+                let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
+                if raw.len()>64<<20{return fail("event history bytes");}
+                Ok(dashi_native_fourier::x369_history::parse(&raw)?)
+            };
+            let train=load(&args[1])?;let dev=load(&args[2])?;
+            let m=dashi_native_fourier::x369_history::EventModel::learn(&train,budget(&args[3..6])?)?;
+            println!("{}",m.report(&dev)?);Ok(())
+        },
         Some("history-quality"|"history-fusion-quality") if args.len()==6=>{
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
                 let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
