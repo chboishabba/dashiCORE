@@ -122,7 +122,46 @@ def validator_check(path):
         try:mod.history_discovery_pages(q)
         except ValueError:continue
         raise AssertionError('invalid discovery page envelope admitted')
-    print(f'discovery envelope positive=2; negative={len(refused)}; PASS')
+    large=dict(schema=p['schema'],vocab=3,digits=1,rows=[[0,1,2,0,1,1]],requests=[[0,1,0,0,1,NIL,NIL]]*65535)
+    assert mod.history_discovery_pages(dict(schema=pages['schema'],pages=[large]*4))[1]['candidate_count']==262140
+    try:mod.history_discovery_pages(dict(schema=pages['schema'],pages=[large]*4+[dict(large,requests=large['requests'][:1])]))
+    except ValueError:pass
+    else:raise AssertionError('aggregate overflow admitted')
+    print(f'discovery envelope positive=3; negative={len(refused)+1}; PASS')
+    page_remapping_reference(mod)
+
+
+def page_remapping_reference(mod):
+    # Independent finite control; deliberately small resource caps force
+    # many page boundaries. This tests the representation theorem, not
+    # compiled Rust planning, GLSL, or physical GPU execution.
+    rng=Random(369)
+    checked=page_count=0
+    for _ in range(512):
+        rows=[pack([rng.randrange(81) for _ in range(6)],rng.randrange(81),rng.randrange(1,31)) for _ in range(32)]
+        queries=[]
+        for j in range(128):
+            s=rng.randrange(32);n=rng.randrange(1,min(7,32-s)+1)
+            queries.append([s,n,4,0,rng.randrange(81),rng.randrange(81),NIL])
+        def score(rs,q):
+            a,n,_,_,k,y,_=q
+            subset=[r for r in rs[a:a+n] if r[0]&0x1ffff==k]
+            return sum(r[5] for r in subset if r[4]==y),0,sum(r[5] for r in subset)
+        out=[];cur=[];local=[];spans={};visits=0
+        def page():
+            return dict(schema='x369.history-discovery.v3',vocab=81,digits=4,rows=local[:],requests=cur[:])
+        for q in queries:
+            s,n=q[:2];k=(s,n)
+            if len(cur)+1>11 or visits+n>40 or len(local)+(0 if k in spans else n)>24:
+                out.append(page());cur=[];local=[];spans={};visits=0
+            if k not in spans:spans[k]=len(local);local.extend(rows[s:s+n])
+            cur.append([spans[k],*q[1:]]);visits+=n
+        out.append(page());page_count+=len(out)
+        mod.history_discovery_pages(dict(schema='x369.history-discovery-pages.v1',pages=out))
+        assert [score(p['rows'],q) for p in out for q in p['requests']]==[score(rows,q) for q in queries]
+        assert [(p['rows'][q[0]:q[0]+q[1]],q[1:]) for p in out for q in p['requests']]==[(rows[q[0]:q[0]+q[1]],q[1:]) for q in queries]
+        checked+=len(queries)
+    print(f'independent page remapping={checked}; pages={page_count}; PASS')
 
 
 if __name__=='__main__':
