@@ -1132,7 +1132,16 @@ mod tests{
         assert_eq!(replay.histogram(rows.into_iter(),expected.clone()).unwrap(),expected);
         replay.finish().unwrap();
         let mut wrong=actual;wrong[0][0]+=1;
-        assert!(DiscoveryCredit::replay(&wrong).histogram(rows.into_iter(),expected).is_err());
+        assert!(DiscoveryCredit::replay(&wrong).histogram(rows.into_iter(),expected.clone()).is_err());
+        let mut plan=DiscoveryCredit::record();
+        let span=plan.begin_fit(rows.into_iter().map(|(k,y,n)|([k,MISSING,MISSING,MISSING,MISSING,MISSING],y,n))).unwrap();
+        assert_eq!(plan.raw_histogram(span,0,expected.clone()).unwrap(),expected);
+        let raw=plan.reference_table();
+        let actual=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
+            u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
+        let mut replay=DiscoveryCredit::replay(&actual);
+        assert_eq!(replay.raw_histogram((0,0),0,expected.clone()).unwrap(),expected);
+        replay.finish().unwrap();
     }
     #[test]
     fn x369_local_continuation_preserves_untouched_selected_fibre(){

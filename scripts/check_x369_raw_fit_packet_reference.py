@@ -1,0 +1,115 @@
+"""Raw u17 span packing and shader-index arithmetic, independent CPU oracle."""
+from random import Random
+import argparse
+import importlib.util
+from copy import deepcopy
+
+NIL = 2**32-1
+
+
+def pack(xs, target, n):
+    v = sum((65536 if x == NIL else x) << (17*i) for i, x in enumerate(xs))
+    words = [(v >> (32*i)) & NIL for i in range(4)]
+    words[3] |= 0x80000000
+    return words+[target,n]
+
+
+def address(row, i):
+    pos = 17*i
+    word, offset = divmod(pos, 32)
+    v = row[word] >> offset
+    if offset > 15:
+        v |= (row[word+1] << (32-offset)) & NIL
+    return v & 0x1ffff
+
+
+def digit(v, d):
+    if v == 65536:
+        return 3
+    for _ in range(d):
+        v //= 3
+    return v%3
+
+
+def key(row, code):
+    kind, a, b = code&3, (code>>2)&15, (code>>6)&15
+    if kind == 0:
+        v = address(row,a)
+        return NIL if v == 65536 else v
+    if kind == 1:
+        return digit(address(row,a),b)
+    return digit(address(row,0),a)+4*digit(address(row,1),b)
+
+
+def check():
+    rng=Random(36917)
+    addresses=features=cells=0
+    for vocab in (2,9,81,65536):
+        d=1
+        while 3**d<vocab:
+            d+=1
+        for _ in range(192):
+            xs=[rng.choice([0,vocab-1,NIL,rng.randrange(vocab)]) for _ in range(6)]
+            row=pack(xs,0,1)
+            for i,x in enumerate(xs):
+                assert address(row,i)==(65536 if x==NIL else x)
+                addresses+=1
+                assert key(row,i<<2)==x
+                features+=1
+                for j in range(d):
+                    assert key(row,1|(i<<2)|(j<<6))==(3 if x==NIL else x//3**j%3)
+                    features+=1
+            for i in range(d):
+                for j in range(d):
+                    want=(3 if xs[0]==NIL else xs[0]//3**i%3)+4*(3 if xs[1]==NIL else xs[1]//3**j%3)
+                    assert key(row,2|(i<<2)|(j<<6))==want
+                    features+=1
+        for _ in range(8):
+            rows=[([rng.choice([NIL,rng.randrange(vocab)]) for _ in range(6)],rng.randrange(vocab),rng.randrange(1,20)) for _ in range(68)]
+            packed=[pack(*r) for r in rows]
+            code=1|(rng.randrange(6)<<2)|(rng.randrange(d)<<6)
+            i,j=(code>>2)&15,(code>>6)&15
+            for k in range(4):
+                expected={}
+                mass=0
+                for xs,y,n in rows:
+                    if (3 if xs[i]==NIL else xs[i]//3**j%3)==k:
+                        expected[y]=expected.get(y,0)+n
+                        mass+=n
+                for target,count in expected.items():
+                    g=sum(row[5] for row in packed if key(row,code)==k and row[4]==target)
+                    m=sum(row[5] for row in packed if key(row,code)==k)
+                    assert (g,0,m)==(count,0,mass)
+                    cells+=1
+    print(f'raw addresses={addresses}; raw feature projections={features}; weighted raw cells={cells}; PASS')
+
+
+def validator_check(path):
+    spec=importlib.util.spec_from_file_location('packet',path)
+    mod=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    p=dict(schema='x369.history-discovery.v3',vocab=65536,digits=11,
+           rows=[pack([65535,NIL,0,17,65535,3],65535,2),[0,1,2,0,1,3]],
+           requests=[[0,1,4,0,65535,65535,NIL],[1,1,0,0,1,NIL,NIL]])
+    mod.validate_history_discovery_packet(p)
+    invalid=[]
+    for i,j,v in [(0,0,1),(0,1,2),(0,3,3),(0,3,6<<2),(0,4,65536),(0,5,65536),(0,6,0),(1,0,0),(1,2,4)]:
+        q=deepcopy(p);q['requests'][i][j]=v;invalid.append(q)
+    for i,j,v in [(0,3,0x80000040),(0,5,2_000_001),(1,3,NIL)]:
+        q=deepcopy(p);q['rows'][i][j]=v;invalid.append(q)
+    q=deepcopy(p);q['rows'][0]=pack([65537,0,0,0,0,0],0,1);invalid.append(q)
+    q=deepcopy(p);q['schema']='x369.history-discovery.v2';invalid.append(q)
+    for q in invalid:
+        try:
+            mod.validate_history_discovery_packet(q)
+        except ValueError:
+            continue
+        raise AssertionError('invalid raw fit packet admitted')
+    print(f'raw validator positive=1; negative={len(invalid)}; PASS')
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('--validator');a=p.parse_args()
+    check()
+    if a.validator:
+        validator_check(a.validator)
