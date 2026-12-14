@@ -43,6 +43,7 @@ def main():
               ROOT/"scripts/check_x369_group_confirmation_reference.py",
               ROOT/"scripts/check_x369_histogram_fibre_reference.py",
               ROOT/"scripts/check_x369_raw_fit_packet_reference.py",
+              ROOT/"scripts/check_x369_resident_decision_reference.py",
               ROOT/"scripts/check_x369_local_fibre_reference.py",
               ROOT/"scripts/check_x369_event_locality_reference.py",
               ROOT/"scripts/check_x369_fusion_locality_reference.py",
@@ -113,6 +114,7 @@ def main():
     step("group-confirmation-reference",[sys.executable,ROOT/"scripts/check_x369_group_confirmation_reference.py"])
     step("histogram-fibre-reference",[sys.executable,ROOT/"scripts/check_x369_histogram_fibre_reference.py"])
     step("raw-fit-packet-reference",[sys.executable,ROOT/"scripts/check_x369_raw_fit_packet_reference.py","--validator",ROOT/"gpu_dashi_x369_packet.py"])
+    step("resident-decision-reference",[sys.executable,ROOT/"scripts/check_x369_resident_decision_reference.py","--validator",ROOT/"gpu_dashi_x369_packet.py"])
     step("local-fibre-reference",[sys.executable,ROOT/"scripts/check_x369_local_fibre_reference.py"])
     step("event-locality-reference",[sys.executable,ROOT/"scripts/check_x369_event_locality_reference.py"])
     step("fusion-locality-reference",[sys.executable,ROOT/"scripts/check_x369_fusion_locality_reference.py"])
