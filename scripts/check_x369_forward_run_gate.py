@@ -41,6 +41,7 @@ def main():
               ROOT/"scripts/check_x369_integrated_reference.py",
               ROOT/"scripts/check_x369_weighted_discovery_reference.py",
               ROOT/"scripts/check_x369_group_confirmation_reference.py",
+              ROOT/"scripts/check_x369_histogram_fibre_reference.py",
               ROOT/"scripts/check_x369_local_fibre_reference.py",
               ROOT/"scripts/check_x369_event_locality_reference.py",
               ROOT/"scripts/check_x369_fusion_locality_reference.py",
@@ -109,6 +110,7 @@ def main():
     step("integrated-reference",[sys.executable,ROOT/"scripts/check_x369_integrated_reference.py"])
     step("weighted-discovery-reference",[sys.executable,ROOT/"scripts/check_x369_weighted_discovery_reference.py"])
     step("group-confirmation-reference",[sys.executable,ROOT/"scripts/check_x369_group_confirmation_reference.py"])
+    step("histogram-fibre-reference",[sys.executable,ROOT/"scripts/check_x369_histogram_fibre_reference.py"])
     step("local-fibre-reference",[sys.executable,ROOT/"scripts/check_x369_local_fibre_reference.py"])
     step("event-locality-reference",[sys.executable,ROOT/"scripts/check_x369_event_locality_reference.py"])
     step("fusion-locality-reference",[sys.executable,ROOT/"scripts/check_x369_fusion_locality_reference.py"])

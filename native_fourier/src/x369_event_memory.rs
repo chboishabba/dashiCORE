@@ -1178,6 +1178,10 @@ mod tests{
         assert_eq!(m.fibre_audit.get(&(66,67)),prior.fibre_audit.get(&(66,67)));
         let exact=EventCredit::from_source(&extend_source(&old,&delta).unwrap()).unwrap().learn(b).unwrap();
         assert_eq!(m.snapshot(&id).unwrap(),exact.snapshot(&id).unwrap());
+        let merged=EventCredit::from_source(&extend_source(&old,&delta).unwrap()).unwrap();
+        assert_eq!(credit.marginals,merged.marginals);
+        let restored=EventCredit::restore(&credit.snapshot(&id).unwrap(),&id).unwrap();
+        assert_eq!(restored.marginals,merged.marginals);
         let mut credit=EventCredit::from_source(&old).unwrap();
         let before=credit.snapshot(&id).unwrap();
         assert!(credit.extend_local(EventCredit::from_source(&delta).unwrap(),&prior,Budget{cells:0,..b}).is_err());
