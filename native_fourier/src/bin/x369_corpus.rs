@@ -264,6 +264,95 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
     }
     print_metrics(all,baseline,now.elapsed().as_nanos());Ok(())
 }
+// Matched-prefix quality comparison on the exact admitted all-missing
+// V2 input domain. Reuse the older contextual audit only after proving
+// the source frame is the actual lexical frame (zero support).
+fn parallel_audit_lexical(c:&ParallelCorpus,limit:usize)->R<Corpus>{
+    if !c.transported||limit==0||limit>c.rows.len(){return fail("parallel audit scope");}
+    let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+    let mut rows=Vec::with_capacity(limit);
+    for row in &c.rows[..limit]{
+        if row.is_empty()||row.len()>2||row.iter().any(|s|s.axes.iter().any(|a|*a!=zero)){
+            return fail("parallel audit requires all-missing V2 reset episodes");
+        }
+        let mut r=vec![row[0].token];r.extend(row.iter().map(|s|s.target));rows.push(r);
+    }
+    Ok(Corpus{vocab:c.vocab,rows})
+}
+
+fn parallel_quality(train:&ParallelCorpus,eval:&ParallelCorpus,id:&str,path:&Path,b:Budget)->R<()>{
+    if train.vocab!=eval.vocab||train.width!=eval.width||!train.transported||!eval.transported{
+        return fail("parallel quality source chart identity");
+    }
+    let chart=ParallelChart::new(train.vocab,train.width)?;
+    let a=chart.transported_architecture(train.vocab)?;
+    let bank=restore_arch(path,id,train.vocab,&format!("parallel-panel-v2-w{}",train.width),b)?;
+    let prefix=parallel_audit_lexical(train,bank.windows())?;
+    let development=parallel_audit_lexical(eval,eval.rows.len())?;
+    let zero=[SupportAxis{present:false,positive:false,negative:false,authenticated:false};SUPPORT_AXES];
+    // Check actual input-code/frame correspondence on the entire original
+    // vocabulary, not merely on the observed subset.
+    for token in 0..train.vocab{
+        if chart.frame(&a,token,&zero)?!=a.input_codes.encode(token)?{
+            return fail("parallel audit lexical frame differs from source");
+        }
+    }
+    // Existing contextual comparison; no evaluated label chooses a token.
+    audit(&prefix,&development,&bank,&a,b)?;
+
+    let m=model(&a,&bank,b)?;
+    let mut digit_misses=vec![0u64;chart.lexical_width];
+    let mut position_tokens=[0u64;2];let mut position_exact=[0u64;2];let mut position_invalid=[0u64;2];
+    let mut teacher_total=TokenMetrics::default();
+    for row in &eval.rows{
+        let mut h=a.reset_history()?;
+        for (i,step) in row.iter().enumerate(){
+            let x=chart.frame(&a,step.token,&step.axes)?;
+            let p=m.predict_field(&x,&h)?;
+            let y=m.output_codes.encode(step.target)?;
+            position_tokens[i]+=1;
+            position_exact[i]+=(p.token==Some(step.target)) as u64;
+            position_invalid[i]+=p.token.is_none() as u64;
+            teacher_total.tokens+=1;teacher_total.exact+=(p.token==Some(step.target)) as u64;
+            teacher_total.invalid+=p.token.is_none() as u64;
+            for (j,(u,v)) in p.readout.trits().iter().zip(y.trits()).enumerate(){
+                let miss=(*u!=v) as u64;digit_misses[j]+=miss;teacher_total.trit_loss+=miss;
+            }
+            h=p.next_history;
+        }
+    }
+    // Bounded deterministic development prompt sample. The labels are
+    // never used for autoregressive feedback or token repair.
+    let mut prompts=BTreeSet::new();
+    let mut lengths=Vec::new();let mut invalid_after=vec![0u64;33];
+    let mut first_invalid_example=None;
+    for row in &eval.rows{
+        if prompts.len()==64{break;}
+        let seed=row[0].token;
+        if !prompts.insert(seed){continue;}
+        let mut token=seed;let mut h=a.reset_history()?;let mut n=0usize;
+        for _ in 0..32{
+            let p=m.predict(token,&h)?;
+            if let Some(next)=p.token{token=next;h=p.next_history;n+=1;}
+            else{
+                invalid_after[n]+=1;
+                if first_invalid_example.is_none(){
+                    first_invalid_example=Some((seed,n,p.readout.trits()));
+                }
+                break;
+            }
+        }
+        lengths.push(n);
+    }
+    let complete=lengths.iter().filter(|&&n|n==32).count();
+    let example=first_invalid_example.map_or("null".to_owned(),|(seed,n,trits)|
+        format!("{{\"prompt\":{},\"valid_tokens\":{},\"readout_trits\":{:?}}}",seed,n,trits));
+    println!("{{\"schema\":\"x369.parallel-quality.v1\",\"teacher_tokens\":{},\"teacher_exact\":{},\"teacher_invalid\":{},\"teacher_trit_loss\":{},\"digit_misses\":{:?},\"position_tokens\":{:?},\"position_exact\":{:?},\"position_invalid\":{:?},\"prompt_count\":{},\"horizon\":32,\"completed\":{},\"valid_lengths\":{:?},\"invalid_after\":{:?},\"first_invalid_example\":{}}}",
+        teacher_total.tokens,teacher_total.exact,teacher_total.invalid,teacher_total.trit_loss,digit_misses,
+        position_tokens,position_exact,position_invalid,lengths.len(),complete,lengths,invalid_after,example);
+    Ok(())
+}
+
 // The actual ablated V2 source is a bounded exact histogram of the
 // causal lexical transitions. No evidence-present or longer episode
 // can silently enter this specialized receiver.
@@ -579,6 +668,12 @@ fn run()->R<()>{
             if !identity(id){return fail("parallel corpus identity");}
             parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8])
         },
+        Some("parallel-quality") if args.len()==8=>{
+            let train=parallel_corpus(Path::new(&args[1]))?;
+            let eval=parallel_corpus(Path::new(&args[2]))?;
+            if !identity(&args[3]){return fail("parallel quality corpus identity");}
+            parallel_quality(&train,&eval,&args[3],Path::new(&args[4]),budget(&args[5..8])?)
+        },
         Some("parallel-eval") if args.len()==8=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("parallel corpus identity");}
@@ -664,7 +759,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-session|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-quality|parallel-credit-plan|parallel-credit-session|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}

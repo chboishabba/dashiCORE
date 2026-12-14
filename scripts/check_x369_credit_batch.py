@@ -133,6 +133,13 @@ def main(binary,artifact_dir):
         shutil.copyfile(cp,artifact_dir/"block-model.x369")
         e=call("parallel-eval",src,identity,cp,0,*limits)[0]
         assert e["trit_loss"]==z["trit_loss"]
+        quality,rollout=call("parallel-quality",src,src,identity,cp,*limits)
+        assert quality["evaluation"]["native_exact"]==e["exact"]
+        assert quality["evaluation"]["native_invalid"]==e["invalid"]
+        assert rollout["teacher_exact"]==e["exact"] and rollout["teacher_invalid"]==e["invalid"]
+        assert rollout["teacher_trit_loss"]==e["trit_loss"]==sum(rollout["digit_misses"])
+        assert sum(rollout["position_tokens"])==e["tokens"]
+        assert rollout["prompt_count"]==2 and rollout["completed"]+sum(rollout["invalid_after"])==2
         # Ordinary source projection remains the correctness reference.
         original=call("parallel-train",src,identity,d/"original",2,*limits,"-")
         assert original[-1]["trit_loss"]==z["trit_loss"]
