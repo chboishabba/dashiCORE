@@ -618,18 +618,113 @@ impl<'a> NativeSession<'a>{
         self.state=next;Ok(out.0[0])
     }
 }
+// Backward liveness on the frozen learned consumer graph. Each
+// demanded coordinate (lag,i) forces its whole causal predecessor
+// chain (0..lag,i). Preserve both full lexical routing slots. The
+// global union is conservative across all possible future routes.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Retention{last:Vec<usize>,presence:usize}
+impl Retention{
+    fn derive(m:&Model,d:usize)->Self{
+        let mut last=vec![1;d];
+        for r in m.refined.values(){
+            match r.feature{
+                Feature::Token(l)=>for a in &mut last{*a=(*a).max(l);},
+                Feature::Digit(l,i)=>last[i]=last[i].max(l),
+                Feature::Pair(i,j)=>{last[i]=last[i].max(2);last[j]=last[j].max(3);}
+            }
+        }
+        let presence=*last.iter().max().unwrap();
+        Self{last,presence}
+    }
+    fn mask(&self)->Result<Field,&'static str>{
+        let d=self.last.len();let stride=d+1;
+        Field::from_trits(&(0..NATIVE_WIDTH).map(|i|{
+            let lag=i/stride;let site=i%stride;
+            (lag<H&&if site==d{lag<=self.presence}else{lag<=self.last[site]}) as i8
+        }).collect::<Vec<_>>())
+    }
+    fn active(&self)->usize{self.last.iter().map(|l|l+1).sum::<usize>()+self.presence+1}
+}
+// Only the selected geometry consumer is lowered here. The exact
+// longer-suffix/fusion consumers would need their own dependencies;
+// dropping their history is not justified by this mask.
+struct RetainedSession<'a>{native:NativeSession<'a>,retention:Retention,mask:Field}
+impl<'a> RetainedSession<'a>{
+    fn new(model:&'a Model)->Result<Self,&'static str>{
+        let mut native=NativeSession::new(model)?;
+        let retention=Retention::derive(model,native.d);let mask=retention.mask()?;
+        let p=&mut native.transition;
+        let old=p.output;let k=p.gates.len();p.gates.push(Gate::Literal(mask.clone()));
+        p.gates.push(Gate::Mul(old,k));p.output=k+1;
+        Ok(Self{native,retention,mask})
+    }
+    // Decode only slots whose complete lexical identity is live.
+    // Partial slots are NOT interpreted as token addresses. Native
+    // digit/pair F selectors read their retained trits directly.
+    fn route_history(&self,f:&Field)->Result<History,&'static str>{
+        if f.width()!=NATIVE_WIDTH||f.mul(&self.mask)?!=*f{return Err("retained history dead coordinate");}
+        let t=f.trits();let d=self.native.d;let stride=d+1;
+        let mut out=History::empty();let mut absent=false;
+        for (lag,slot) in t[..H*stride].chunks_exact(stride).enumerate(){
+            let present=slot[d];
+            match present{
+                0 if slot[..d].iter().all(|&v|v==0)=>absent=true,
+                1 if !absent&&lag<=self.retention.presence=>{
+                    if self.retention.last.iter().all(|&l|lag<=l){
+                        out.0[lag]=self.native.model.codes.decode(&Field::from_trits(&slot[..d])?)?;
+                    }
+                },
+                _=>return Err("retained history presence"),
+            }
+        }
+        Ok(out)
+    }
+    fn restore_state(&mut self,words:Vec<crate::x369::Pair>)->Result<(),&'static str>{
+        let f=Field::from_words(NATIVE_WIDTH,words)?;
+        self.route_history(&f)?;self.native.state=f;Ok(())
+    }
+    fn projected(&self,h:History)->Result<Field,&'static str>{
+        let mut trits=vec![0;NATIVE_WIDTH];let d=self.native.d;let stride=d+1;
+        for (lag,&x) in h.0.iter().enumerate(){
+            if x==MISSING{continue;}
+            let at=lag*stride;
+            trits[at..at+d].copy_from_slice(&self.native.model.codes.encode(x)?.trits());
+            trits[at+d]=1;
+        }
+        Field::from_trits(&trits)?.mul(&self.mask)
+    }
+    fn verify_state(&self,h:History)->Result<(),&'static str>{
+        if self.projected(h)?!=self.native.state{return Err("retained T projection mismatch");}Ok(())
+    }
+    fn step(&mut self,x:u32)->Result<u32,&'static str>{
+        let mut route=self.route_history(&self.native.state)?;route.advance(x);
+        let input=self.native.token_field(x)?;
+        let port=Port{output:self.native.program(route)?,history:self.native.transition.clone()};
+        let r=execute_selected(&input,std::slice::from_ref(&self.native.state),&[port],
+            &Decision{ids:vec![0],signs:vec![1]})?;
+        let next=r.next_history.into_iter().next().ok_or("retained port state")?;
+        self.route_history(&next)?;
+        let out=self.native.decode_history(&r.unweighted[0])?;
+        if out.0[0]==MISSING||out.0[1]!=MISSING{return Err("retained F extent");}
+        self.native.state=next;Ok(out.0[0])
+    }
+}
 impl Model{
     pub fn recurrent_report(&self,s:&Source)->Result<String,&'static str>{
         if s.vocab as usize!=self.pack.len(){return Err("recurrent evaluation vocabulary");}
         let mut tokens=0u64;let mut exact=0u64;let mut reopened=0usize;
+        let profile=Retention::derive(self,self.codes.encode(0)?.width());
         for (_,row) in &s.rows{
-            let mut session=NativeSession::new(self)?;let mut h=History::empty();
+            let mut session=RetainedSession::new(self)?;let mut h=History::empty();
             for (i,p) in row.windows(2).enumerate(){
                 if i==row.len()/2{
-                    let words=session.state.as_words().to_vec();
-                    session=NativeSession::new(self)?;session.restore_state(words)?;reopened+=1;
+                    let words=session.native.state.as_words().to_vec();
+                    session=RetainedSession::new(self)?;session.restore_state(words)?;reopened+=1;
+                    session.verify_state(h)?;
                 }
                 h.advance(p[0]);let y=session.step(p[0])?;
+                session.verify_state(h)?;
                 if y!=self.predict(h).0||y!=self.predict_packed(h)?{return Err("recurrent F/T prediction mismatch");}
                 tokens+=1;exact+=(y==p[1]) as u64;
             }
@@ -637,18 +732,18 @@ impl Model{
         let mut samples=Vec::new();let mut repeats32=0usize;let mut repeats128=0usize;
         let mut unique32=0usize;let mut unique128=0usize;
         for (_,row) in s.rows.iter().take(64){
-            let mut session=NativeSession::new(self)?;let n=row.len().saturating_sub(1).min(4);
+            let mut session=RetainedSession::new(self)?;let n=row.len().saturating_sub(1).min(4);
             let prompt=&row[..n];let mut h=History::empty();let mut y=0;
-            for &x in prompt{h.advance(x);y=session.step(x)?;}
+            for &x in prompt{h.advance(x);y=session.step(x)?;session.verify_state(h)?;}
             let mut seen=BTreeSet::new();let mut out=Vec::new();let mut cycle=false;let mut cycle32=false;
             for i in 0..128{
                 if !seen.insert(h){cycle=true;if i<32{cycle32=true;}}
                 if y!=self.predict(h).0{return Err("recurrent generation parity");}
                 out.push(y);
-                h.advance(y);y=session.step(y)?;
+                h.advance(y);y=session.step(y)?;session.verify_state(h)?;
                 if i==63{
-                    let words=session.state.as_words().to_vec();
-                    session=NativeSession::new(self)?;session.restore_state(words)?;
+                    let words=session.native.state.as_words().to_vec();
+                    session=RetainedSession::new(self)?;session.restore_state(words)?;session.verify_state(h)?;
                 }
             }
             repeats32+=cycle32 as usize;repeats128+=cycle as usize;
@@ -656,8 +751,9 @@ impl Model{
             unique128+=out.iter().copied().collect::<BTreeSet<_>>().len();
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?},\"repeated_state\":{}}}",prompt,&out[..32],cycle32));}
         }
-        Ok(format!("{{\"schema\":\"x369.history-recurrent-quality.v1\",\"tokens\":{},\"exact\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"carrier_width\":384,\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
-            tokens,exact,tokens,reopened,s.rows.len().min(64),repeats32,repeats128,unique32,unique128,samples.join(",")))
+        Ok(format!("{{\"schema\":\"x369.history-recurrent-quality.v1\",\"tokens\":{},\"exact\":{},\"packed_ft_parity_tokens\":{},\"reopened_row_states\":{},\"carrier_width\":384,\"retained_history_sites\":{},\"full_history_sites\":{},\"last_live_lag_by_digit\":{:?},\"last_live_presence_lag\":{},\"projected_state_parity_tokens\":{},\"prompt_count\":{},\"repeated_state_prompts_32\":{},\"repeated_state_prompts_128\":{},\"unique_token_sum_32\":{},\"unique_token_sum_128\":{},\"samples\":[{}]}}",
+            tokens,exact,tokens,reopened,profile.active(),H*(profile.last.len()+1),profile.last,profile.presence,tokens,
+            s.rows.len().min(64),repeats32,repeats128,unique32,unique128,samples.join(",")))
     }
 }
 
@@ -739,6 +835,35 @@ mod tests{
             let y=m.predict(h).unwrap();assert!(y<81);
         }}
         assert!(m.report(&train).unwrap().contains("\"schema\":\"x369.history-fusion-quality.v1\""));
+    }
+    #[test]
+    fn x369_history_consumer_relative_transport(){
+        let mut train=Source{vocab:81,rows:Vec::new()};
+        for g in 0..8{for a in 0..3{for z in 0..3{
+            train.rows.push((g,vec![a,z,70,71,10+a+3*z]));
+        }}}
+        let b=Budget{cells:100_000,work:10_000_000,scope:24};
+        let m=Model::learn(&train,b).unwrap();
+        let mut live=RetainedSession::new(&m).unwrap();
+        assert!(live.retention.active()<H*(live.native.d+1));
+        // Exact dependency cone: the learned pair needs digit zero at
+        // lag three, not the full token there. Other learned fibres
+        // may add further requirements, never remove this one.
+        assert!(live.retention.last[0]>=3);
+        let mut full=History::empty();
+        for x in (0..81).cycle().take(256).chain([9,10,70,71]){
+            full.advance(x);
+            assert_eq!(live.step(x).unwrap(),m.predict(full).0);
+            live.verify_state(full).unwrap();
+        }
+        let words=live.native.state.as_words().to_vec();
+        live=RetainedSession::new(&m).unwrap();live.restore_state(words).unwrap();
+        live.verify_state(full).unwrap();
+        let mut bad=live.native.state.trits();bad[NATIVE_WIDTH-1]=1;
+        assert!(live.restore_state(Field::from_trits(&bad).unwrap().as_words().to_vec()).is_err());
+        let mut post=live.route_history(&live.native.state).unwrap();post.advance(70);
+        let port=Port{output:live.native.program(post).unwrap(),history:live.native.transition.clone()};
+        assert!(crate::x369::DevicePorts::lower(NATIVE_WIDTH,&[port]).is_ok());
     }
     #[test]
     fn x369_history_wire_exact_extent(){
