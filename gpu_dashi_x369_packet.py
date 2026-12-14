@@ -278,7 +278,7 @@ def _validate_history_decision_page(p):
         if tag and (y>=vocab or (tag in (10,11) and (k!=0 or ordinal!=0)) or
             (tag in (12,13) and not 1<=ordinal<=6*(1+d)+d*d)):
             raise ValueError("history geometry decision metadata")
-    visits=0
+    visits=0;spans=[]
     for q in requests:
         start,count,kind,digit,*leaves=_ints(q,7)
         if (not start<len(rows) or not 1<=count<=min(65535,len(rows)-start) or
@@ -307,8 +307,13 @@ def _validate_history_decision_page(p):
             if cursor!=len(groups):raise ValueError("history geometry extra feature")
         elif any(r[4] for r in subset):
             raise ValueError("history signed decision metadata")
-        visits+=count
+        visits+=count;spans.append((start,start+count))
         if visits>100_000_000:raise ValueError("history decision visit budget")
+    covered=0
+    for start,end in sorted(spans):
+        if start>covered:raise ValueError("unreferenced history decision rows")
+        covered=max(covered,end)
+    if covered!=len(rows):raise ValueError("unreferenced history decision tail")
     bank=tuple(np.zeros(1,dtype=np.uint32) for _ in range(4))
     h=np.zeros((1,2),dtype=np.uint32)
     data=np.concatenate((np.asarray(rows,dtype=np.uint32).reshape(-1),
