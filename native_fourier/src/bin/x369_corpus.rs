@@ -6,7 +6,7 @@ use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
 use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
-use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,SUPPORT_AXES};
+use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,FutureInputDemand,SUPPORT_AXES};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -215,11 +215,39 @@ fn parallel_episode(chart:&ParallelChart,a:&TaskArchitecture,row:&[ParallelStep]
     Ok(FieldEpisode{initial:a.reset_history()?,steps:row.iter().map(|s|
         Ok((chart.frame(a,s.token,&s.axes)?,s.target))).collect::<Result<Vec<_>,&'static str>>()?})
 }
-fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,resume:&str)->R<()>{
+#[derive(Clone,Copy)]
+struct FuturePolicy{horizon:usize,expert:usize,history_site:usize,input_site:usize,weight:u64}
+impl FuturePolicy{
+    fn parse(args:&[String])->R<Self>{
+        if args.len()!=5{return fail("future policy needs horizon expert history_site input_site weight");}
+        let p=Self{horizon:args[0].parse()?,expert:args[1].parse()?,history_site:args[2].parse()?,
+            input_site:args[3].parse()?,weight:args[4].parse()?};
+        if p.horizon==0||p.horizon>64||p.weight==0{return fail("future horizon/weight");}
+        Ok(p)
+    }
+    fn check(self,c:&ParallelCorpus,a:&TaskArchitecture)->R<()>{
+        if self.expert>=a.network.experts.len()||self.history_site>=c.width||self.input_site>=c.width||
+            !c.rows.iter().any(|r|r.len()>self.horizon){return fail("future policy chart or empty target scope");}
+        Ok(())
+    }
+    fn arch(self,base:&str)->String{
+        format!("{base}-future-v1-h{}-e{}-s{}-i{}-w{}",self.horizon,self.expert,
+            self.history_site,self.input_site,self.weight)
+    }
+    fn demands(self,ep:&FieldEpisode)->Vec<FutureInputDemand>{
+        (0..ep.steps.len().saturating_sub(self.horizon)).map(|t|FutureInputDemand{
+            after_step:t,target_step:t+self.horizon,input_site:self.input_site,
+            history_terms:vec![(1,self.expert,self.history_site)],penalty:Some(self.weight)
+        }).collect()
+    }
+}
+fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,resume:&str,
+    future:Option<FuturePolicy>)->R<()>{
     if max_new==0||max_new>4096{return fail("training update budget");}
     let chart=ParallelChart::new(c.vocab,c.width)?;
     let a=if c.transported{chart.transported_architecture(c.vocab)?}else{chart.architecture(c.vocab)?};
-    let arch=format!("parallel-panel-v{}-w{}",if c.transported{2}else{1},c.width);
+    let base=format!("parallel-panel-v{}-w{}",if c.transported{2}else{1},c.width);
+    let arch=if let Some(p)=future{p.check(c,&a)?;p.arch(&base)}else{base};
     let shape=a.credit_shape()?;
     let mut bank=if resume=="-"{CreditBank::new(&shape,shape.blocks.len())?}
         else{restore_arch(Path::new(resume),id,c.vocab,&arch,b)?};
@@ -229,8 +257,20 @@ fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,res
     let start=bank.windows();let end=start.saturating_add(max_new).min(c.rows.len());
     for row in &c.rows[start..end]{
         let ep=parallel_episode(&chart,&a,row)?;
-        let q=a.unroll_fields_with_penalty(std::slice::from_ref(&ep),Some(1))?;
         let mut next=bank.clone();let now=std::time::Instant::now();
+        if let Some(p)=future{
+            let demands=[p.demands(&ep)];
+            let (s,_,actual)=a.observe_future_fields(&mut next,std::slice::from_ref(&ep),&demands,
+                Some(1),b)?.ok_or("parallel future training hard obstruction")?;
+            let dst=save_arch(dir,id,c.vocab,&arch,&next)?;bank=next;
+            println!("{{\"windows\":{},\"total_windows\":{},\"combined_loss\":{},\"window_token_trit_loss\":{},\"window_future_targets\":{},\"window_future_misses\":{},\"window_future_loss\":{},\"retained_rows\":{},\"retained_factors\":{},\"work\":{},\"charged_cells\":{},\"peak_scope\":{},\"elapsed_ns\":{},\"checkpoint\":\"{}\"}}",
+                bank.windows(),c.rows.len(),s.optimum.loss,actual.token.trit_loss,actual.future_targets,
+                actual.future_misses,actual.future_loss,bank.rows(),bank.factors(),s.work.operations,
+                s.work.cells,s.work.peak_scope,now.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
+            std::io::stdout().flush()?;
+            continue
+        }
+        let q=a.unroll_fields_with_penalty(std::slice::from_ref(&ep),Some(1))?;
         let s=next.observe_consumers(&q.junction,q.learned_blocks,b)?.ok_or("parallel training hard obstruction")?;
         let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
         let actual=m.evaluate_fields(&[ep])?;
@@ -247,22 +287,37 @@ fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,res
     }
     Ok(())
 }
-fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget)->R<()>{
+fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget,future:Option<FuturePolicy>)->R<()>{
     if base>=c.vocab{return fail("baseline address");}
     let chart=ParallelChart::new(c.vocab,c.width)?;
     let a=if c.transported{chart.transported_architecture(c.vocab)?}else{chart.architecture(c.vocab)?};
-    let arch=format!("parallel-panel-v{}-w{}",if c.transported{2}else{1},c.width);
+    let name=format!("parallel-panel-v{}-w{}",if c.transported{2}else{1},c.width);
+    let arch=if let Some(p)=future{p.check(c,&a)?;p.arch(&name)}else{name};
     let bank=restore_arch(path,id,c.vocab,&arch,b)?;
     if bank.windows()==0{return fail("untrained checkpoint");}
     let m=model(&a,&bank,b)?;let now=std::time::Instant::now();let mut all=TokenMetrics::default();
     let mut baseline=0;
+    let(mut future_targets,mut future_misses,mut future_loss,mut objective)=(0u64,0u64,0u64,0u64);
     for row in &c.rows{
         let ep=parallel_episode(&chart,&a,row)?;
-        let z=m.evaluate_fields(&[ep])?;
+        let z=if let Some(p)=future{
+            let demands=[p.demands(&ep)];
+            let x=m.evaluate_future_fields(std::slice::from_ref(&ep),&demands,Some(1))?;
+            future_targets=future_targets.checked_add(x.future_targets).ok_or("evaluation target overflow")?;
+            future_misses=future_misses.checked_add(x.future_misses).ok_or("evaluation miss overflow")?;
+            future_loss=future_loss.checked_add(x.future_loss).ok_or("evaluation future loss overflow")?;
+            objective=objective.checked_add(x.objective).ok_or("evaluation combined loss overflow")?;
+            x.token
+        }else{m.evaluate_fields(&[ep])?};
         all.tokens+=z.tokens;all.exact+=z.exact;all.invalid+=z.invalid;all.trit_loss+=z.trit_loss;
         baseline+=row.iter().filter(|s|s.target==base).count() as u64;
     }
-    print_metrics(all,baseline,now.elapsed().as_nanos());Ok(())
+    if future.is_some(){
+        println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"future_loss\":{},\"combined_loss\":{},\"constant_baseline_exact\":{},\"elapsed_ns\":{}}}",
+            all.tokens,all.exact,all.invalid,all.trit_loss,future_targets,future_misses,future_loss,
+            objective,baseline,now.elapsed().as_nanos());
+    }else{print_metrics(all,baseline,now.elapsed().as_nanos());}
+    Ok(())
 }
 // The actual ablated V2 source is a bounded exact histogram of the
 // causal lexical transitions. No evidence-present or longer episode
@@ -528,15 +583,27 @@ fn run()->R<()>{
             if !identity(&args[2]){return fail("parallel corpus identity");}
             batch_commit(&c,&args[2],args[3].parse()?,Path::new(&args[4]),Path::new(&args[5]),budget(&args[6..9])?)
         },
+        Some("parallel-future-train") if args.len()==14=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
+            if !identity(id){return fail("parallel future corpus identity");}
+            let p=FuturePolicy::parse(&args[9..14])?;
+            parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8],Some(p))
+        },
+        Some("parallel-future-eval") if args.len()==13=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
+            if !identity(id){return fail("parallel future corpus identity");}
+            let p=FuturePolicy::parse(&args[8..13])?;
+            parallel_eval(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,Some(p))
+        },
         Some("parallel-train") if args.len()==9=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("parallel corpus identity");}
-            parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8])
+            parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8],None)
         },
         Some("parallel-eval") if args.len()==8=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("parallel corpus identity");}
-            parallel_eval(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?)
+            parallel_eval(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,None)
         },
         Some("train") if args.len()==9=>{
             // train tokens identity output max_new cells work scope resume-or-
@@ -618,7 +685,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-future-train|parallel-future-eval|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
