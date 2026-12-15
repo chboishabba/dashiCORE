@@ -21,13 +21,28 @@ class ResidentX369(ResidentFourier):
     The existing owner performs the ONE submit/retire and poison handling.
     """
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None,
-                 fence_timeout_ns=90_000_000_000):
+                 fence_timeout_ns=90_000_000_000,prior_credit=None,prior_windows=0):
         self.credit=packet.get('schema') in ('x369.credit-batch.v2','x369.credit-future.v1') if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
         self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
         self.table=self.credit or self.block or self.repair
         bank,h,steps=(validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_generation_packet if self.generation else validate_packet)(packet)
+        self.credit_stream=prior_credit is not None
+        self.credit_cursor=prior_windows
+        self._credit_initialised=False
+        self._credit_ranges=0
+        if self.credit_stream:
+            if (not self.credit or packet["schema"]!="x369.credit-future.v1" or
+                type(prior_windows) is not int or not 0<=prior_windows<=1_000_000 or
+                prior_windows+packet["windows"]>1_000_000 or
+                not isinstance(prior_credit,np.ndarray) or prior_credit.dtype!=np.uint32 or
+                prior_credit.shape!=(packet["digits"],423) or
+                np.any(prior_credit>3*prior_windows)):
+                raise ValueError("bounded future credit predecessor")
+            h=np.ascontiguousarray(prior_credit)
+            self._credit_carrier=tuple(packet[k] for k in ("schema","vocab","width","digits"))
+        elif prior_windows!=0:raise ValueError("unbound credit prefix")
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
         if type(diagnostic) is not bool or type(workspace_limit) is not int or not 0<workspace_limit<=256<<20:
             raise ValueError("X369 resident resource policy")
@@ -102,7 +117,10 @@ class ResidentX369(ResidentFourier):
             a=np.ascontiguousarray(a);buf,n,p=alloc(a.nbytes)
             io=self._alloc(n,True);_write_buffer(d,io[1],a);self._copy(cmd,io[0],buf[0],n)
             self._upload_bytes+=n
-            effects.append((p,"replace",0,n//4));return buf,n,p
+            effects.append((p,"replace",0,n//4));
+            if self.credit_stream and a.size==36*self._credit_carrier[3] and a.ndim==1:
+                self._credit_input_staging=io
+            return buf,n,p
         def snapshot(item,shape,where):
             buf,n,p=item;io=self._alloc(n,True);self._copy(cmd,buf[0],io[0],n)
             self._readback_bytes+=n
@@ -115,6 +133,25 @@ class ResidentX369(ResidentFourier):
             items.append((upload(x),upload(decision),alloc(size)))
         self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
+        if self.credit_stream:
+            # Seed the persistent bank once. Reuse the same allocations,
+            # descriptor set, command and mapped histogram staging on every
+            # retired range; never reupload cumulative credit in this session.
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd,effects)
+            self._credit_init_cmd=cmd
+            cmd=self._command();self._begin(cmd);effects=[]
+            X,_,_=items[0];buf,n,p=X
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+            self._copy(cmd,self._credit_input_staging[0],buf[0],n)
+            effects.append((p,"replace",0,n//4))
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT,
+                vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
         vk.vkCmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,pipeline)
         for i,((x,decision,push),(X,D,Y),ds) in enumerate(zip(steps,items,sets)):
             _,w,_,k=push
@@ -125,10 +162,12 @@ class ResidentX369(ResidentFourier):
             vk.vkUpdateDescriptorSets(d,len(writes),writes,0,None)
             for j,(_,n,p) in enumerate(infos):
                 if (j==0 if self.table else j!=6):effects.append((p,"read",0,n//4))
-            if not self.table:effects.append((H[2],"preserve",0,H[1]//4))
+            if not self.table or self.credit_stream:effects.append((H[2],"preserve",0,H[1]//4))
             effects.append((Y[2],"replace",0,Y[1]//4))
             vk.vkCmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,[ds],0,None)
-            data=vk.ffi.new("uint32_t[4]",[int(v) for v in push])
+            params=[int(v) for v in push]
+            if self.credit_stream:params[2]=0  # explicit persistent mode, mass derived on device
+            data=vk.ffi.new("uint32_t[4]",params)
             vk.vkCmdPushConstants(cmd,layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,data)
             vk.vkCmdDispatch(cmd,k,1,1)
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -148,7 +187,42 @@ class ResidentX369(ResidentFourier):
         vk.vkEndCommandBuffer(cmd)
         self._record_prefix_effects(cmd,effects);self._cmd=cmd
 
+    def run_range(self,packet,start):
+        if not self.credit_stream or self._closed or self._poisoned or self._pending:
+            raise RuntimeError("future credit stream unavailable")
+        self.h.validate_owner()
+        self.h.resident_generation.validate(self._generation_receipt)
+        if type(start) is not int or start!=self.credit_cursor:
+            raise ValueError("noncontiguous future credit range")
+        _,_,steps=validate_credit_packet(packet)
+        if (tuple(packet[k] for k in ("schema","vocab","width","digits"))!=self._credit_carrier or
+            start+packet["windows"]>1_000_000):
+            raise ValueError("future credit stream carrier or prefix bound")
+        # The same device allocation is retained across fences. Host sees
+        # snapshots for independent verification, not to update the bank.
+        began=time.perf_counter();init_ms=0.
+        try:
+            if not self._credit_initialised:
+                init_ms=self._submit(self._credit_init_cmd,timeout_ns=self._fence_timeout_ns)
+                self._credit_initialised=True
+            _write_buffer(self.d,self._credit_input_staging[1],steps[0][0])
+            submit_ms=self._submit(self._cmd,timeout_ns=self._fence_timeout_ns)
+            y=[_read_buffer(self.d,io[1],shape,np.dtype("uint32")) for io,shape in self._output_io]
+        except BaseException:
+            if self._pending:self._quarantine.append(self)
+            # Never retry an ambiguous advanced bank.
+            self._poisoned=True
+            raise
+        self.credit_cursor+=packet["windows"];self._credit_ranges+=1
+        return dict(outputs=y,histories=[],submit_to_fence_ms=submit_ms+init_ms,
+            wall_ms=(time.perf_counter()-began)*1000,
+            submissions=2 if self._credit_ranges==1 else 1,
+            fence_waits=2 if self._credit_ranges==1 else 1,
+            resident_ranges=self._credit_ranges,allocated_payload_bytes=self._bytes,
+            cumulative_device_owned=True,physical_retirement_certified=False)
+
     def run(self):
+        if self.credit_stream:raise RuntimeError("use explicit range admission for persistent credit")
         if self._ran or self._closed or self._poisoned:raise RuntimeError("X369 batch unavailable")
         self._ran=True
         start=time.perf_counter()
