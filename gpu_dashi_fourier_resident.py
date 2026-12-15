@@ -197,7 +197,9 @@ class ResidentFourier:
 
     def _build(self):
         p=self.p;d=self.d
-        props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device).limits
+        dev_props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device)
+        self._dev_props=dev_props
+        props=dev_props.limits
         if (p.capacity*p.dtype.itemsize>props.maxStorageBufferRange or
             (p.capacity+63)//64>props.maxComputeWorkGroupCount[0] or
             props.maxComputeWorkGroupInvocations<64 or props.maxComputeWorkGroupSize[0]<64):

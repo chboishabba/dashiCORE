@@ -177,7 +177,7 @@ def validate_weld_generation_packet(p):
         raise ValueError("weld generation schema")
     width,d,vocab,steps,global_id,live=_ints([p[k] for k in
         ("width","digits","vocab","steps","global","live_mask")],6)
-    if width!=384 or not 1<=d<=11 or not 2<=vocab<=65536 or not 3**(d-1)<vocab<=3**d or not 1<=steps<=128 or global_id>=vocab or live>7:
+    if width!=384 or not 1<=d<=11 or not 2<=vocab<=65536 or not 3**(d-1)<vocab<=3**d or not 1<=steps<=4096 or global_id>=vocab or live>7:
         raise ValueError("weld generation scope")
     nil=0xffffffff
     def addr(x,missing=False):

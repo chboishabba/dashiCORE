@@ -5,7 +5,7 @@ use super::*;
 impl EventModel{
     pub fn device_plan(&self,prompt:&[u32],steps:usize)->Result<(String,String),&'static str>{
         if self.fusion.is_none()||prompt.is_empty()||prompt.len()>64||
-            steps==0||steps>128||prompt.iter().any(|&x|x>=self.model.pack.len() as u32){
+            steps==0||steps>4096||prompt.iter().any(|&x|x>=self.model.pack.len() as u32){
             return Err("weld generation scope");
         }
         let vocab=self.model.pack.len();let digits=self.model.codes.encode(0)?.width();

@@ -133,7 +133,7 @@ uint predict(){
 void main(){
  if(gl_GlobalInvocationID.x!=0u||p.width!=384u||p.words!=12u||p.experts!=1u||p.k!=1u||m[0]!=0u)return;
  digits=m[2];
- if(digits==0u||digits>11u||m[3]<2u||m[3]>65536u||m[4]==0u||m[4]>64u||m[5]==0u||m[5]>128u)return;
+ if(digits==0u||digits>11u||m[3]<2u||m[3]>65536u||m[4]==0u||m[4]>64u||m[5]==0u||m[5]>4096u)return;
  for(uint i=0u;i<11u;i++)slots[i]=uvec2(0u);
  for(uint i=0u;i<m[4];i++)advance(prompt[i]);
  bool stopped=false;
