@@ -1,0 +1,15 @@
+[package]
+name = "dashi-lila-pnf-attachment"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Local source checkout, verified against the immutable donor pin by the
+# run wrapper. Do not add these dependencies to the qualified native crate.
+[dependencies]
+sensiblaw-core = { path = "../../slr/crates/sl-core" }
+sensiblaw-pg-source-store = { path = "../../slr/crates/sl-pg-source-store" }
+sensiblaw-evidential-reopen = { path = "../../slr/crates/sl-evidential-reopen" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
