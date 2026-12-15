@@ -14,7 +14,10 @@ void main(){
  int e=int(q%3u)-1;q/=3u;
  int v=int(q%3u)-1;q/=3u;
  int j=int(q%3u)-1;q/=3u;
- int k=int(q%3u)-1;
+ int k=int(q%3u)-1;q/=3u;
+ int h=int(q%3u)-1;q/=3u;
+ int g=int(q%3u)-1;
+ uint future_misses=0u;
  uint base=site*36u;uint hits=0u;
  for(int x=0;x<3;x++){
   int y=bal(e+v*(x-1))+1;
@@ -22,7 +25,10 @@ void main(){
   for(int z=0;z<3;z++){
    int y2=bal(j+k*(x-1)+v*(z-1))+1;
    hits+=counts[base+9u+uint(9*x+3*z+y2)];
+   if(p.rows==729u && bal(h+g*(x-1))!=z-1){
+    for(int target=0;target<3;target++)future_misses+=counts[base+9u+uint(9*x+3*z+target)];
+   }
   }
  }
- loss[i]=p.transitions-hits;
+ loss[i]=p.transitions-hits+future_misses;
 }
