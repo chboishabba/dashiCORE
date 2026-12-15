@@ -51,8 +51,10 @@ struct Slice{
     level_three_paid:bool,direct_production_activation_paid:bool,
     sentences:Vec<DirectNumericSentenceCandidate>,
 }
-#[derive(Debug,Clone,Eq,PartialEq,Ord,PartialOrd,Serialize)]
-struct Owner{asset:String,group:u32,position:usize}
+#[derive(Debug,Clone,Eq,PartialEq,Ord,PartialOrd,Serialize,Deserialize)]
+struct Owner{asset:String,group:u32,window_start:usize,position:usize}
+#[derive(Serialize,Deserialize)]
+struct PanelRow{owner:Owner,candidate:[u32;3],columns:Vec<usize>}
 #[derive(Debug,Clone,Eq,PartialEq,Ord,PartialOrd,Serialize)]
 enum Coordinate{
     Candidate(u32,u32,u32),
@@ -175,6 +177,7 @@ fn safe_cutoff(tokens:&[(u32,i64,i64)],j:usize)->Option<i64>{
 }
 fn main()->R<()>{
     let args=env::args().skip(1).collect::<Vec<_>>();
+    if args.first().map(String::as_str)==Some("spectral-rank"){return spectral_rank(&args[1..]);}
     ensure(args.len()==5,"usage: bridge ALIGNMENT_RECEIPT SHA256 BINDINGS SHA256 NEW_OUTPUT")?;
     let alignment_path=Path::new(&args[0]).canonicalize()?;
     let alignment_root=alignment_path.parent().ok_or("alignment root")?;
@@ -234,7 +237,7 @@ fn main()->R<()>{
             features.insert(Coordinate::Candidate(x,y,z));
             cells=cells.checked_add(features.len()+last_refs.len()).ok_or("incidence cell count")?;
             ensure(cells<=8_000_000,"incidence budget")?;
-            let owner=Owner{asset:row.asset.clone(),group:row.group,position:row.token_start.checked_add(j).ok_or("source token position")?};
+            let owner=Owner{asset:row.asset.clone(),group:row.group,window_start:row.token_start,position:row.token_start.checked_add(j).ok_or("source token position")?};
             ensure(provenance.insert(owner.clone(),last_refs.clone()).is_none(),"duplicate original occurrence")?;
             incidence_rows.push((owner,features));covered+=1;
         }
@@ -251,12 +254,17 @@ fn main()->R<()>{
     let mut rank=fresh(&out.join("rank.x369"))?;
     writeln!(rank,"X369PNFRANK1 {} {} {}",a.training_identity,a.vocab,candidates.len())?;
     let mut postings=fresh(&out.join("postings.jsonl"))?;
+    let mut panel_rows=fresh(&out.join("panel_rows.jsonl"))?;
+    let panel_columns=panel.columns.iter().enumerate().map(|(i,(c,_))|(c.clone(),i)).collect::<BTreeMap<_,_>>();
     let mut dependencies=Vec::new();
     for ((x,y,z),owners) in &candidates{
         writeln!(rank,"{x} {y} {z} {}",owners.len())?;
         let demand=format!("{x}:{y}:{z}");
         for owner in *owners{
             let factors=&provenance[owner];
+            let support=moments.incidence().row(owner).ok_or("panel owner missing")?;
+            let mut columns=support.iter().filter_map(|c|panel_columns.get(c).copied()).collect::<Vec<_>>();columns.sort_unstable();
+            serde_json::to_writer(&mut panel_rows,&PanelRow{owner:owner.clone(),candidate:[*x,*y,*z],columns})?;writeln!(panel_rows)?;
             serde_json::to_writer(&mut postings,&serde_json::json!({"candidate":[x,y,z],"owner":owner,"source_evidence":factors}))?;
             writeln!(postings)?;
             for f in factors{
@@ -268,7 +276,7 @@ fn main()->R<()>{
             }
         }
     }
-    finish(rank)?;finish(postings)?;
+    finish(rank)?;finish(postings)?;finish(panel_rows)?;
     // Compile the original SLR reverse index, and preserve the exact
     // dependency declarations for later transaction-level delta reopening.
     let index=SparseDependencyIndex::new(&dependencies,&[]);
@@ -295,10 +303,75 @@ fn main()->R<()>{
         "postings_sha256":sha(&fs::read(out.join("postings.jsonl"))?),
         "dependencies_sha256":sha(&fs::read(out.join("dependencies.jsonl"))?),
         "moments_sha256":sha(&fs::read(out.join("moments.json"))?),
+        "panel_rows_sha256":sha(&fs::read(out.join("panel_rows.jsonl"))?),
+        "rank_file":"rank.x369","rank_mode":"full-candidate","rank_represented_transitions":covered,
         "semantic_authority":false,"gpu_executed":false});
     let mut f=fresh(&out.join("receipt.json"))?;serde_json::to_writer_pretty(&mut f,&receipt)?;finish(f)?;
     Ok(())
 }
+// MP proposes selected represented coordinates; the existing native
+// incidence panel, NOT an inferred semantic graph, determines the exact
+// candidate counts. Full provenance stays in the original posting owner.
+fn spectral_rank(args:&[String])->R<()>{
+    ensure(args.len()==4,"usage: spectral-rank BASE_RECEIPT SHA256 PROPOSAL SHA256")?;
+    let base_path=Path::new(&args[0]).canonicalize()?;
+    let root=base_path.parent().ok_or("rank root")?;
+    let proposal_path=Path::new(&args[2]).canonicalize()?;
+    ensure(base_path==root.join("receipt.json")&&proposal_path==root.join("spectral.proposal.json"),
+           "spectral receipt scope")?;
+    let mut receipt:serde_json::Value=serde_json::from_slice(&checked(&base_path,&args[1])?)?;
+    let proposal:serde_json::Value=serde_json::from_slice(&checked(&proposal_path,&args[3])?)?;
+    let string=|v:&serde_json::Value,k:&str|v.get(k).and_then(|x|x.as_str()).map(str::to_owned).ok_or("receipt string");
+    ensure(receipt["schema"]=="x369.slr-pnf-rank.v1"&&receipt["slr_pin"]==DONOR&&
+           receipt["rank_mode"]=="full-candidate"&&receipt["semantic_authority"]==false&&
+           proposal["schema"]=="x369.pnf-mp-proposal.v1"&&proposal["source_rank_receipt_sha256"]==args[1]&&
+           proposal["panel_rows_sha256"]==receipt["panel_rows_sha256"]&&proposal["candidate_only"]==true,
+           "spectral proposal scope")?;
+    let rows_raw=checked(&root.join("panel_rows.jsonl"),&string(&receipt,"panel_rows_sha256")?)?;
+    let moments:serde_json::Value=serde_json::from_slice(&checked(&root.join("moments.json"),&string(&receipt,"moments_sha256")?)?)?;
+    checked(&root.join("rank.x369"),&string(&receipt,"rank_sha256")?)?;
+    let columns=moments["columns"].as_array().ok_or("moment columns")?;
+    let selection=proposal["selected_columns"].as_array().ok_or("spectral columns")?;
+    let mut selected=BTreeSet::new();
+    for i in selection{
+        let i=usize::try_from(i.as_u64().ok_or("spectral index")?)?;
+        ensure(i<columns.len()&&columns[i].as_array().is_some_and(|c|c.len()==2&&c[0].get("Candidate").is_none())&&selected.insert(i),
+               "spectral nonsemantic or duplicate column")?;
+    }
+    ensure(proposal["null_calibrated"]==true||selected.is_empty(),"uncalibrated spectral nomination")?;
+    let vocab=u32::try_from(receipt["vocab"].as_u64().ok_or("rank vocabulary")?)?;
+    let mut counts=BTreeMap::<[u32;3],usize>::new();let mut seen=BTreeSet::new();
+    let mut admitted=0usize;
+    let mut selection_file=fresh(&root.join("spectral.selection.jsonl"))?;
+    for line in std::str::from_utf8(&rows_raw)?.lines(){
+        let row:PanelRow=serde_json::from_str(line)?;
+        ensure(fit(row.owner.group)&&row.owner.position>row.owner.window_start&&
+            row.candidate.iter().all(|&t|t<vocab)&&row.columns.iter().all(|&i|i<columns.len())&&
+            row.columns.windows(2).all(|w|w[0]<w[1])&&seen.insert(row.owner.clone()),"spectral original row")?;
+        if row.columns.iter().any(|i|selected.contains(i)){
+            *counts.entry(row.candidate).or_default()+=1;admitted+=1;
+            serde_json::to_writer(&mut selection_file,&row)?;writeln!(selection_file)?;
+        }
+    }
+    ensure(Some(seen.len() as u64)==moments["n"].as_u64()&&Some(seen.len() as u64)==receipt["represented_transitions"].as_u64(),
+           "spectral full panel coverage")?;
+    finish(selection_file)?;
+    let mut rank=fresh(&root.join("spectral.rank.x369"))?;
+    writeln!(rank,"X369PNFRANK1 {} {} {}",string(&receipt,"training_identity")?,vocab,counts.len())?;
+    for ([x,y,z],n) in &counts{writeln!(rank,"{x} {y} {z} {n}")?;}
+    finish(rank)?;
+    receipt["rank_source_receipt_sha256"]=serde_json::json!(args[1]);
+    receipt["rank_file"]=serde_json::json!("spectral.rank.x369");
+    receipt["rank_mode"]=serde_json::json!("mp-proposal");
+    receipt["rank_represented_transitions"]=serde_json::json!(admitted);
+    receipt["candidate_cells"]=serde_json::json!(counts.len());
+    receipt["rank_sha256"]=serde_json::json!(sha(&fs::read(root.join("spectral.rank.x369"))?));
+    receipt["spectral_proposal_sha256"]=serde_json::json!(args[3]);
+    receipt["spectral_selection_sha256"]=serde_json::json!(sha(&fs::read(root.join("spectral.selection.jsonl"))?));
+    let mut f=fresh(&root.join("spectral.receipt.json"))?;serde_json::to_writer_pretty(&mut f,&receipt)?;finish(f)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
