@@ -1,7 +1,7 @@
 """Frozen factorial PNF structural projection / architecture rollout assay.
 
-No model or policy fitting on development. Structural ordering is an
-untrained ablation, not a learned semantic model. No resident GPU claim.
+No model or policy fitting on development. Structural ordering is a conditional fit-only policy candidate,
+not a learned semantic predicate model. No resident GPU claim.
 """
 from pathlib import Path
 import argparse,json,subprocess,time
@@ -62,6 +62,11 @@ def main():
     require(learned==read(out/"learned-reopen.stdout") and sha(policy)==receipt["policy_sha256"],"learned replay")
     require(all(learned[k]==acquisition[k] for k in ("selected","horizon","structural")),"frozen joint selection")
     receipt["learned"]=learned;save()
+    run("witness",[binary,"history-weld-pnf-witness-report",train,dev,identity,base,context,arch,*limits])
+    witness=read(out/"witness.stdout")
+    require(witness["observed"]+witness["unresolved"]==len(witness["demands"]),"witness partition")
+    require(all((row["count"]>0 and "first_group" in row and "first_scan_ordinal" in row) if row["status"]=="observed" else (row["count"]==0 and row["status"]=="unresolved") for row in witness["demands"]),"witness status")
+    receipt["structural_witness"]=witness;save()
     command=[binary,"history-weld-pnf-joint-report",dev,identity,base,context,arch,rollout,*limits]
     run("report",command);run("reopen",command)
     report=read(out/"report.stdout");receipt["report"]=report;save()
