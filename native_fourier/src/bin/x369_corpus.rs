@@ -614,14 +614,14 @@ fn run()->R<()>{
             if !identity(&args[2]){return fail("parallel corpus identity");}
             batch_commit(&c,&args[2],args[3].parse()?,Path::new(&args[4]),Path::new(&args[5]),budget(&args[6..9])?,args[0]=="parallel-future-credit-commit")
         },
-        Some("parallel-future-credit-eval") if args.len()==7=>{
+        Some("parallel-future-credit-eval"|"parallel-token-future-eval") if args.len()==7=>{
             // Independent evaluation stream; source identity names the
             // training checkpoint, not the held-out labels.
             let c=parallel_corpus(Path::new(&args[1]))?;
             if !identity(&args[2]){return fail("future evaluation checkpoint identity");}
             let h=batch_prefix(&c,c.rows.len())?;
             let b=budget(&args[4..7])?;
-            let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&batch_arch(c.width,true),b)?;
+            let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&batch_arch(c.width,args[0]=="parallel-future-credit-eval"),b)?;
             if bank.windows()==0{return fail("untrained future checkpoint");}
             let chart=ParallelChart::new(c.vocab,c.width)?;
             let a=chart.transported_architecture(c.vocab)?;
@@ -740,7 +740,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-future-train|parallel-future-eval|parallel-credit-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-future-train|parallel-future-eval|parallel-credit-plan|parallel-future-credit-plan|parallel-future-credit-range-plan|parallel-future-credit-merge-range|parallel-future-credit-commit|parallel-future-credit-eval|parallel-token-future-eval|parallel-future-generation-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
