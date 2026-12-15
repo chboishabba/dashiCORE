@@ -1211,9 +1211,10 @@ fn run()->R<()>{
         },
         // Read-only planning for a bounded chained device transaction.
         // Preview artifacts are NOT accepted device checkpoints.
-        Some("history-local-discovery-preview"|"history-local-discovery-seal") if
+        Some("history-local-discovery-preview"|"history-local-discovery-seal"|"history-local-discovery-seal-cached") if
             (args[0]=="history-local-discovery-preview"&&args.len()==12)||
-            (args[0]=="history-local-discovery-seal"&&args.len()==13)=>{
+            (args[0]=="history-local-discovery-seal"&&args.len()==13)||
+            (args[0]=="history-local-discovery-seal-cached"&&args.len()==15)=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
                 let mut raw=Vec::new();fs::File::open(p)?.take(cap as u64+1).read_to_end(&mut raw)?;
@@ -1225,7 +1226,8 @@ fn run()->R<()>{
             let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             let dev=parse(&bytes(&args[4],64<<20)?)?;
-            let (packet,m,audit,transcript)=EventCredit::preview_streamed(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id,args[0]=="history-local-discovery-seal")?;
+            let cache=if args.len()==15{Some((if args[13]=="-"{None}else{Some(Path::new(&args[13]))},Path::new(&args[14])))}else{None};
+            let (packet,m,audit,transcript)=EventCredit::preview_streamed_with_cache(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id,args[0]!="history-local-discovery-preview",cache)?;
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("stream preview reopen parity");}
             for (p,data) in [(Path::new(&args[7]),packet.as_bytes()),(path,raw.as_bytes())]{

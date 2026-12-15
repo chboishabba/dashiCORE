@@ -134,7 +134,7 @@ impl EventCredit{
         if stats[0].mass!=mass{return Err("incremental marginal mass");}
         let mut asset_counts=[0usize;3];
         for &g in self.groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
-        let model=EventModel::extend_weld_fibres(prior,&old_rows,&new_rows,affected,&stats,asset_counts,b,device,false)?;
+        let model=EventModel::extend_weld_fibres(prior,&old_rows,&new_rows,affected,&stats,asset_counts,b,device,false,None)?;
         device.finish()?;
         Ok((model,affected.len(),reused))
     }
@@ -380,7 +380,12 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
 }
 fn stream_local_model(local:&StreamLocal,delta:&EventCredit,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
     ->Result<EventModel,&'static str>{
-    let out=EventModel::extend_weld_fibres(prior,&local.old,&local.new,&delta.fibres,&local.stats,local.asset_counts,b,device,true)?;
+    stream_local_model_cached(local,delta,prior,b,device,None)
+}
+fn stream_local_model_cached(local:&StreamLocal,delta:&EventCredit,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>,
+    cache:Option<&mut FeatureCache>)->Result<EventModel,&'static str>{
+    let out=EventModel::extend_weld_fibres(prior,&local.old,&local.new,&delta.fibres,&local.stats,local.asset_counts,b,device,true,
+        cache.map(|c|(c,&delta.groups)))?;
     if out.retained_cells()>b.cells||out.work as u64>STREAM_AUDIT_WORK{return Err("stream retained receiver extent");}
     device.finish()?;Ok(out)
 }
@@ -421,9 +426,31 @@ impl EventCredit{
     // GPU row and must produce byte-identical model/credit before advancing.
     pub fn preview_streamed(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,new:&Path,new_id:&str,seal:bool)
         ->Result<(String,EventModel,StreamCreditAudit,Option<Vec<u8>>),&'static str>{
-        let local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        Self::preview_streamed_with_cache(old,old_id,delta,prior,b,new,new_id,seal,None)
+    }
+    pub fn preview_streamed_with_cache(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,new:&Path,new_id:&str,seal:bool,
+        cache_paths:Option<(Option<&Path>,&Path)>)
+        ->Result<(String,EventModel,StreamCreditAudit,Option<Vec<u8>>),&'static str>{
+        // Cache consumes part of the existing working-set budget; never
+        // raise the physical or logical caps to make room for it.
+        let cap=FeatureCache::capacity(b);
+        let reserved=if cache_paths.is_some(){cap.saturating_mul(8)}else{0};
+        let local_budget=Budget{cells:b.cells.checked_sub(reserved).ok_or("feature cache reserve")?,..b};
+        let mut local=scan_local(open_credit(old,old_id)?,&delta,prior,local_budget)?;
+        let mut cache=match cache_paths{
+            Some((Some(path),_))=>Some(FeatureCache::open(path,old_id,delta.vocab,cap)?),
+            Some((None,_))=>Some(FeatureCache::empty(delta.vocab,cap)),
+            None=>None,
+        };
         let mut device=if seal{DiscoveryCredit::record_sealed()}else{DiscoveryCredit::record()};
-        let model=stream_local_model(&local,&delta,prior,b,&mut device)?;
+        let model=stream_local_model_cached(&local,&delta,prior,local_budget,&mut device,cache.as_mut())?;
+        if let (Some(store),Some((_,path)))=(cache.as_mut(),cache_paths){
+            store.finish(&delta.fibres);
+            store.write(path,new_id)?;
+            let a=store.audit;
+            local.audit.active_cells=local.audit.active_cells.checked_add(reserved).ok_or("feature cache active cells")?;
+            eprintln!("{{\"schema\":\"x369.feature-cache-audit.v1\",\"hits\":{},\"misses\":{},\"reused_rows\":{},\"delta_rows\":{},\"rebuilt_rows\":{},\"retained_cells\":{},\"dropped\":{},\"capacity\":{}}}",a.hits,a.misses,a.reused_rows,a.delta_rows,a.rebuilt_rows,a.retained_cells,a.dropped,cap);
+        }
         let packet=device.json(delta.vocab)?;
         let transcript=if seal{Some(device.sealed_table()?)}else{None};
         let input=open_credit(old,old_id)?;
@@ -839,14 +866,15 @@ impl EventModel{
         self.fusion_credits.values().map(|v|v.len()).sum::<usize>()
     }
     fn extend_weld_fibres(prior:&Self,old:&[EventObs],new:&[EventObs],affected:&BTreeSet<Key>,
-        stats:&[HistoryMarginal;3],asset_counts:[usize;3],b:Budget,device:&mut DiscoveryCredit<'_>,streamed:bool)
+        stats:&[HistoryMarginal;3],asset_counts:[usize;3],b:Budget,device:&mut DiscoveryCredit<'_>,streamed:bool,
+        mut cache:Option<(&mut FeatureCache,&BTreeSet<u32>)>)
         ->Result<Self,&'static str>{
         fn project(rows:&[EventObs],kind:usize)->Vec<Obs>{
             rows.iter().filter(|r|match kind{0=>true,1=>role(r.g)==2,_=>!gate_held(r.g)})
                 .map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect()
         }
         let old_fusion=prior.fusion_shadow.as_ref().ok_or("local fusion predecessor")?;
-        let fusion=old_fusion.extend_from_fibres(&project(old,2),&project(new,2),affected,&stats[2],b,device,streamed)?;
+        let fusion=old_fusion.extend_from_fibres(&project(old,2),&project(new,2),affected,&stats[2],b,device,streamed,cache.as_mut().map(|(c,g)|(&mut **c,2,*g)))?;
         let gate_mass=stats[0].mass.checked_sub(stats[2].mass).ok_or("local fusion mass")?;
         if gate_mass==0{return Err("fusion needs disjoint training asset groups");}
         let spent=fusion.work.checked_add(gate_mass.saturating_mul(16)).ok_or("local fusion work overflow")?;
@@ -868,8 +896,8 @@ impl EventModel{
         let remaining=if streamed{b.work}else{b.work.checked_sub(spent).ok_or("local weld fusion work budget")?};
         let budget=Budget{work:remaining,..b};
         let base=prior.event_shadow.as_ref().ok_or("local event predecessor")?
-            .extend_from_fibres(&project(old,1),&project(new,1),affected,&stats[1],budget,device,streamed)?;
-        let full=prior.model.extend_from_fibres(&project(old,0),&project(new,0),affected,&stats[0],budget,device,streamed)?;
+            .extend_from_fibres(&project(old,1),&project(new,1),affected,&stats[1],budget,device,streamed,cache.as_mut().map(|(c,g)|(&mut **c,1,*g)))?;
+        let full=prior.model.extend_from_fibres(&project(old,0),&project(new,0),affected,&stats[0],budget,device,streamed,cache.as_mut().map(|(c,g)|(&mut **c,0,*g)))?;
         let mut out=Self::learn_confirmed_fibres(prior.model.pack.len() as u32,new,budget,true,device,
             Some((prior,affected)),Some((base,full,stats[0].mass,asset_counts)),streamed)?;
         out.work=out.work.checked_add(spent).ok_or("local weld work overflow")?;
@@ -1464,6 +1492,12 @@ mod tests{
         let actual=stream_local_model(&local,&delta,&prior,b,&mut z).unwrap();
         assert_eq!(a.reference_table(),z.reference_table());
         assert_eq!(z.sealed_table().unwrap(),z.reference_table());
+        let mut cache=FeatureCache::empty(delta.vocab,FeatureCache::capacity(b));
+        let mut k=DiscoveryCredit::record_sealed();
+        let cached=stream_local_model_cached(&local,&delta,&prior,b,&mut k,Some(&mut cache)).unwrap();
+        assert_eq!(cached.snapshot(&next).unwrap(),actual.snapshot(&next).unwrap());
+        assert_eq!(k.json(delta.vocab).unwrap(),z.json(delta.vocab).unwrap());
+        assert_eq!(k.sealed_table().unwrap(),z.sealed_table().unwrap());
         assert_eq!(a.json(delta.vocab).unwrap(),z.json(delta.vocab).unwrap());
         assert_eq!(expected.snapshot(&next).unwrap(),actual.snapshot(&next).unwrap());
         let mut merged=Vec::new();

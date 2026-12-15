@@ -125,6 +125,9 @@ type Bins=BTreeMap<u32,Counts>;
 #[path="x369_discovery_credit.rs"]
 mod discovery_credit;
 use discovery_credit::DiscoveryCredit;
+#[path="x369_feature_cache.rs"]
+mod feature_cache;
+use feature_cache::FeatureCache;
 fn bins(rows:&[&Obs],feature:Feature,pack:&[u32],fit_only:bool)->Bins{
     let mut b=Bins::new();
     for r in rows{if !fit_only||!held(r.g){add_weight(b.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);}}
@@ -240,6 +243,11 @@ impl Model{
     }
     fn learn_observations_device(vocab:u32,rows:&[Obs],b:Budget,
         reuse:Option<(&Model,&BTreeSet<Key>)>,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
+        Self::learn_observations_device_cached(vocab,rows,b,reuse,device,None)
+    }
+    fn learn_observations_device_cached(vocab:u32,rows:&[Obs],b:Budget,
+        reuse:Option<(&Model,&BTreeSet<Key>)>,device:&mut DiscoveryCredit<'_>,
+        mut cache:Option<(&mut FeatureCache,u32,&BTreeSet<u32>)>)->Result<Self,&'static str>{
         if let Some((old,_))=reuse{if old.pack.len()!=vocab as usize{return Err("local reuse vocabulary");}}
         if rows.is_empty()||rows.iter().any(|r|r.n==0){return Err("empty history observations");}
         let mass=rows.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
@@ -286,11 +294,11 @@ impl Model{
             selected:0,cross_site:0,fit_gain:0,validation_tokens:0,validation_base:0,validation_selected:0,work,fit_asset_groups,validation_asset_groups};
         let mut cells=mass.saturating_mul(8);
         for (key,rs) in two{
-            let mut all=Counts::new();let mut fit=Counts::new();
+            let mut all=Counts::new();let mut fit=Counts::new();let mut validation=Counts::new();
             let mut fit_groups=BTreeSet::new();let mut val_groups=BTreeSet::new();
             for r in &rs{
                 add_weight(&mut all,r.y,r.n);
-                if held(r.g){val_groups.insert(r.g);}else{fit_groups.insert(r.g);add_weight(&mut fit,r.y,r.n);}
+                if held(r.g){val_groups.insert(r.g);add_weight(&mut validation,r.y,r.n);}else{fit_groups.insert(r.g);add_weight(&mut fit,r.y,r.n);}
             }
             m.two.insert(key,mode(&all).unwrap().0);
             let val=rs.iter().filter(|r|held(r.g)).map(|r|r.n).sum::<u64>();
@@ -331,9 +339,15 @@ impl Model{
                     [parent_hits as u32,base_hits as u32,base])?;
                 span
             }else{(0,0)};
+            let delta_rows=cache.as_ref().map(|(_,_,groups)|rs.iter().copied()
+                .filter(|r|groups.contains(&r.g)).collect::<Vec<_>>()).unwrap_or_default();
             for (ordinal,&f) in candidates.iter().enumerate(){
-                let (child,hits)=feature_credit(&rs,f,&m.pack,base);
-                let gain=split_gain(&child,&fit)?;
+                let (gain,hits)=if let Some((store,kind,_))=cache.as_mut(){
+                    store.score(*kind,key,f,&rs,&delta_rows,&m.pack,&fit,&validation,base)?
+                }else{
+                    let (child,hits)=feature_credit(&rs,f,&m.pack,base);
+                    (split_gain(&child,&fit)?,hits)
+                };
                 if gain==0&&!compact{continue;}
                 if compact{
                     compact_ids.push(device.score_index());
@@ -379,7 +393,8 @@ impl Model{
             self.refined.values().map(|r|r.bins.len()+r.bins.values().map(|c|c.len()).sum::<usize>()).sum::<usize>()
     }
     fn extend_from_fibres(&self,old:&[Obs],new:&[Obs],affected:&BTreeSet<Key>,stats:&HistoryMarginal,
-        b:Budget,device:&mut DiscoveryCredit<'_>,streamed:bool)->Result<Self,&'static str>{
+        b:Budget,device:&mut DiscoveryCredit<'_>,streamed:bool,
+        cache:Option<(&mut FeatureCache,u32,&BTreeSet<u32>)>)->Result<Self,&'static str>{
         if stats.mass==0||stats.mass>(if streamed{STREAM_MASS}else{2_000_000})||
             (!streamed&&stats.mass.saturating_mul(8)>b.cells)||b.scope<2{
             return Err("incremental history cell/scope budget");
@@ -396,7 +411,7 @@ impl Model{
         }
         let untouched=BTreeSet::new();
         let before=if old.is_empty(){None}else{Some(Self::learn_observations_reuse(vocab,old,b,Some((self,&untouched)))?)};
-        let after=if new.is_empty(){None}else{Some(Self::learn_observations_device(vocab,new,b,None,device)?)};
+        let after=if new.is_empty(){None}else{Some(Self::learn_observations_device_cached(vocab,new,b,None,device,cache)?)};
         let mut out=self.clone();
         let mut audits=[self.fit_gain,self.validation_tokens,self.validation_base,self.validation_selected];
         if let Some(m)=&before{
