@@ -817,3 +817,46 @@ fn run()->R<()>{
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
+
+
+#[cfg(test)]
+mod future_source_tests{
+    use super::*;
+    #[test]
+    fn semantic_demand_reopens_complete_authenticated_support_not_sign_only(){
+        let chart=ParallelChart::new(3,80).unwrap();
+        let a=chart.transported_architecture(3).unwrap();
+        let missing=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+        let neutral=SupportAxis{present:true,positive:false,negative:false,authenticated:true};
+        let conflict=SupportAxis{present:true,positive:true,negative:true,authenticated:true};
+        let untrusted=SupportAxis{present:true,positive:true,negative:false,authenticated:false};
+        let row=|axis| {
+            let mut axes=[missing;SUPPORT_AXES];axes[0]=axis;axes[1]=untrusted;
+            vec![ParallelStep{token:0,target:1,axes:[missing;SUPPORT_AXES]},
+                 ParallelStep{token:1,target:2,axes}]
+        };
+        let c=ParallelCorpus{vocab:3,width:80,transported:true,rows:vec![row(neutral),row(conflict)]};
+        let p=FuturePolicy::parse_semantic(&["1".into(),"1".into()]).unwrap();
+        p.check(&c,&a).unwrap();
+        assert!(p.train_noncollapse(&c,1).is_err());
+        p.train_noncollapse(&c,2).unwrap();
+        let mut signatures=Vec::new();
+        for row in &c.rows{
+            let ep=parallel_episode(&chart,&a,row).unwrap();
+            let d=p.demands(&ep,&chart).unwrap();
+            assert_eq!(d.len(),5);
+            let x=ep.steps[1].0.trits();
+            signatures.push(d.iter().map(|v|x[v.input_site]).collect::<Vec<_>>());
+            for v in d{
+                assert_eq!((v.after_step,v.target_step),(0,1));
+                assert_eq!(v.history_terms.len(),1);
+                assert_eq!(chart.support_map[v.history_terms[0].2],v.input_site);
+                assert!(v.history_terms[0].2>=2*chart.lexical_width);
+            }
+        }
+        assert_eq!(signatures[0][0],signatures[1][0]);
+        assert_ne!(signatures[0],signatures[1]);
+        let missing_ep=parallel_episode(&chart,&a,&row(missing)).unwrap();
+        assert!(p.demands(&missing_ep,&chart).unwrap().is_empty());
+    }
+}
