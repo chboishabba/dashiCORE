@@ -103,6 +103,24 @@ fn candidates(t:&Tables,geometry:Option<&Model>,state:State,base:u32,depth:usize
     Ok(Candidates{key:[depth as u8,support_bucket(support),deep.1 as u8,support_bucket(deep.2),support_bucket(geom_support)],
         ids:[deep.0,confident.0,mix,fused]})
 }
+// Cheap rejection before constructing any pooled target distribution.
+// This is also the exact key used during independent acquisition.
+fn route_probe(t:&Tables,model:&Model,state:State,depth:usize,support:u64)
+    ->(Route,Option<u32>){
+    let available=state.depth();
+    let mut deepest=(0usize,0u64,None);
+    for d in DEPTHS.into_iter().rev().filter(|&d|d<=available){
+        if let Some(c)=t.get(&state.key(d)){
+            let n=c.values().sum::<u64>();
+            if n>=2{deepest=(d,n,mode(c).map(|x|x.0));break;}
+        }
+    }
+    let geom=model.refined.get(&state.event.h.key())
+        .and_then(|r|r.bins.get(&r.feature.value(state.event.h,&model.pack)))
+        .map_or(0,|c|c.values().sum::<u64>());
+    ([depth as u8,support_bucket(support),deepest.0 as u8,support_bucket(deepest.1),
+        support_bucket(if geom>=2{geom}else{0})],deepest.2)
+}
 fn choose_route(scores:&[Signed;METHODS])->Option<usize>{
     scores.iter().enumerate().filter(|(_,s)|s.admits())
         .max_by_key(|(i,s)|(s.gain-s.loss,std::cmp::Reverse(*i))).map(|(i,_)|i)
@@ -277,10 +295,14 @@ impl ContextResidual{
         let (suffix,d,n)=base.model.suffix_evidence(state.event.h);
         // Every non-suffix intervention remains owned by the existing
         // event/fusion/recursive weld; this is its residual consumer.
-        if original!=suffix{return Ok((original,original,None));}
-        let c=candidates(&self.counts,Some(&base.model),state,suffix,d,n,work,b.work)?;
-        let Some(&i)=self.routes.get(&c.key)else{return Ok((original,original,None));};
-        let y=c.ids[i as usize];
+        if original!=suffix||self.routes.is_empty(){return Ok((original,original,None));}
+        let (key,deep)=route_probe(&self.counts,&base.model,state,d,n);
+        let Some(&i)=self.routes.get(&key)else{return Ok((original,original,None));};
+        let y=if i==0{deep.unwrap_or(original)}else{
+            let c=candidates(&self.counts,Some(&base.model),state,suffix,d,n,work,b.work)?;
+            if c.key!=key{return Err("context route probe mismatch");}
+            c.ids[i as usize]
+        };
         Ok((original,y,if y!=original{Some(i as usize)}else{None}))
     }
     pub fn generate(&self,base:&EventModel,prompt:&[u32],steps:usize,b:Budget)->Result<Vec<u32>,&'static str>{
