@@ -71,7 +71,7 @@ impl FeatureCache{
         if f.metadata().map_err(|_|"feature cache metadata")?.len()>MAX_BYTES as u64{return Err("feature cache byte cap");}
         Self::read(std::io::BufReader::new(f),id,vocab,cap)
     }
-    fn read(mut r:impl Read,id:&str,vocab:u32,cap:usize)->Result<Self,&'static str>{
+    pub(super) fn read(mut r:impl Read,id:&str,vocab:u32,cap:usize)->Result<Self,&'static str>{
         let mut header=vec![0;HEADER.len()+64];
         r.read_exact(&mut header).map_err(|_|"feature cache header")?;
         if id.len()!=64||&header[..HEADER.len()]!=HEADER||&header[HEADER.len()..]!=id.as_bytes()||
@@ -100,7 +100,7 @@ impl FeatureCache{
                         return Err("feature cache histogram order");
                     }
                     mass=mass.checked_add(v).filter(|&m|m<=2_000_000).ok_or("feature cache histogram mass")?;
-                    extent+=1+usize::from(prev.map_or(true,|(old,_)|old!=k));
+                    extent+=1+(prev.map_or(true,|(old,_)|old!=k) as usize);
                     prev=Some((k,y));
                     if cache.old_cells+extent>cache.cap{h=None;}
                     if let Some(h)=h.as_mut(){
@@ -158,7 +158,7 @@ impl FeatureCache{
         out.flush().map_err(|_|"feature cache flush")?;
         out.get_ref().sync_all().map_err(|_|"feature cache sync")
     }
-    fn encode(&self,mut w:impl Write,id:&str)->Result<(),&'static str>{
+    pub(super) fn encode(&self,mut w:impl Write,id:&str)->Result<(),&'static str>{
         if id.len()!=64||!self.old.is_empty()||self.next_cells>self.cap{return Err("feature cache final identity");}
         w.write_all(HEADER).and_then(|_|w.write_all(id.as_bytes())).map_err(|_|"feature cache header write")?;
         for x in [self.vocab,self.next.len() as u32,self.next_cells as u32]{write_word(&mut w,x)?;}

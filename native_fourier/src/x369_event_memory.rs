@@ -1526,6 +1526,43 @@ mod tests{
         assert!(scan_local(CreditReader::open(Cursor::new(&before),&id).unwrap(),&dup,&prior,b).is_err());
     }
     #[test]
+    fn x369_persistent_hot_credit_preserves_complete_second_packet(){
+        use std::io::Cursor;
+        fn source(a:u32,z:u32)->Source{
+            let mut rows=Vec::new();
+            for g in a..z{for i in 0..5u32{
+                rows.push((g,vec![i,20+(g+i)%13,40+i,60,61,10+(g+i)%7]));
+            }}
+            Source{vocab:81,rows}
+        }
+        let b=Budget{cells:10_000_000,work:1_000_000_000,scope:24};
+        let mut credit=EventCredit::from_source(&source(0,80)).unwrap();
+        let mut model=credit.learn(b).unwrap();
+        let mut id="a".repeat(64);
+        let mut cache=FeatureCache::empty(81,250_000);
+        for (a,z,c) in [(80,100,"b"),(100,120,"c")]{
+            let next=c.repeat(64);
+            let delta=EventCredit::from_source(&source(a,z)).unwrap();
+            let bytes=credit.snapshot(&id).unwrap();
+            let local=scan_local(CreditReader::open(Cursor::new(&bytes),&id).unwrap(),&delta,&model,b).unwrap();
+            let mut cold=DiscoveryCredit::record_sealed();
+            let expected=stream_local_model(&local,&delta,&model,b,&mut cold).unwrap();
+            let mut warm=DiscoveryCredit::record_sealed();
+            let actual=stream_local_model_cached(&local,&delta,&model,b,&mut warm,Some(&mut cache)).unwrap();
+            assert_eq!(expected.snapshot(&next).unwrap(),actual.snapshot(&next).unwrap());
+            assert_eq!(cold.json(81).unwrap(),warm.json(81).unwrap());
+            assert_eq!(cold.sealed_table().unwrap(),warm.sealed_table().unwrap());
+            if a==100{assert!(cache.audit.hits>0&&cache.audit.reused_rows>0);}
+            cache.finish(&delta.fibres);
+            assert!(cache.audit.retained_cells>0);
+            let mut archive=Vec::new();cache.encode(&mut archive,&next).unwrap();
+            cache=FeatureCache::read(archive.as_slice(),&next,81,250_000).unwrap();
+            credit.extend(delta).unwrap();model=actual;id=next;
+        }
+        let exact=EventCredit::from_source(&source(0,120)).unwrap().learn(b).unwrap();
+        assert_eq!(model.snapshot(&id).unwrap(),exact.snapshot(&id).unwrap());
+    }
+    #[test]
     fn x369_local_continuation_preserves_untouched_selected_fibre(){
         // Distinct original local fibres in a common lexical chart.
         // The old model must contain an actual selected refinement.
