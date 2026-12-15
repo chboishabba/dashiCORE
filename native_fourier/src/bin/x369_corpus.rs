@@ -1168,6 +1168,30 @@ fn run()->R<()>{
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
             f.write_all(policy.snapshot(id)?.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
         },
+        Some("history-weld-pnf-joint-acquire") if args.len()==12=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureResidual,ArchitectureCredit,RolloutPolicy,parse};
+            let b=budget(&args[9..12])?;let id=&args[2];let basepath=Path::new(&args[3]);
+            let bytes=fs::read(&args[1])?;
+            if bytes!=fs::read(basepath.with_extension("evidence"))?{return fail("joint rollout original source mismatch");}
+            let base=EventModel::restore(&read(basepath,128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let cc=ContextCredit::restore(&fs::read(&args[5])?,id,b)?;
+            let ab=fs::read(&args[6])?;let a=ArchitectureResidual::restore(&ab,id,b)?;
+            let ac=ArchitectureCredit::restore(&fs::read(&args[7])?,id,b)?;
+            if ac.learn(&base,&context,&cc,b)?.snapshot(id)?!=ab{return fail("joint rollout architecture credit mismatch");}
+            let (policy,report)=RolloutPolicy::acquire_joint(&base,&context,&cc,&a,&ac,&parse(&bytes)?,id,b)?;
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[8])?;
+            f.write_all(policy.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
+        },
+        Some("history-weld-pnf-learned-report") if args.len()==10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,RolloutPolicy,parse};
+            let b=budget(&args[7..10])?;let id=&args[2];
+            let base=EventModel::restore(&read(Path::new(&args[3]),128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let architecture=ArchitectureResidual::restore(&fs::read(&args[5])?,id,b)?;
+            let policy=read(Path::new(&args[6]),1024)?;
+            println!("{}",RolloutPolicy::report_acquired_joint(&base,&context,&architecture,&parse(&fs::read(&args[1])?)?,&policy,id,b)?);Ok(())
+        },
         Some("history-weld-pnf-joint-report") if args.len()==10=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,RolloutPolicy,parse};
             let b=budget(&args[7..10])?;let id=&args[2];
