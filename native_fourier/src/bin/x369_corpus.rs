@@ -1168,6 +1168,15 @@ fn run()->R<()>{
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
             f.write_all(policy.snapshot(id)?.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
         },
+        Some("history-weld-pnf-joint-report") if args.len()==10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,RolloutPolicy,parse};
+            let b=budget(&args[7..10])?;let id=&args[2];
+            let base=EventModel::restore(&read(Path::new(&args[3]),128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let architecture=ArchitectureResidual::restore(&fs::read(&args[5])?,id,b)?;
+            let policy=RolloutPolicy::restore(&read(Path::new(&args[6]),1024)?,id)?;
+            println!("{}",policy.joint_report(&base,&context,&architecture,&parse(&fs::read(&args[1])?)?,b)?);Ok(())
+        },
         Some("history-weld-context-rollout-report") if args.len()==9=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,RolloutPolicy,parse};
             let b=budget(&args[6..9])?;let id=&args[2];
