@@ -6,7 +6,7 @@ use super::*;
 
 #[path="x369_context_rollout.rs"]
 mod context_rollout;
-pub use context_rollout::RolloutPolicy;
+pub use context_rollout::{RolloutPolicy,PnfRank};
 #[path="x369_context_architecture.rs"]
 mod context_architecture;
 pub use context_architecture::{ArchitectureResidual,ArchitectureCredit};
