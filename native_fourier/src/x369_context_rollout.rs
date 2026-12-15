@@ -19,13 +19,20 @@ struct View<'a>{
     weld:Option<&'a EventModel>,
     architecture:Option<(&'a ArchitectureResidual,&'a ContextResidual)>,
     structural:bool,
+    fit_architecture:Option<(&'a ArchitectureResidual,&'a ArchitectureCredit)>,
 }
 impl View<'_>{
     fn raw(&self,r:Recurrent,work:&mut usize,b:Budget)->Result<u32,&'static str>{
         if let Some((a,c))=self.architecture{
             return Ok(a.read(self.weld.ok_or("joint rollout weld")?,c,r,work,b)?.1);
         }
-        let s=r.state;
+        let prior=self.context_raw(r.state,work,b)?;
+        if let Some((a,credit))=self.fit_architecture{
+            return a.fit_read(credit,self.counts,self.model,r,prior,work,b);
+        }
+        Ok(prior)
+    }
+    fn context_raw(&self,s:State,work:&mut usize,b:Budget)->Result<u32,&'static str>{
         let (suffix,d,n)=self.model.suffix_evidence(s.event.h);
         let base=self.weld.map_or(suffix,|m|m.reference(s.event));
         if base!=suffix||self.routes.is_empty(){return Ok(base);}
@@ -128,10 +135,12 @@ fn choose(view:&View<'_>,trace:&Trace,r:Recurrent,raw:u32,policy:usize,
     // alternatives by coverage of existing address families. No new token,
     // absence-as-refutation, semantic role, or independent witness claim.
     if view.structural{
-        let (a,_)=view.architecture.ok_or("structural rollout architecture")?;
         let mut ranked=Vec::with_capacity(alternatives.len());
         for (i,&y) in alternatives.iter().enumerate(){
-            let coverage=a.structural_support(r,y,work,b)?.iter().filter(|v|v.is_some()).count();
+            let evidence=if let Some((a,_))=view.architecture{a.structural_support(r,y,work,b)?}
+                else if let Some((a,credit))=view.fit_architecture{a.fit_support(credit,r,y,work,b)?}
+                else{return Err("structural rollout architecture");};
+            let coverage=evidence.iter().filter(|v|v.is_some()).count();
             ranked.push((std::cmp::Reverse(coverage),i,y));
         }
         ranked.sort_unstable();alternatives=ranked.into_iter().map(|(_,_,y)|y).collect();
@@ -223,6 +232,42 @@ fn assay_groups(view:&View<'_>,train:&Source,which:usize,b:Budget)->Result<Group
     }
     Ok(groups)
 }
+// Seven joint candidates: greedy, three original horizons and three
+// structural-evidence orderings. Selection uses fit-only observations,
+// and confirms only the discovery winner. Frozen prior routes were already
+// selected on the same two held roles: this is CONDITIONAL confirmation.
+const JOINT_MODES:usize=7;
+type JointGroups=BTreeMap<u32,[Metrics;JOINT_MODES]>;
+fn joint_mode(i:usize)->(usize,bool){if i<=3{(i,false)}else{(i-3,true)}}
+fn joint_totals(g:&JointGroups)->[Metrics;JOINT_MODES]{
+    let mut m=[Metrics::default();JOINT_MODES];
+    for row in g.values(){for i in 0..JOINT_MODES{m[i].add(row[i]);}}m
+}
+fn joint_admissible(g:&JointGroups,i:usize)->bool{
+    let m=joint_totals(g);let a=m[0];let z=m[i];
+    let positive=g.values().filter(|r|r[i].repeated_grams<r[0].repeated_grams).count();
+    let negative=g.values().filter(|r|r[i].repeated_grams>r[0].repeated_grams).count();
+    positive>=2&&positive>negative&&z.repeated_grams<a.repeated_grams&&z.repeated_prompts<=a.repeated_prompts&&
+        z.unique>=a.unique&&z.supported_pairs+a.tokens/100>=a.supported_pairs&&
+        z.prefix_hits+a.prefix_tokens/100>=a.prefix_hits
+}
+fn joint_group_json(g:&JointGroups)->String{
+    let rows=g.iter().map(|(k,ms)|format!("{{\"group\":{k},\"metrics\":[{}]}}",
+        ms.iter().map(|m|m.json()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>();
+    format!("[{}]",rows.join(","))
+}
+fn joint_groups(mut view:View<'_>,train:&Source,which:usize,b:Budget)->Result<(JointGroups,usize),&'static str>{
+    let mut groups=JointGroups::new();let mut work=0;
+    for (g,row) in balanced(train,which){
+        let entry=groups.entry(g).or_default();
+        for i in 0..JOINT_MODES{
+            let (mode,structural)=joint_mode(i);view.structural=structural;
+            let (_,m)=run(&view,&row[..4],&row[4..],STEPS,mode,&mut work,b)?;
+            entry[i].add(m);
+        }
+    }
+    Ok((groups,work))
+}
 /// Separate generation-only policy. The original context classifier
 /// and its exact teacher-forced result remain frozen.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -239,7 +284,7 @@ impl RolloutPolicy{
         // route identities were previously acquired using the same
         // two held training roles; this is policy confirmation
         // conditional on those frozen routes, not a new test split.
-        let view=View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,architecture:None,structural:false};
+        let view=View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,architecture:None,structural:false,fit_architecture:None};
         let discovery=assay_groups(&view,train,0,b)?;
         let d=sum_groups(&discovery);
         let proposed=(1..POLICIES).filter(|&i|admissible(&discovery,i))
@@ -266,8 +311,48 @@ impl RolloutPolicy{
         ->Result<Vec<u32>,&'static str>{
         if prompt.is_empty()||prompt.len()>4096||steps==0||steps>4096||prompt.iter().any(|&x|x>=model.vocab)||
             base.model.pack.len()!=model.vocab as usize{return Err("rollout generation scope");}
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false};
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
         Ok(run(&view,prompt,&[],steps,self.selected,&mut 0,b)?.0)
+    }
+    pub fn acquire_joint(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
+        a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str,b:Budget)
+        ->Result<(String,String),&'static str>{
+        if !snapshot_identity(id)||train.vocab!=model.vocab||credit.vocab!=model.vocab||credit.mass!=model.mass||
+            train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{return Err("joint rollout lineage");}
+        a.validate_fit(ac,credit)?;
+        let shadow=base.event_shadow.as_ref().ok_or("joint rollout fit shadow")?;
+        let view=||View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
+            architecture:None,structural:false,fit_architecture:Some((a,ac))};
+        let (d,dwork)=joint_groups(view(),train,0,b)?;
+        let totals=joint_totals(&d);
+        let proposed=(1..JOINT_MODES).filter(|&i|joint_admissible(&d,i))
+            .min_by_key(|&i|(totals[i].repeated_prompts,totals[i].repeated_grams,
+                std::cmp::Reverse(totals[i].supported_pairs),std::cmp::Reverse(totals[i].unique),i));
+        let (c,cwork)=joint_groups(view(),train,1,b)?;
+        let selected=proposed.filter(|&i|joint_admissible(&c,i)).unwrap_or(0);
+        let (mode,structural)=joint_mode(selected);
+        let policy=format!("X369PNFROLLOUT1 {id} {selected}\n");
+        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"discovery_work\":{dwork},\"confirmation_work\":{cwork},\"discovery\":{},\"confirmation\":{}}}",
+            proposed.unwrap_or(0),HORIZONS[mode],joint_group_json(&d),joint_group_json(&c));
+        Ok((policy,report))
+    }
+    pub fn report_acquired_joint(base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,
+        raw:&str,id:&str,b:Budget)->Result<String,&'static str>{
+        let mut it=raw.split_whitespace();
+        if !snapshot_identity(id)||it.next()!=Some("X369PNFROLLOUT1")||it.next()!=Some(id){return Err("joint rollout identity");}
+        let selected:usize=number(&mut it)?;
+        if selected>=JOINT_MODES||it.next().is_some()||dev.vocab!=model.vocab{return Err("joint rollout policy");}
+        let (mode,structural)=joint_mode(selected);
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
+            architecture:Some((a,model)),structural,fit_architecture:None};
+        let mut work=0;let mut total=Metrics::default();let mut samples=Vec::new();
+        for (_,row) in dev.rows.iter().take(PROMPTS){
+            let n=row.len().saturating_sub(1).min(4);if n==0{return Err("joint learned prompt");}
+            let (y,m)=run(&view,&row[..n],&row[n..],STEPS,mode,&mut work,b)?;total.add(m);
+            if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"tokens\":{:?}}}",&row[..n],y));}
+        }
+        Ok(format!("{{\"schema\":\"x369.pnf-joint-learned.v1\",\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"work\":{work},\"metrics\":{},\"samples\":[{}]}}",
+            HORIZONS[mode],total.json(),samples.join(",")))
     }
     // Frozen factorial evaluation. Policy was acquired against context, NOT
     // reselected on development. Structural ordering is a separate control.
@@ -281,7 +366,7 @@ impl RolloutPolicy{
             let mut outputs=Vec::new();
             for i in 0..5{
                 let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
-                    architecture:if i>=2{Some((a,model))}else{None},structural:i==4};
+                    architecture:if i>=2{Some((a,model))}else{None},structural:i==4,fit_architecture:None};
                 let policy=if i==0||i==2{0}else{self.selected};let before=work;
                 let (y,m)=run(&view,&row[..n],&row[n..],STEPS,policy,&mut work,b)?;
                 costs[i]+=work-before;totals[i].add(m);outputs.push(y);
@@ -293,8 +378,8 @@ impl RolloutPolicy{
     pub fn report(&self,base:&EventModel,model:&ContextResidual,dev:&Source,b:Budget)->Result<String,&'static str>{
         if dev.vocab!=model.vocab{return Err("rollout development vocabulary");}
         let empty=BTreeMap::new();
-        let baseline=View{counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base),architecture:None,structural:false};
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false};
+        let baseline=View{counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
         let mut work=0;let mut totals=[Metrics::default();3];let mut samples=Vec::new();
         for (_,row) in dev.rows.iter().take(PROMPTS){
             let n=row.len().saturating_sub(1).min(4);
@@ -345,6 +430,16 @@ mod tests{
         groups.get_mut(&5).unwrap()[1].supported_pairs=0;
         assert!(!admissible(&groups,1));
         groups.remove(&5);assert!(!admissible(&groups,1));
+    }
+    #[test]
+    fn x369_rollout_joint_credit_requires_confirmation_and_diversity(){
+        let raw=Metrics{prompts:1,tokens:128,repeated_prompts:1,repeated_grams:8,unique:20,supported_pairs:100,prefix_tokens:16,prefix_hits:3,..Metrics::default()};
+        let repaired=Metrics{repeated_prompts:0,repeated_grams:0,unique:21,..raw};
+        let mut g=JointGroups::new();
+        for k in [1,4]{let mut ms=[raw;JOINT_MODES];ms[5]=repaired;g.insert(k,ms);}
+        assert!(joint_admissible(&g,5));assert_eq!(joint_mode(5),(2,true));
+        g.get_mut(&4).unwrap()[5].unique=0;assert!(!joint_admissible(&g,5));
+        g.remove(&4);assert!(!joint_admissible(&g,5));
     }
     #[test]
     fn x369_rollout_policy_persistence(){
