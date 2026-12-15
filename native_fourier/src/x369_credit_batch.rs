@@ -12,7 +12,7 @@ pub const MEMBERS:usize=2*19683;
 pub const BINS:usize=36;
 pub const CLASSES:usize=81;
 /// Token quotient refined by both coefficients of the first history map.
-pub const FUTURE_CLASSES:usize=729;
+pub const FUTURE_CLASSES:usize=423;
 fn bal(x:i32)->i32{(x+1).rem_euclid(3)-1}
 #[derive(Clone,Debug)]
 pub struct BatchCredit{
@@ -93,20 +93,38 @@ impl BatchCredit{
         if values[6*w]==0{return Err("observable root route empty");}
         Ok((0..d).map(|i|Self::observable_class(self.scope(i).map(|j|values[j]))).collect())
     }
-    /// The joint observer refines the old chart by H,G, with h(x)=H+G*x.
-    /// Its image is not all 729 ambient addresses. Never invent members
-    /// for empty fibres; the original orientation and coefficients survive.
+    /// Joint chart (E,V,J,K,H,G), where h(x)=H+G*x and V=f*G.
+    /// The exact image is 81+324+18, with an explicit original
+    /// preimage for either route sign. Addresses are not learned values.
     pub fn future_class(row:usize)->usize{
-        let c=Self::member(row);
-        let [r,a,b,_,u,_,_,_,_,_]=c.map(i32::from);
-        Self::class(row)+81*(bal(r*u*a)+1) as usize+243*(bal(u*b)+1) as usize
+        let [r,a,b,t,u,aa,bb,uu,e,f]=Self::member(row).map(i32::from);
+        let h=bal(r*u*a);let g=bal(u*b);
+        let ee=bal(e+f*h);let v=bal(f*g);
+        let j=bal(ee+f*t*r*uu*aa);let k=bal(f*t*uu*bb);
+        let base=(ee+1+3*(j+1)+9*(k+1)+27*(h+1)) as usize;
+        if g==0{base}
+        else if v!=0{81+81*((g+1) as usize/2*2+(v+1) as usize/2)+base}
+        else{405+9*((g+1) as usize/2)+(ee+1+3*(h+1)) as usize}
+    }
+    fn future_decode(q:usize)->[i32;6]{
+        let (mut n,v,g)=if q<81{(q,0,0)}
+            else if q<405{
+                let block=(q-81)/81;
+                ((q-81)%81,2*(block%2) as i32-1,2*(block/2) as i32-1)
+            }else{
+                let n=q-405;let e=(n%3) as i32-1;
+                return [e,0,e,0,(n/3%3) as i32-1,2*(n/9) as i32-1];
+            };
+        let mut a=[0i32;4];for x in &mut a{*x=(n%3) as i32-1;n/=3;}
+        let [e,j,k,h]=a;[e,v,j,k,h,g]
     }
     /// Unit-weight future demand for each lexical digit: first post-step
     /// history predicts the actual second input, only on two-step rows.
     /// The second histogram already carries both the later input and label.
     pub fn future_class_loss(&self,digit:usize,q:usize)->u32{
-        let h=(q/81%3) as i32-1;let g=(q/243%3) as i32-1;
-        let base=digit*BINS+9;let mut loss=self.class_loss(digit,q%CLASSES);
+        let [e,v,j,k,h,g]=Self::future_decode(q);
+        let old=(e+1+3*(v+1)+9*(j+1)+27*(k+1)) as usize;
+        let base=digit*BINS+9;let mut loss=self.class_loss(digit,old);
         for x in 0..3{for z in 0..3{
             if bal(h+g*(x as i32-1))!=z as i32-1{
                 for y in 0..3{loss+=self.counts[base+9*x+3*z+y];}
