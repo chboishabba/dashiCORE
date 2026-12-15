@@ -6,7 +6,7 @@ produced actual original observations. No invented parser, no cloud upload.
 Fresh output, per-page checkpoints, 90 second subprocess limits.
 """
 from pathlib import Path
-import argparse, hashlib, json, subprocess, os
+import argparse, hashlib, json, subprocess, os, sys
 
 PIN="6e88fc4ccd07044d6d3310b8e13b6cdcc1008bff"
 ROOT=Path(__file__).resolve().parents[1]
@@ -34,7 +34,7 @@ def run(cmd,cwd):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for n in ("alignment-receipt","source-map","slr-root","output"):
+    for n in ("alignment-receipt","source-map","slr-root","agda-root","output"):
         p.add_argument("--"+n,type=Path,required=True)
     for n in ("alignment-receipt-sha256","source-map-sha256"):
         p.add_argument("--"+n,required=True)
@@ -101,7 +101,12 @@ def main():
     run([bridge_target/"release/dashi-lila-pnf-attachment",alignment,a.alignment_receipt_sha256,
          binding_file,sha(binding_file),out/"rank"],ROOT)
     require(sha(alignment)==a.alignment_receipt_sha256 and sha(a.source_map)==a.source_map_sha256,"source changed")
-    print(json.dumps(dict(rank_receipt=str(out/"rank/receipt.json"),
-                          rank_receipt_sha256=sha(out/"rank/receipt.json")),sort_keys=True))
+    base=out/"rank/receipt.json";proposal=base.parent/"spectral.proposal.json"
+    run([sys.executable,ROOT/"scripts/x369_pnf_mp_propose.py","--agda-root",a.agda_root.resolve(strict=True),
+         "--base-receipt",base,"--base-receipt-sha256",sha(base)],ROOT)
+    run([bridge_target/"release/dashi-lila-pnf-attachment","spectral-rank",base,sha(base),proposal,sha(proposal)],ROOT)
+    spectral=base.parent/"spectral.receipt.json"
+    print(json.dumps(dict(rank_receipt=str(base),rank_receipt_sha256=sha(base),
+                          spectral_rank_receipt=str(spectral),spectral_rank_receipt_sha256=sha(spectral)),sort_keys=True))
 
 if __name__=="__main__":main()
