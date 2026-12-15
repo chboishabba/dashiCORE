@@ -22,7 +22,7 @@ class ResidentX369(ResidentFourier):
     """
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None,
                  fence_timeout_ns=90_000_000_000):
-        self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
+        self.credit=packet.get('schema') in ('x369.credit-batch.v2','x369.credit-future.v1') if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
         self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
