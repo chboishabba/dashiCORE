@@ -1,0 +1,314 @@
+//! Rollout-relative residual receiver for categorical LILA.
+//! Original Leech-LILA: Anatolii Kornienko, DOI 10.5281/zenodo.18784424.
+//! DASHI extension: retained original successor evidence and bounded
+//! forward trajectory viability. This is not continuous GELU equivalence.
+use super::*;
+
+const POLICIES:usize=4;
+const HORIZONS:[usize;POLICIES]=[0,1,4,8];
+const WIDTH:usize=8;
+const PROMPTS:usize=64;
+const STEPS:usize=128;
+const PREFIX:usize=16;
+
+struct View<'a>{
+    counts:&'a Tables,
+    model:&'a Model,
+    routes:&'a BTreeMap<Route,u8>,
+    weld:Option<&'a EventModel>,
+}
+impl View<'_>{
+    fn raw(&self,s:State,work:&mut usize,b:Budget)->Result<u32,&'static str>{
+        let (suffix,d,n)=self.model.suffix_evidence(s.event.h);
+        let base=self.weld.map_or(suffix,|m|m.reference(s.event));
+        if base!=suffix||self.routes.is_empty(){return Ok(base);}
+        let (key,deep)=route_probe(self.counts,self.model,s,d,n);
+        let Some(&i)=self.routes.get(&key)else{return Ok(base);};
+        if i==0{return Ok(deep.unwrap_or(base));}
+        let c=candidates(self.counts,Some(self.model),s,suffix,d,n,work,b.work)?;
+        if c.key!=key{return Err("rollout route probe mismatch");}
+        Ok(c.ids[i as usize])
+    }
+    // Evidence-bearing alternative tokens only. Each candidate is
+    // an actual target of an original context of length at least two.
+    // Prefer deeper support, then normalized target count, then count
+    // and stable lexical address. Do not expand the vocabulary.
+    fn alternatives(&self,s:State,raw:u32,work:&mut usize,b:Budget)->Result<Vec<u32>,&'static str>{
+        let mut rank=BTreeMap::<u32,(usize,u64,u64)>::new();
+        let available=s.depth();
+        for d in DEPTHS.into_iter().rev().filter(|&d|d>=2&&d<=available){
+            let Some(c)=self.counts.get(&s.key(d))else{continue;};
+            charge(work,c.len()+1,b)?;
+            let mass=c.values().sum::<u64>();
+            // Deep exact singleton evidence is usable; very shallow
+            // one-off successors are not used as arbitrary escape noise.
+            for (&y,&n) in c{
+                if y==raw||(d<=3&&n<2){continue;}
+                let value=(d,n*(1<<20)/(mass+2),n);
+                rank.entry(y).and_modify(|z|*z=(*z).max(value)).or_insert(value);
+            }
+            // Once the deepest nonempty support supplies enough
+            // alternatives, lower depths cannot outrank them.
+            if rank.len()>=WIDTH{break;}
+        }
+        let mut v=rank.into_iter().collect::<Vec<_>>();
+        v.sort_unstable_by_key(|&(y,k)|(std::cmp::Reverse(k),y));
+        Ok(v.into_iter().take(WIDTH).map(|(y,_)|y).collect())
+    }
+    fn pair_supported(&self,s:State,y:u32)->bool{
+        s.depth()>=2&&self.counts.get(&s.key(2)).is_some_and(|c|c.contains_key(&y))
+    }
+}
+fn charge(work:&mut usize,n:usize,b:Budget)->Result<(),&'static str>{
+    *work=work.checked_add(n).filter(|&v|v<=b.work).ok_or("rollout work budget")?;
+    Ok(())
+}
+fn gram<const N:usize>(s:State,y:u32)->[u32;N]{
+    std::array::from_fn(|i|if i==N-1{y}else{s.long[N-2-i]})
+}
+#[derive(Default)]
+struct Trace{
+    seen:BTreeSet<[u32;8]>,
+    short:BTreeMap<[u32;4],u32>,
+    produced:usize,
+    repeats:u64,
+}
+impl Trace{
+    fn repeats_next(&self,s:State,y:u32)->bool{
+        self.produced>=7&&self.seen.contains(&gram::<8>(s,y))
+    }
+    fn recurrent(&self,s:State)->bool{
+        if self.produced<4{return false;}
+        let key=std::array::from_fn(|i|s.long[3-i]);
+        self.short.get(&key).copied().unwrap_or(0)>=2
+    }
+    fn append(&mut self,s:State,y:u32){
+        if self.produced>=7&&!self.seen.insert(gram::<8>(s,y)){self.repeats+=1;}
+        if self.produced>=3{*self.short.entry(gram::<4>(s,y)).or_default()+=1;}
+        self.produced+=1;
+    }
+}
+// Exact bounded forward edge, reusing the original prediction
+// receiver. Local virtual windows and retained windows share the
+// same representation. A path is viable until its first recurrence.
+fn viable(view:&View<'_>,trace:&Trace,mut s:State,mut y:u32,horizon:usize,
+    work:&mut usize,b:Budget)->Result<usize,&'static str>{
+    let mut local=BTreeSet::new();
+    for k in 0..horizon{
+        charge(work,1,b)?;
+        if trace.produced+k>=7{
+            let g=gram::<8>(s,y);
+            if trace.seen.contains(&g)||!local.insert(g){return Ok(k);}
+        }
+        s.advance(y);
+        if k+1<horizon{y=view.raw(s,work,b)?;}
+    }
+    Ok(horizon)
+}
+fn choose(view:&View<'_>,trace:&Trace,s:State,raw:u32,policy:usize,
+    work:&mut usize,b:Budget)->Result<(u32,bool),&'static str>{
+    if policy==0{return Ok((raw,false));}
+    // Avoid speculative work on fresh trajectories. Immediate
+    // recurrence is checked unconditionally; anticipatory work is
+    // admitted only after a previously produced 4-gram returns.
+    let horizon=if trace.recurrent(s){HORIZONS[policy]}else{1};
+    if horizon==1&&!trace.repeats_next(s,raw){return Ok((raw,false));}
+    let old=viable(view,trace,s,raw,horizon,work,b)?;
+    if old==horizon{return Ok((raw,false));}
+    let mut best=raw;let mut length=old;
+    for y in view.alternatives(s,raw,work,b)?{
+        let n=viable(view,trace,s,y,horizon,work,b)?;
+        // Strict improvement; stable evidence rank resolves ties.
+        if n>length{best=y;length=n;if n==horizon{break;}}
+    }
+    Ok((best,best!=raw))
+}
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
+struct Metrics{
+    prompts:u64,tokens:u64,repeated_prompts:u64,repeated_grams:u64,unique:u64,
+    supported_pairs:u64,prefix_tokens:u64,prefix_hits:u64,repairs:u64,
+}
+impl Metrics{
+    fn add(&mut self,z:Self){
+        self.prompts+=z.prompts;self.tokens+=z.tokens;self.repeated_prompts+=z.repeated_prompts;
+        self.repeated_grams+=z.repeated_grams;self.unique+=z.unique;self.supported_pairs+=z.supported_pairs;
+        self.prefix_tokens+=z.prefix_tokens;self.prefix_hits+=z.prefix_hits;self.repairs+=z.repairs;
+    }
+    fn json(self)->String{
+        format!("{{\"prompts\":{},\"tokens\":{},\"repeated_prompts\":{},\"repeated_8grams\":{},\"unique_token_sum\":{},\"supported_pairs\":{},\"prefix_tokens\":{},\"prefix_hits\":{},\"repairs\":{}}}",
+            self.prompts,self.tokens,self.repeated_prompts,self.repeated_grams,self.unique,self.supported_pairs,self.prefix_tokens,self.prefix_hits,self.repairs)
+    }
+}
+fn run(view:&View<'_>,prompt:&[u32],target:&[u32],steps:usize,policy:usize,
+    work:&mut usize,b:Budget)->Result<(Vec<u32>,Metrics),&'static str>{
+    let mut s=State::empty();for &x in prompt{s.advance(x);}
+    let mut trace=Trace::default();let mut out=Vec::with_capacity(steps);
+    let mut m=Metrics{prompts:1,tokens:steps as u64,prefix_tokens:target.len().min(PREFIX).min(steps) as u64,..Metrics::default()};
+    for i in 0..steps{
+        charge(work,1,b)?;
+        let raw=view.raw(s,work,b)?;
+        let (y,repaired)=choose(view,&trace,s,raw,policy,work,b)?;
+        m.repairs+=repaired as u64;
+        m.supported_pairs+=view.pair_supported(s,y) as u64;
+        if i<PREFIX&&target.get(i)==Some(&y){m.prefix_hits+=1;}
+        trace.append(s,y);s.advance(y);out.push(y);
+    }
+    m.repeated_grams=trace.repeats;m.repeated_prompts=(trace.repeats>0) as u64;
+    m.unique=out.iter().copied().collect::<BTreeSet<_>>().len() as u64;
+    Ok((out,m))
+}
+type GroupMetrics=BTreeMap<u32,[Metrics;POLICIES]>;
+fn sum_groups(g:&GroupMetrics)->[Metrics;POLICIES]{
+    let mut out=[Metrics::default();POLICIES];
+    for row in g.values(){for i in 0..POLICIES{out[i].add(row[i]);}}
+    out
+}
+fn metrics_json(m:&[Metrics;POLICIES])->String{
+    format!("[{}]",m.iter().map(|x|x.json()).collect::<Vec<_>>().join(","))
+}
+// Predeclared policy acceptance: reduce actual repeated output
+// windows in at least two groups, more positive than negative groups;
+// do not sacrifice more than one percentage point of empirical
+// pair support or the first sixteen reference-token matches.
+fn admissible(g:&GroupMetrics,i:usize)->bool{
+    let m=sum_groups(g);let a=m[0];let z=m[i];
+    let positive=g.values().filter(|r|r[i].repeated_grams<r[0].repeated_grams).count();
+    let negative=g.values().filter(|r|r[i].repeated_grams>r[0].repeated_grams).count();
+    positive>=2&&positive>negative&&z.repeated_grams<a.repeated_grams&&z.repeated_prompts<=a.repeated_prompts&&
+        z.supported_pairs+a.tokens/100>=a.supported_pairs&&z.prefix_hits+a.prefix_tokens/100>=a.prefix_hits
+}
+fn balanced<'a>(source:&'a Source,which:usize)->Vec<(u32,&'a [u32])>{
+    let mut groups=BTreeMap::<u32,Vec<&[u32]>>::new();
+    for (g,row) in &source.rows{if role(*g)==which&&row.len()>4{groups.entry(*g).or_default().push(row);}}
+    let mut out=Vec::new();
+    // First cover distinct original groups, then additional prompts.
+    for j in 0..PROMPTS{
+        let mut added=false;
+        for (&g,rows) in &groups{
+            if let Some(&r)=rows.get(j){out.push((g,r));added=true;}
+            if out.len()==PROMPTS{return out;}
+        }
+        if !added{break;}
+    }
+    out
+}
+fn assay_groups(view:&View<'_>,train:&Source,which:usize,b:Budget)->Result<GroupMetrics,&'static str>{
+    let mut groups=GroupMetrics::new();let mut work=0;
+    for (g,row) in balanced(train,which){
+        let entry=groups.entry(g).or_default();
+        for i in 0..POLICIES{
+            let (_,m)=run(view,&row[..4],&row[4..],STEPS,i,&mut work,b)?;
+            entry[i].add(m);
+        }
+    }
+    Ok(groups)
+}
+/// Separate generation-only policy. The original context classifier
+/// and its exact teacher-forced result remain frozen.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RolloutPolicy{selected:usize}
+impl RolloutPolicy{
+    pub fn acquire(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,train:&Source,b:Budget)
+        ->Result<(Self,String),&'static str>{
+        let shadow=base.event_shadow.as_ref().ok_or("rollout fit shadow")?;
+        if train.vocab!=model.vocab||credit.vocab!=model.vocab||credit.mass!=model.mass||
+            train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{
+            return Err("rollout training identity");
+        }
+        // Count and geometry inputs are fit-role only. The context
+        // route identities were previously acquired using the same
+        // two held training roles; this is policy confirmation
+        // conditional on those frozen routes, not a new test split.
+        let view=View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None};
+        let discovery=assay_groups(&view,train,0,b)?;
+        let d=sum_groups(&discovery);
+        let proposed=(1..POLICIES).filter(|&i|admissible(&discovery,i))
+            .min_by_key(|&i|(d[i].repeated_prompts,d[i].repeated_grams,std::cmp::Reverse(d[i].supported_pairs),i));
+        // Only the proposed policy is eligible for acceptance. No
+        // fallback search or retuning on confirmation outcomes.
+        let confirmation=assay_groups(&view,train,1,b)?;
+        let selected=proposed.filter(|&i|admissible(&confirmation,i)).unwrap_or(0);
+        Ok((Self{selected},format!("{{\"schema\":\"x369.context-rollout-acquisition.v1\",\"horizons\":{:?},\"proposed\":{},\"selected\":{},\"discovery_groups\":{},\"confirmation_groups\":{},\"discovery\":{},\"confirmation\":{}}}",
+            HORIZONS,proposed.unwrap_or(0),selected,discovery.len(),confirmation.len(),metrics_json(&d),metrics_json(&sum_groups(&confirmation)))))
+    }
+    pub fn snapshot(&self,id:&str)->Result<String,&'static str>{
+        if !snapshot_identity(id){return Err("rollout identity");}
+        Ok(format!("X369ROLLOUT1 {id} {}\n",self.selected))
+    }
+    pub fn restore(raw:&str,id:&str)->Result<Self,&'static str>{
+        let mut it=raw.split_whitespace();
+        if !snapshot_identity(id)||it.next()!=Some("X369ROLLOUT1")||it.next()!=Some(id){return Err("rollout identity");}
+        let selected:usize=number(&mut it)?;
+        if selected>=POLICIES||it.next().is_some(){return Err("rollout policy");}
+        Ok(Self{selected})
+    }
+    pub fn generate(&self,base:&EventModel,model:&ContextResidual,prompt:&[u32],steps:usize,b:Budget)
+        ->Result<Vec<u32>,&'static str>{
+        if prompt.is_empty()||prompt.len()>4096||steps==0||steps>4096||prompt.iter().any(|&x|x>=model.vocab)||
+            base.model.pack.len()!=model.vocab as usize{return Err("rollout generation scope");}
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base)};
+        Ok(run(&view,prompt,&[],steps,self.selected,&mut 0,b)?.0)
+    }
+    pub fn report(&self,base:&EventModel,model:&ContextResidual,dev:&Source,b:Budget)->Result<String,&'static str>{
+        if dev.vocab!=model.vocab{return Err("rollout development vocabulary");}
+        let empty=BTreeMap::new();
+        let baseline=View{counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base)};
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base)};
+        let mut work=0;let mut totals=[Metrics::default();3];let mut samples=Vec::new();
+        for (_,row) in dev.rows.iter().take(PROMPTS){
+            let n=row.len().saturating_sub(1).min(4);
+            if n==0{return Err("rollout development prompt");}
+            let prompt=&row[..n];let target=&row[n..];
+            let (a,m)=run(&baseline,prompt,target,STEPS,0,&mut work,b)?;totals[0].add(m);
+            let (z,m)=run(&view,prompt,target,STEPS,0,&mut work,b)?;totals[1].add(m);
+            let (y,m)=run(&view,prompt,target,STEPS,self.selected,&mut work,b)?;totals[2].add(m);
+            if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"baseline\":{:?},\"context\":{:?},\"tokens\":{:?}}}",prompt,a,z,y));}
+        }
+        // Same frozen teacher-forced classifier; report separately
+        // rather than implying the repaired policy has +94 exact hits.
+        let mut exact=0u64;let mut tokens=0u64;let mut signed=Signed::default();
+        visit(dev,None,|_,state,y|{
+            let (a,z,_)=model.read(base,state,&mut work,b)?;
+            exact+=(z==y) as u64;tokens+=1;signed.add(a,z,y);Ok(())
+        })?;
+        Ok(format!("{{\"schema\":\"x369.context-rollout-quality.v1\",\"selected\":{},\"horizon\":{},\"teacher_forced_exact\":{exact},\"teacher_forced_tokens\":{tokens},\"teacher_forced_gain\":{},\"teacher_forced_loss\":{},\"baseline\":{},\"context\":{},\"rollout\":{},\"samples\":[{}]}}",
+            self.selected,HORIZONS[self.selected],signed.gain,signed.loss,totals[0].json(),totals[1].json(),totals[2].json(),samples.join(",")))
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn x369_rollout_repeat_trace_exact(){
+        let mut t=Trace::default();let mut s=State::empty();
+        let row=(0..24).map(|i|i%3).collect::<Vec<u32>>();
+        let mut seen=BTreeSet::new();let mut count=0;
+        for (i,&x) in row.iter().enumerate(){
+            if i>=7{
+                let repeated=!seen.insert(row[i-7..=i].to_vec());
+                assert_eq!(t.repeats_next(s,x),repeated);
+                count+=repeated as u64;
+            }
+            t.append(s,x);s.advance(x);
+        }
+        assert_eq!(t.repeats,count);assert!(t.recurrent(s));
+        assert!(!t.repeats_next(s,4));
+    }
+    #[test]
+    fn x369_rollout_admission_is_group_relative(){
+        let raw=Metrics{prompts:1,tokens:128,repeated_prompts:1,repeated_grams:8,supported_pairs:100,prefix_tokens:16,prefix_hits:3,..Metrics::default()};
+        let repaired=Metrics{repeated_prompts:0,repeated_grams:0,..raw};
+        let mut groups=BTreeMap::from([(0,[raw,repaired,raw,raw]),(5,[raw,repaired,raw,raw])]);
+        assert!(admissible(&groups,1));assert!(!admissible(&groups,2));
+        groups.get_mut(&5).unwrap()[1].supported_pairs=0;
+        assert!(!admissible(&groups,1));
+        groups.remove(&5);assert!(!admissible(&groups,1));
+    }
+    #[test]
+    fn x369_rollout_policy_persistence(){
+        let id="a".repeat(64);let p=RolloutPolicy{selected:2};
+        assert_eq!(RolloutPolicy::restore(&p.snapshot(&id).unwrap(),&id).unwrap(),p);
+        assert!(RolloutPolicy::restore(&format!("X369ROLLOUT1 {id} 4"),&id).is_err());
+    }
+}

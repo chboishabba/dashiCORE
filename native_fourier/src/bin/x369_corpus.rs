@@ -1104,6 +1104,38 @@ fn run()->R<()>{
             };
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
+        Some("history-weld-context-rollout-acquire") if args.len()==10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,RolloutPolicy,parse};
+            let b=budget(&args[7..10])?;let id=&args[2];
+            let basepath=Path::new(&args[3]);
+            let trainbytes=fs::read(&args[1])?;
+            if trainbytes!=fs::read(basepath.with_extension("evidence"))?{return fail("rollout base evidence mismatch");}
+            let train=parse(&trainbytes)?;
+            let base=EventModel::restore(&read(basepath,128<<20)?,id,b)?;
+            let model=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let credit=ContextCredit::restore(&fs::read(&args[5])?,id,b)?;
+            let (policy,report)=RolloutPolicy::acquire(&base,&model,&credit,&train,b)?;
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
+            f.write_all(policy.snapshot(id)?.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
+        },
+        Some("history-weld-context-rollout-report") if args.len()==9=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,RolloutPolicy,parse};
+            let b=budget(&args[6..9])?;let id=&args[2];
+            let base=EventModel::restore(&read(Path::new(&args[3]),128<<20)?,id,b)?;
+            let model=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let policy=RolloutPolicy::restore(&read(Path::new(&args[5]),1024)?,id)?;
+            println!("{}",policy.report(&base,&model,&parse(&fs::read(&args[1])?)?,b)?);Ok(())
+        },
+        Some("history-weld-context-rollout-generate") if args.len()>=10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,RolloutPolicy};
+            let b=budget(&args[6..9])?;let id=&args[1];
+            let base=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,id,b)?;
+            let model=ContextResidual::restore(&fs::read(&args[3])?,id,b)?;
+            let policy=RolloutPolicy::restore(&read(Path::new(&args[4]),1024)?,id)?;
+            let steps=args[5].parse::<usize>()?;
+            let prompt=args[9..].iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            println!("{{\"schema\":\"x369.context-rollout-generation.v1\",\"prompt_ids\":{:?},\"tokens\":{:?}}}",prompt,policy.generate(&base,&model,&prompt,steps,b)?);Ok(())
+        },
         Some("history-weld-context-persist"|"history-weld-context-reopen") if args.len()==9=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,parse};
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{

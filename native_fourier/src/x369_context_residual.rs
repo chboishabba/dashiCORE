@@ -4,6 +4,10 @@
 //! acquisition, and suffix-idle intervention. No continuous GELU equivalence.
 use super::*;
 
+#[path="x369_context_rollout.rs"]
+mod context_rollout;
+pub use context_rollout::RolloutPolicy;
+
 const L:usize=16;
 const DEPTHS:[usize;10]=[1,2,3,4,5,6,7,8,12,16];
 type Context=[u32;L];
