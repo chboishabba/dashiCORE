@@ -185,3 +185,59 @@ It accepts handoff, context-receipt, architecture-receipt, rollout-receipt,
 and output; all frozen files must be available. Native and Agda execution
 remain outstanding. This is one joint host qualification, not completion
 of the semantic/resident architecture.
+
+## SLR donor re-audit and corrected max-cut — 2026-12-15
+
+Immutable donor pin: [SLR 807d4f62](https://github.com/chboishabba/slr/tree/807d4f62bde9eeff36108a1491dd886a2e746db9).
+These are source-inspected APIs, not freshly compiled dependencies or LILA
+acceptance receipts. Retain original SLR ownership and attribution; no
+duplicate incidence, semantic parser, spectral certificate or reverse index.
+
+| Weld | Reusable owner at donor pin | Remaining acceptance |
+|---|---|---|
+| A Source acquisition | [DirectNumericSentenceCandidate and compile_direct_numeric_candidates](https://github.com/chboishabba/slr/blob/807d4f62/crates/sl-pg-source-store/src/numeric_pnf_pipeline.rs), CandidateFibre in numeric_pnf_native.rs, EvidentialBridgeReceipt in sl-evidential-reopen | Recover actual canonical corpus bytes, original source revision, parser/token inverse, token-to-span many-to-many alignment, occurrence, role and residual IDs; preserve chronology and original split/asset identities. Local codec IDs are not global identities; direct producer must not be confused with reviewed semantic correspondence. The inspected lexicon includes specific legal normative operators; actual broad-language LILA coverage must be measured. X369HISTORY1 alone cannot recover any of these. |
+| B Incidence and spectral acquisition | [SharedIncidence, IncrementalBinaryMoments, transport_binary_panel](https://github.com/chboishabba/slr/blob/807d4f62/crates/sl-core/src/shared_incidence.rs); existing PNF MP admission; [persistent Certificate](https://github.com/chboishabba/slr/blob/807d4f62/crates/sl-consumer-residual/src/spectral/persistent.rs) | Attach producer-native IDs and authenticated row deltas; use temporal/group-aware null and held consumer admission. Binary panels are not arbitrary weighted moments; rank changes need exact new posting intersections. Existing spectral certificate supports four interleaved paired sectors across width divisible by eight, linear covector consumers, trusted owner-issued unchanged-sector masks. Arbitrary chart, nonlinear recurrence, and GPU execution are not established by it. |
+| C Incremental causal credit and memory | Existing ArchitectureCredit extend; [SparseDependencyIndex::affected_closure](https://github.com/chboishabba/slr/blob/807d4f62/crates/sl-evidential-reopen/src/lib.rs), SharedIncidence checked row deltas, actual CandidateFibre and canonical memory donors | Bind each policy trial to original prompt identity, model/route generation, read dependencies and sample selection. Use the indexed closure, not the unindexed sparse_wake scan; closure nominates work, not proof of changed output. Changed policies require complete dependent invalidation unless future-consumer equivalence is proved. Learn and confirm writes/retrieval/object binding rather than equating fixed slots with learned identities. |
+| D Fitted and multimodal equivalence | Existing architecture donor table and Agda input-indexed future consumer owner | Authenticate actual fitted state, aligned paired modality observations, emission, transition and gate equivalence; do not infer continuous equivalence from a finite phase recurrence or output-only match. |
+| E Resident lowering and admission | Existing qualified native resident candidate and frozen assay controls | Lower actual newly attached consumers, preserve prior performance and quality receipts, qualify physical backend once the full candidate is ready. |
+
+Exact binary moment update for a checked old/new incidence row transaction:
+for each retained pair a,b, subtract the old row's joint indicator and add
+the new row's joint indicator; sum over changed rows. Recover newly selected
+column pairs by exact posting intersection. For binary observations the
+centered covariance is (M_ab - m_a*m_b/n)/(n-1), n>1. MP nominates modes;
+consumer residuals, provenance and held tests govern admissible restriction.
+Neither a small eigenvalue nor an MP bulk membership grants omission.
+
+Incremental trajectory credit is more constrained than additive architecture
+credit. The current balanced() selector round-robins sorted groups under a
+prompt cap. At cap 3, old group 4 has prompts a,b; group 8 has c: selected
+(4,a),(8,c),(4,b). Appending disjoint group 12 with d selects
+(4,a),(8,c),(12,d), evicting an old prompt. Thus group-disjointness alone
+does not justify adding old and new group metric receipts, even at an
+unchanged policy. Reconcile original prompt membership before applying
+signed metric deltas. Changed consumer dependencies also invalidate old
+trajectory receipts; use authenticated dependency closure or conservative
+replay. Existing group aggregates cannot identify every evicted prompt or
+prove future equivalence. No new runtime trajectory implementation claimed.
+
+Formal attachment correction [Agda e8982e96](https://github.com/chboishabba/dashi_agda/commit/e8982e96cb6d26d80f4fd09d6eae11917c57f3a5):
+the prior global section and selected candidate were independent fields.
+Require the selected candidate's producer-owned stalk realization and
+canonical independent possibility/accessibility/support witness; derive
+incident-edge compatibility from the section. No automatic authority
+promotion and no producer completeness claim; kernel execution open.
+
+Frozen quality correction [Core df6ec68b](https://github.com/chboishabba/dashiCORE/commit/df6ec68babff84518e0334efa73d0bdc02272b6b):
+quality now preserves the greater of baseline/rollout diversity, the smaller
+repeated-prompt count, the rollout repeated-gram/pair/prefix controls,
+matching evaluation scope, and nonempty equal sample coverage. Execution
+status remains separate. This is a deliberate stronger quality gate on
+the research assay; it does not change old candidate checkpoints.
+
+Independent local reference controls: 110592 exact binary moment
+replacement comparisons; 72 candidate/section/axis combinations
+(3 fully admitted, 0 mismatched admissions); explicit capped sample
+eviction counterexample; 15 synthetic quality and coverage controls.
+These are finite Python references, not native Rust/Agda execution or
+actual source-corpus measurements. No CI or workstation run requested.
