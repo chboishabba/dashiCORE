@@ -87,10 +87,12 @@ impl FeatureCache{
             let feature=features.iter().copied().find(|f|f.fit_code()==code).ok_or("feature cache chart")?;
             if kind>2||p>=vocab||x>=vocab||last.is_some_and(|z|z>=key){return Err("feature cache key");}
             last=Some(key);
-            let mut h=FeatureHist::default();
-            for dst in [&mut h.fit,&mut h.val]{
+            let mut h=Some(FeatureHist::default());let mut extent=1usize;
+            for role in 0..2{
                 let count=word(&mut r)? as usize;
-                if count==0||count>MAX_CELLS||cells.saturating_add(count)>declared{return Err("feature cache histogram extent");}
+                if count==0||count>MAX_CELLS||cells.saturating_add(extent).saturating_add(count)>declared{
+                    return Err("feature cache histogram extent");
+                }
                 let mut prev=None;let mut mass=0u64;
                 for _ in 0..count{
                     let k=word(&mut r)?;let y=word(&mut r)?;let v=word(&mut r)? as u64;
@@ -98,14 +100,20 @@ impl FeatureCache{
                         return Err("feature cache histogram order");
                     }
                     mass=mass.checked_add(v).filter(|&m|m<=2_000_000).ok_or("feature cache histogram mass")?;
-                    prev=Some((k,y));dst.entry(k).or_default().insert(y,v);
+                    extent+=1+usize::from(prev.map_or(true,|(old,_)|old!=k));
+                    prev=Some((k,y));
+                    if cache.old_cells+extent>cache.cap{h=None;}
+                    if let Some(h)=h.as_mut(){
+                        (if role==0{&mut h.fit}else{&mut h.val}).entry(k).or_default().insert(y,v);
+                    }
                 }
             }
-            cells=cells.checked_add(h.cells()).filter(|&v|v<=declared).ok_or("feature cache cell extent")?;
-            // A smaller current cache budget may refuse old entries,
-            // but every original byte is still parsed and validated.
-            if cache.old_cells+h.cells()<=cache.cap{
-                cache.old_cells+=h.cells();cache.old.insert(key,h);
+            cells=cells.checked_add(extent).filter(|&v|v<=declared).ok_or("feature cache cell extent")?;
+            // Validate the entire old archive, allocating only entries
+            // within the current cap, even if the old cache was larger.
+            if let Some(h)=h{
+                if h.cells()!=extent{return Err("feature cache reconstructed extent");}
+                cache.old_cells+=extent;cache.old.insert(key,h);
             }else{cache.audit.dropped+=1;}
         }
         let mut tail=[0;1];
@@ -206,6 +214,13 @@ mod tests{
         cold.finish(&keys);assert_eq!(second.next,cold.next);
         let mut bad=raw.clone();bad.push(0);assert!(FeatureCache::read(bad.as_slice(),&id,27,250_000).is_err());
         assert!(FeatureCache::read(raw.as_slice(),&"b".repeat(64),27,250_000).is_err());
+        let limited=FeatureCache::read(raw.as_slice(),&id,27,0).unwrap();
+        assert!(limited.old.is_empty()&&limited.old_cells==0&&limited.audit.dropped>0);
+        let mut wrong=FeatureCache::read(raw.as_slice(),&id,27,250_000).unwrap();
+        let f=chart(27)[0];let key0=(0,key,f.fit_code());
+        let hist=wrong.old.get_mut(&key0).unwrap();
+        *hist.fit.values_mut().next().unwrap().values_mut().next().unwrap()+=1;
+        assert!(wrong.score(0,key,f,&joined,&ds,&pack,&fit,&val,2).is_err());
         let mut stale=FeatureCache::read(raw.as_slice(),&id,27,250_000).unwrap();
         stale.finish(&keys);assert!(stale.next.is_empty());
     }

@@ -433,10 +433,12 @@ impl EventCredit{
         ->Result<(String,EventModel,StreamCreditAudit,Option<Vec<u8>>),&'static str>{
         // Cache consumes part of the existing working-set budget; never
         // raise the physical or logical caps to make room for it.
-        let cap=FeatureCache::capacity(b);
-        let reserved=if cache_paths.is_some(){cap.saturating_mul(8)}else{0};
+        let mut local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        let cap=if cache_paths.is_some(){
+            FeatureCache::capacity(b).min(b.cells.saturating_sub(local.audit.active_cells)/8)
+        }else{0};
+        let reserved=cap.saturating_mul(8);
         let local_budget=Budget{cells:b.cells.checked_sub(reserved).ok_or("feature cache reserve")?,..b};
-        let mut local=scan_local(open_credit(old,old_id)?,&delta,prior,local_budget)?;
         let mut cache=match cache_paths{
             Some((Some(path),_))=>Some(FeatureCache::open(path,old_id,delta.vocab,cap)?),
             Some((None,_))=>Some(FeatureCache::empty(delta.vocab,cap)),
