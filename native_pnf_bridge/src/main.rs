@@ -2,7 +2,7 @@
 //! Original SLR source and incidence owners retained; no second parser,
 //! no semantic authority from lexical tokens or candidate-only factors.
 use sensiblaw_core::shared_incidence::{SharedIncidence, IncrementalBinaryMoments};
-use sensiblaw_pg_source_store::{DirectNumericSentenceCandidate, validate_native_numeric_sentence_closure};
+use sensiblaw_pg_source_store::{DirectNumericSentenceCandidate, CandidatePnfRole, validate_native_numeric_sentence_closure};
 use sensiblaw_evidential_reopen::{SparseDependencyIndex,SourceCoordinate,SourceCoordinateKind,
     ReverseDependency,ConsumerFibreKey};
 use serde::{Deserialize,Serialize};
@@ -10,7 +10,7 @@ use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet},env,fs,io::{BufWriter,Write},path::{Path,PathBuf}};
 
 type R<T>=Result<T,Box<dyn std::error::Error>>;
-const DONOR:&str="807d4f62bde9eeff36108a1491dd886a2e746db9";
+const DONOR:&str="6e88fc4ccd07044d6d3310b8e13b6cdcc1008bff";
 fn ensure(ok:bool,msg:&'static str)->R<()>{if ok{Ok(())}else{Err(msg.into())}}
 fn sha(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
 fn checked(path:&Path,expected:&str)->R<Vec<u8>>{
@@ -59,9 +59,17 @@ enum Coordinate{
     Predicate(String,String,i16,i16),
     Role(String,String,String),
     Residual(String,String,String),
+    ParserRole(String,String),
+    EntityLabel(String),
 }
 #[derive(Debug,Clone,Eq,PartialEq,Ord,PartialOrd,Serialize)]
-struct FactorRef{source_revision:String,parser_run:String,sentence:String,factor_digest:[u8;32],slice_sha256:String}
+enum FactorRef{
+    NumericFactor{source_revision:String,parser_run:String,sentence:String,factor_digest:[u8;32],slice_sha256:String},
+    ParserRole{source_revision:String,parser_run:String,sentence:String,token_ref:String,
+        head_token_ref:String,ordinal:i32,span:(i64,i64),role:String,lemma:String,dependency_ref:String,slice_sha256:String},
+    EntityOccurrence{source_revision:String,parser_run:String,sentence:String,entity_ref:String,
+        entity_digest:[u8;32],span:(i64,i64),label:String,slice_sha256:String},
+}
 struct Sentence{lo:i64,hi:i64,features:BTreeSet<Coordinate>,refs:Vec<FactorRef>}
 fn symbol(s:&DirectNumericSentenceCandidate,id:i64,kind:i16)->R<String>{
     let idx=usize::try_from(id.checked_sub(1).ok_or("symbol range")?)?;
@@ -93,8 +101,38 @@ fn read_sentence(s:DirectNumericSentenceCandidate,source:&[char],b:&Binding,page
         features.insert(Coordinate::Predicate(kind.clone(),predicate.clone(),f.modal_state,f.temporal_state));
         for role in &f.slots{features.insert(Coordinate::Role(kind.clone(),predicate.clone(),symbol(&s,role.role_symbol_id,12)?));}
         for residual in &f.residual_symbol_ids{features.insert(Coordinate::Residual(kind.clone(),predicate.clone(),symbol(&s,*residual,13)?));}
-        refs.push(FactorRef{source_revision:b.source_revision_ref.clone(),parser_run:b.original_parser_run_ref.clone(),
+        refs.push(FactorRef::NumericFactor{source_revision:b.source_revision_ref.clone(),parser_run:b.original_parser_run_ref.clone(),
             sentence:s.sentence_ref.clone(),factor_digest:f.factor_digest,slice_sha256:page.to_owned()});
+    }
+    // Broad-language roles use the existing SLR generic role producer
+    // directly on the checked numeric inverse, not legal rule coverage.
+    for role in s.source_role_candidates()?{
+        let name=match role.role{
+            CandidatePnfRole::Actor=>"actor",CandidatePnfRole::Patient=>"patient",
+            CandidatePnfRole::Predicate=>"predicate",CandidatePnfRole::Qualifier=>"qualifier",
+            CandidatePnfRole::Other=>continue,
+        }.to_owned();
+        ensure(role.candidate_only,"parser role authority")?;
+        features.insert(Coordinate::ParserRole(name.clone(),role.dependency_ref.clone()));
+        refs.push(FactorRef::ParserRole{source_revision:b.source_revision_ref.clone(),
+            parser_run:b.original_parser_run_ref.clone(),sentence:s.sentence_ref.clone(),
+            token_ref:role.token_ref,head_token_ref:role.head_token_ref,ordinal:role.source_token_ordinal,
+            span:(role.start_char,role.end_char),role:name,lemma:role.lemma,
+            dependency_ref:role.dependency_ref,slice_sha256:page.to_owned()});
+    }
+    let mut entity_refs=BTreeSet::new();
+    for e in &s.entity_observations{
+        ensure(e.source_candidate_only&&!e.creates_semantic_authority&&!e.entity_ref.is_empty()&&
+               !e.label_ref.is_empty()&&e.original_compilation_key==s.original_compilation_key&&
+               e.start_char>=s.start_char&&e.end_char<=s.end_char&&e.start_char<e.end_char&&
+               entity_refs.insert(e.entity_ref.clone()),"entity occurrence inverse")?;
+        let surface:String=source[e.start_char as usize..e.end_char as usize].iter().collect();
+        ensure(surface==e.surface,"entity surface mismatch")?;
+        features.insert(Coordinate::EntityLabel(e.label_ref.clone()));
+        refs.push(FactorRef::EntityOccurrence{source_revision:b.source_revision_ref.clone(),
+            parser_run:b.original_parser_run_ref.clone(),sentence:s.sentence_ref.clone(),
+            entity_ref:e.entity_ref.clone(),entity_digest:e.entity_digest,span:(e.start_char,e.end_char),
+            label:e.label_ref.clone(),slice_sha256:page.to_owned()});
     }
     Ok(Sentence{lo:s.start_char,hi:s.end_char,features,refs})
 }
@@ -219,7 +257,7 @@ fn main()->R<()>{
         let demand=format!("{x}:{y}:{z}");
         for owner in *owners{
             let factors=&provenance[owner];
-            serde_json::to_writer(&mut postings,&serde_json::json!({"candidate":[x,y,z],"owner":owner,"source_factors":factors}))?;
+            serde_json::to_writer(&mut postings,&serde_json::json!({"candidate":[x,y,z],"owner":owner,"source_evidence":factors}))?;
             writeln!(postings)?;
             for f in factors{
                 let source=SourceCoordinate{kind:SourceCoordinateKind::Evidence,
