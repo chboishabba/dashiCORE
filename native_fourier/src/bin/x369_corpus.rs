@@ -1211,7 +1211,9 @@ fn run()->R<()>{
         },
         // Read-only planning for a bounded chained device transaction.
         // Preview artifacts are NOT accepted device checkpoints.
-        Some("history-local-discovery-preview") if args.len()==12=>{
+        Some("history-local-discovery-preview"|"history-local-discovery-seal") if
+            (args[0]=="history-local-discovery-preview"&&args.len()==12)||
+            (args[0]=="history-local-discovery-seal"&&args.len()==13)=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
                 let mut raw=Vec::new();fs::File::open(p)?.take(cap as u64+1).read_to_end(&mut raw)?;
@@ -1223,14 +1225,41 @@ fn run()->R<()>{
             let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             let dev=parse(&bytes(&args[4],64<<20)?)?;
-            let (packet,m,_)=EventCredit::preview_streamed(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id)?;
+            let (packet,m,audit,transcript)=EventCredit::preview_streamed(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id,args[0]=="history-local-discovery-seal")?;
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("stream preview reopen parity");}
             for (p,data) in [(Path::new(&args[7]),packet.as_bytes()),(path,raw.as_bytes())]{
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
                 f.write_all(data)?;f.sync_all()?;
             }
+            if let Some(table)=transcript{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[12])?;
+                f.write_all(&table)?;f.sync_all()?;
+                eprintln!("{{\"schema\":\"x369.stream-credit-audit.v1\",\"retained_mass\":{},\"retained_distinct\":{},\"affected_old_distinct\":{},\"affected_new_distinct\":{},\"delta_mass\":{},\"unaffected_fibres\":{},\"affected_fibres\":{},\"active_cells\":{},\"active_work\":{},\"cumulative_mass\":{}}}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres,audit.active_cells,audit.active_work,audit.cumulative_mass);
+            }
             println!("{}",report);Ok(())
+        },
+        // Verify every actual GPU score and nonlinear decision against
+        // the separately sealed native transcript. No score substitution,
+        // recomputation, hash-only sample, or preview publication here.
+        Some("history-discovery-verify-seal") if args.len()==3=>{
+            let mut expected=fs::File::open(&args[1])?;
+            let mut actual=fs::File::open(&args[2])?;
+            let n=expected.metadata()?.len();
+            if n==0||n%12!=0||n>DISCOVERY_TABLE_BYTES as u64||actual.metadata()?.len()!=n{
+                return fail("sealed discovery table extent");
+            }
+            let mut left=n as usize;let mut e=[0u8;65536];let mut a=[0u8;65536];
+            while left!=0{
+                let k=left.min(e.len());
+                expected.read_exact(&mut e[..k])?;actual.read_exact(&mut a[..k])?;
+                if e[..k]!=a[..k]{return fail("sealed actual device score mismatch");}
+                left-=k;
+            }
+            let mut extra=[0u8;1];
+            if expected.read(&mut extra)?!=0||actual.read(&mut extra)?!=0{return fail("sealed discovery trailing data");}
+            println!("{{\"schema\":\"x369.sealed-device-table.v1\",\"bytes\":{},\"full_score_parity\":true}}",n);
+            Ok(())
         },
         // Local device continuation: exact prior inference/shadow
         // checkpoint and prior counted evidence are both required.
