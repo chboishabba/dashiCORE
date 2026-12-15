@@ -1,4 +1,9 @@
 # X369 packed source receiver — native Rust
+
+## 15 December — controlling hybrid cognition synchronization
+
+The [controlling hybrid cognition roadmap](https://github.com/chboishabba/dashi_agda/blob/ee753e8128d2fc8afd0618eb0f604fc3e8fe0072/Docs/roadmaps/X369PlatonicJEPAExternalTeacherTOEWeld20261201.md) owns P0 priorities H1–H6. This source owns H1 native compilation and H2 device-owned persistent 423-class credit, original preimage/count and compact checkpoint recovery; H4 actual recurrent multimodal ports. Host merge and member expansion remain distinct from device persistence. The existing [native batch owner](../native_fourier/src/x369_credit_batch.rs), [task owner](../native_fourier/src/x369_task.rs) and integer shader must be extended in place, with replay/refusal/lineage checks. No new spectral/learner subsystem; no operator run before consolidated local acceptance.
+
 13 December 2026. Base: dashiCORE #5 b6910bebfb91725dfe12382a912f3cfb50b4916a, reuse packed::SignedWord. Original Leech-LILA Anatolii Kornienko; DASHI geometric extension. [Leech source adapter and exact remaining lemmas](https://github.com/chboishabba/LeechTransformer/blob/4ed57b0df51bd4c05b9804621a077486ca274e0d/docs/X369_TERNARY_SOURCE_ATTACHMENT_P0_20261213.md), [Agda #1594](https://github.com/chboishabba/dashi_agda/pull/1594), [Lean #132](https://github.com/chboishabba/dashi_lean4/pull/132).
  
 ## Native receiver
