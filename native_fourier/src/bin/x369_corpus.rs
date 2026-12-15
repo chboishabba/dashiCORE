@@ -216,29 +216,89 @@ fn parallel_episode(chart:&ParallelChart,a:&TaskArchitecture,row:&[ParallelStep]
         Ok((chart.frame(a,s.token,&s.axes)?,s.target))).collect::<Result<Vec<_>,&'static str>>()?})
 }
 #[derive(Clone,Copy)]
-struct FuturePolicy{horizon:usize,expert:usize,history_site:usize,input_site:usize,weight:u64}
+struct FuturePolicy{horizon:usize,expert:usize,history_site:usize,input_site:usize,weight:u64,semantic:bool}
 impl FuturePolicy{
     fn parse(args:&[String])->R<Self>{
         if args.len()!=5{return fail("future policy needs horizon expert history_site input_site weight");}
         let p=Self{horizon:args[0].parse()?,expert:args[1].parse()?,history_site:args[2].parse()?,
-            input_site:args[3].parse()?,weight:args[4].parse()?};
+            input_site:args[3].parse()?,weight:args[4].parse()?,semantic:false};
         if p.horizon==0||p.horizon>64||p.weight==0{return fail("future horizon/weight");}
+        Ok(p)
+    }
+    fn parse_semantic(args:&[String])->R<Self>{
+        if args.len()!=2{return fail("semantic future horizon and weight");}
+        let p=Self{horizon:args[0].parse()?,weight:args[1].parse()?,expert:0,
+            history_site:0,input_site:0,semantic:true};
+        if p.horizon==0||p.horizon>64||p.weight==0{return fail("semantic future policy");}
         Ok(p)
     }
     fn check(self,c:&ParallelCorpus,a:&TaskArchitecture)->R<()>{
         if self.expert>=a.network.experts.len()||self.history_site>=c.width||self.input_site>=c.width||
             !c.rows.iter().any(|r|r.len()>self.horizon){return fail("future policy chart or empty target scope");}
+        if self.semantic{
+            let chart=ParallelChart::new(c.vocab,c.width)?;
+            for site in chart.lexical_width..chart.lexical_width+5*SUPPORT_AXES{
+                Self::semantic_site(&chart,site)?;
+            }
+            if !c.rows.iter().any(|r|r.iter().skip(self.horizon).any(|s|
+                s.axes.iter().any(|a|a.present&&a.authenticated))){
+                return fail("no authenticated semantic future observations");
+            }
+        }
+        Ok(())
+    }
+    // Original support-map section. Do not use an arbitrary new embedding;
+    // retain the complete signed/residual axis word, outside the first two
+    // lexical history bands. Later recurrence is still the original owner.
+    fn semantic_site(chart:&ParallelChart,site:usize)->R<usize>{
+        chart.support_map.iter().enumerate().skip(2*chart.lexical_width)
+            .find_map(|(i,&s)|(s==site).then_some(i)).ok_or("no original semantic history section".into())
+    }
+    fn train_noncollapse(self,c:&ParallelCorpus,end:usize)->R<()>{
+        if !self.semantic{return Ok(())}
+        let mut masks=[0u8;SUPPORT_AXES];
+        for row in &c.rows[..end]{
+            for step in row.iter().skip(self.horizon){
+                for (i,a) in step.axes.iter().enumerate(){
+                    if a.present&&a.authenticated{
+                        masks[i]|=1<<(2*(a.positive as u8)+(a.negative as u8));
+                    }
+                }
+            }
+        }
+        // A declared training prefix must actually expose at least two
+        // distinct original support states on one axis. Never use dev
+        // or heldout evidence to choose the target geometry.
+        if !masks.iter().any(|v|v.count_ones()>1){return fail("collapsed semantic target training prefix")}
         Ok(())
     }
     fn arch(self,base:&str)->String{
+        if self.semantic{return format!("{base}-semantic-future-v1-h{}-w{}",self.horizon,self.weight)}
         format!("{base}-future-v1-h{}-e{}-s{}-i{}-w{}",self.horizon,self.expert,
             self.history_site,self.input_site,self.weight)
     }
-    fn demands(self,ep:&FieldEpisode)->Vec<FutureInputDemand>{
-        (0..ep.steps.len().saturating_sub(self.horizon)).map(|t|FutureInputDemand{
+    fn demands(self,ep:&FieldEpisode,chart:&ParallelChart)->R<Vec<FutureInputDemand>>{
+        if !self.semantic{return Ok((0..ep.steps.len().saturating_sub(self.horizon)).map(|t|FutureInputDemand{
             after_step:t,target_step:t+self.horizon,input_site:self.input_site,
             history_terms:vec![(1,self.expert,self.history_site)],penalty:Some(self.weight)
-        }).collect()
+        }).collect())}
+        let mut out=Vec::new();
+        for t in 0..ep.steps.len().saturating_sub(self.horizon){
+            let target=ep.steps[t+self.horizon].0.trits();
+            for axis in 0..SUPPORT_AXES{
+                let offset=chart.lexical_width+5*axis;
+                let a=SupportAxis::from_trits(target[offset..offset+5].try_into().map_err(|_|"semantic target extent")?)?;
+                // Unavailable and unauthenticated observations are not
+                // negative labels. A neutral authenticated row is valid.
+                if !a.present||!a.authenticated{continue}
+                for site in offset..offset+5{
+                    if out.len()>=4096{return fail("semantic future demand budget")}
+                    out.push(FutureInputDemand{after_step:t,target_step:t+self.horizon,input_site:site,
+                        history_terms:vec![(1,0,Self::semantic_site(chart,site)?)],penalty:Some(self.weight)});
+                }
+            }
+        }
+        Ok(out)
     }
 }
 fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,resume:&str,
@@ -255,11 +315,12 @@ fn parallel_train(c:&ParallelCorpus,id:&str,dir:&Path,max_new:usize,b:Budget,res
     if bank.windows()>c.rows.len(){return fail("checkpoint cursor outside training stream");}
     fs::create_dir_all(dir)?;
     let start=bank.windows();let end=start.saturating_add(max_new).min(c.rows.len());
+    if let Some(p)=future{p.train_noncollapse(c,end)?;}
     for row in &c.rows[start..end]{
         let ep=parallel_episode(&chart,&a,row)?;
         let mut next=bank.clone();let now=std::time::Instant::now();
         if let Some(p)=future{
-            let demands=[p.demands(&ep)];
+            let demands=[p.demands(&ep,&chart)?];
             let (s,_,actual)=a.observe_future_fields(&mut next,std::slice::from_ref(&ep),&demands,
                 Some(1),b)?.ok_or("parallel future training hard obstruction")?;
             let dst=save_arch(dir,id,c.vocab,&arch,&next)?;bank=next;
@@ -301,7 +362,7 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget,future:O
     for row in &c.rows{
         let ep=parallel_episode(&chart,&a,row)?;
         let z=if let Some(p)=future{
-            let demands=[p.demands(&ep)];
+            let demands=[p.demands(&ep,&chart)?];
             let x=m.evaluate_future_fields(std::slice::from_ref(&ep),&demands,Some(1))?;
             future_targets=future_targets.checked_add(x.future_targets).ok_or("evaluation target overflow")?;
             future_misses=future_misses.checked_add(x.future_misses).ok_or("evaluation miss overflow")?;
@@ -638,6 +699,18 @@ fn run()->R<()>{
                 h.transitions,exact,invalid,token_loss,targets,misses,token_loss+misses);
             Ok(())
         },
+        Some("parallel-semantic-future-train") if args.len()==11=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
+            if !identity(id){return fail("semantic future source identity");}
+            let p=FuturePolicy::parse_semantic(&args[9..11])?;
+            parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8],Some(p))
+        },
+        Some("parallel-semantic-future-eval") if args.len()==10=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
+            if !identity(id){return fail("semantic future checkpoint identity");}
+            let p=FuturePolicy::parse_semantic(&args[8..10])?;
+            parallel_eval(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,Some(p))
+        },
         Some("parallel-future-train") if args.len()==14=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("parallel future corpus identity");}
@@ -740,7 +813,7 @@ fn run()->R<()>{
             println!("{{\"generated\":{:?},\"invalid_readout_stop\":{},\"elapsed_ns\":{}}}",out,refused,now.elapsed().as_nanos());
             Ok(())
         },
-        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-future-train|parallel-future-eval|parallel-credit-plan|parallel-future-credit-plan|parallel-future-credit-range-plan|parallel-future-credit-merge-range|parallel-future-credit-commit|parallel-future-credit-eval|parallel-token-future-eval|parallel-future-generation-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
+        _=>fail("usage: x369_corpus train|eval|generate|audit|parallel-train|parallel-eval|parallel-future-train|parallel-future-eval|parallel-semantic-future-train|parallel-semantic-future-eval|parallel-credit-plan|parallel-future-credit-plan|parallel-future-credit-range-plan|parallel-future-credit-merge-range|parallel-future-credit-commit|parallel-future-credit-eval|parallel-token-future-eval|parallel-future-generation-plan|parallel-credit-range-plan|parallel-credit-merge-range|parallel-credit-commit|parallel-generation-plan|parallel-block-plan|parallel-block-commit|parallel-block-refine|parallel-block-repair-plan (see native receiver roadmap)"),
     }
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
