@@ -216,20 +216,24 @@ fn parallel_episode(chart:&ParallelChart,a:&TaskArchitecture,row:&[ParallelStep]
         Ok((chart.frame(a,s.token,&s.axes)?,s.target))).collect::<Result<Vec<_>,&'static str>>()?})
 }
 #[derive(Clone,Copy)]
-struct FuturePolicy{horizon:usize,expert:usize,history_site:usize,input_site:usize,weight:u64,semantic:bool}
+struct FuturePolicy{horizon:usize,expert:usize,history_site:usize,input_site:usize,weight:u64,semantic:bool,target_mask:u16,fit_prefix:usize}
 impl FuturePolicy{
     fn parse(args:&[String])->R<Self>{
         if args.len()!=5{return fail("future policy needs horizon expert history_site input_site weight");}
         let p=Self{horizon:args[0].parse()?,expert:args[1].parse()?,history_site:args[2].parse()?,
-            input_site:args[3].parse()?,weight:args[4].parse()?,semantic:false};
+            input_site:args[3].parse()?,weight:args[4].parse()?,semantic:false,target_mask:0,fit_prefix:0};
         if p.horizon==0||p.horizon>64||p.weight==0{return fail("future horizon/weight");}
         Ok(p)
     }
     fn parse_semantic(args:&[String])->R<Self>{
-        if args.len()!=2{return fail("semantic future horizon and weight");}
+        if args.len()!=2&&args.len()!=4{return fail("semantic future horizon, weight and optional selected mask/prefix");}
         let p=Self{horizon:args[0].parse()?,weight:args[1].parse()?,expert:0,
-            history_site:0,input_site:0,semantic:true};
-        if p.horizon==0||p.horizon>64||p.weight==0{return fail("semantic future policy");}
+            history_site:0,input_site:0,semantic:true,
+            target_mask:if args.len()==4{args[2].parse()?}else{(1<<SUPPORT_AXES)-1},
+            fit_prefix:if args.len()==4{args[3].parse()?}else{0}};
+        if p.horizon==0||p.horizon>64||p.weight==0||p.target_mask==0||
+            p.target_mask>=(1<<SUPPORT_AXES)||p.fit_prefix>4096||
+            (args.len()==4&&p.fit_prefix==0){return fail("semantic future policy");}
         Ok(p)
     }
     fn check(self,c:&ParallelCorpus,a:&TaskArchitecture)->R<()>{
@@ -257,10 +261,29 @@ impl FuturePolicy{
     fn train_noncollapse(self,c:&ParallelCorpus,end:usize)->R<()>{
         if !self.semantic{return Ok(())}
         let mut masks=[0u8;SUPPORT_AXES];
+        // Recheck the train-only SLR proposed target section against
+        // original full support words. On a newly acquired collision,
+        // refuse before changing the bank: a different objective cannot
+        // silently inherit old compact losses.
+        if self.fit_prefix>c.rows.len(){return fail("target selection prefix outside training source");}
+        if self.fit_prefix!=0{
+            let mut fibres=BTreeMap::<Vec<[i8;5]>,Vec<[i8;5]>>::new();
+            for row in &c.rows[..end.max(self.fit_prefix)]{
+                for step in row.iter().skip(self.horizon){
+                    let full=step.axes.iter().map(|a|a.trits()).collect::<Result<Vec<_>,_>>()?;
+                    let retained=full.iter().enumerate().filter(|(i,_)|self.target_mask&(1u16<<*i)!=0)
+                        .map(|(_,a)|*a).collect::<Vec<_>>();
+                    if let Some(old)=fibres.get(&retained){
+                        if old!=&full{return fail("selected future target fibre collision: reopen original evidence");}
+                    }else{fibres.insert(retained,full);}
+                    if fibres.len()>65536{return fail("target section verification budget");}
+                }
+            }
+        }
         for row in &c.rows[..end]{
             for step in row.iter().skip(self.horizon){
                 for (i,a) in step.axes.iter().enumerate(){
-                    if a.present&&a.authenticated{
+                    if self.target_mask&(1u16<<i)!=0&&a.present&&a.authenticated{
                         masks[i]|=1<<(2*(a.positive as u8)+(a.negative as u8));
                     }
                 }
@@ -273,7 +296,10 @@ impl FuturePolicy{
         Ok(())
     }
     fn arch(self,base:&str)->String{
-        if self.semantic{return format!("{base}-semantic-future-v1-h{}-w{}",self.horizon,self.weight)}
+        if self.semantic{
+            if self.fit_prefix!=0{return format!("{base}-semantic-future-panel-v1-h{}-w{}-m{}-p{}",self.horizon,self.weight,self.target_mask,self.fit_prefix)}
+            return format!("{base}-semantic-future-v1-h{}-w{}",self.horizon,self.weight)
+        }
         format!("{base}-future-v1-h{}-e{}-s{}-i{}-w{}",self.horizon,self.expert,
             self.history_site,self.input_site,self.weight)
     }
@@ -286,6 +312,7 @@ impl FuturePolicy{
         for t in 0..ep.steps.len().saturating_sub(self.horizon){
             let target=ep.steps[t+self.horizon].0.trits();
             for axis in 0..SUPPORT_AXES{
+                if self.target_mask&(1u16<<axis)==0{continue}
                 let offset=chart.lexical_width+5*axis;
                 let a=SupportAxis::from_trits(target[offset..offset+5].try_into().map_err(|_|"semantic target extent")?)?;
                 // Unavailable and unauthenticated observations are not
@@ -782,16 +809,16 @@ fn run()->R<()>{
                 h.transitions,exact,invalid,token_loss,targets,misses,token_loss+misses);
             Ok(())
         },
-        Some("parallel-semantic-future-train") if args.len()==11=>{
+        Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}
-            let p=FuturePolicy::parse_semantic(&args[9..11])?;
+            let p=FuturePolicy::parse_semantic(&args[9..])?;
             parallel_train(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,&args[8],Some(p))
         },
-        Some("parallel-semantic-future-eval") if args.len()==10=>{
+        Some("parallel-semantic-future-eval") if args.len()==10||args.len()==12=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future checkpoint identity");}
-            let p=FuturePolicy::parse_semantic(&args[8..10])?;
+            let p=FuturePolicy::parse_semantic(&args[8..])?;
             parallel_eval(&c,id,Path::new(&args[3]),args[4].parse()?,budget(&args[5..8])?,Some(p))
         },
         Some("parallel-future-train") if args.len()==14=>{
