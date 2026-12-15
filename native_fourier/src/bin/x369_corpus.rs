@@ -1116,6 +1116,16 @@ fn run()->R<()>{
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
             f.write_all(&model.snapshot(id)?)?;f.sync_all()?;Ok(())
         },
+        Some("history-weld-architecture-generate") if args.len()>=10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual};
+            let b=budget(&args[6..9])?;let id=&args[1];
+            let base=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[3])?,id,b)?;
+            let m=ArchitectureResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let steps=args[5].parse::<usize>()?;
+            let prompt=args[9..].iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            println!("{{\"schema\":\"x369.architecture-generation.v1\",\"prompt_ids\":{:?},\"tokens\":{:?}}}",prompt,m.generate(&base,&context,&prompt,steps,b)?);Ok(())
+        },
         Some("history-weld-architecture-report") if args.len()==9=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,parse};
             let b=budget(&args[6..9])?;let id=&args[2];

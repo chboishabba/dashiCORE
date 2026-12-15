@@ -1,0 +1,105 @@
+# LILA separate architecture max-cut — 2026-12-15
+
+## Objective and baseline
+
+Unify the architecture taxonomy by **observable causal consumers**, not by
+equating named neural architectures with finite categorical operators.
+No driver work. Keep original compact GPU candidate and +94 context
+checkpoint immutable. Operator-reported baseline: weld 7191/16128;
+context 7285/16128 (251 gain,157 loss,1298 changes); pooling 1175/1298.
+Generation context 34/64 repeated 8-gram prompts vs weld 12/64;
+unique tokens 4171 vs 4602. Rollout branch a3c88cc9 not yet measured.
+Intervention frequency is not proof of pooling necessity or per-method gain.
+
+## Audited owners (immutable source pins)
+
+Core source pin [a3c88cc9](https://github.com/chboishabba/dashiCORE/tree/a3c88cc9a9edf34b4d7c90c8cdc9aa3610061b88);
+Leech source pin [17142bce](https://github.com/chboishabba/LeechTransformer/tree/17142bce086d39d6224c2d3ef12221000f9cc693);
+Agda master [9f1bbba7](https://github.com/chboishabba/dashi_agda/tree/9f1bbba7f0c11f1bff65991bdb8cb3855984398b).
+Trees were nontruncated. Owner content selectively inspected; no exhaustive
+audit of all other branches. Existing owner names alone are not acceptance.
+
+| Category / node | Existing owner(s) | Actual residual obligation |
+|---|---|---|
+| Token embedding, positions, unembedding, normalization, MLP, QKV attention | Leech models/model.py (LeechGPT/LeechBlock/LeechAttention); Core x369_task.rs TokenCodebook/TaskModel, x369.rs Field | Original fitted continuous operator equivalence not established; reuse codebook/selected geometry and exact integer normalization in categorical graph |
+| LAST/EOS, MEAN, sequence pooling | Leech x369_fibre_attention.py FibreState/MomentState/causal_moment_scan; core context residual | Typed sequence-level endpoint supervision and LAST/MEAN ablations open |
+| Context compression, landmarks, KV, cross-attention | FibreState, MomentState, causal_moment_scan, x369_context_residual.rs; Agda MultiResolutionAttentionFutureSufficiencyExact, X369ConsumerSufficientCompressionNoGoExact | Query-indexed sparse evidence pooling added; actual fixed-size sufficient compression/landmark equivalence open |
+| Recurrent/LSTM/GRU/SSM/S4/Mamba/RWKV/linear attention | Leech x369_fixed_recurrent_executor.py, x369_connectome_recurrent.py, x369_fibre_attention.py; Core EventState, retained session; Agda X369IndexedRecurrentResidualWeldExact | New bounded causal phase state and learned readouts; literal learned gates/state-space/linear moment transport into resident learner open |
+| NTM/DNC, memory network, kNN-LM | Core EventCredit, ContextCredit, EventState bank, x369_constituent.rs addresses; Agda MemoryFibre, MemoryCommandSeparationExact | Addressed target memory/slot reads added; learned writes, nearest-neighbor metric and external memory budget open |
+| Slot/object binding, capsules | EventState banks; Leech x369_binary_hyperfabric.py, x369_fibre_tree.py; Agda DepthWheelMemoryHyperfabric | Fixed slot and cross-slot hyperedges added; learned object binding and capsule routing-by-agreement open |
+| Graph/GNN, hypergraph, sets | Leech x369_connectome_recurrent.py and x369_binary_hyperfabric.py; Core x369_junction_learning.rs and x369_constituent.rs Fabric/Attachment/consumer_mask | Original-target bipartite message passing and higher-arity cells added; actual arbitrary graph/learned incidence and constituent lowering open |
+| MoE, MoD, ACT, early exit | Leech history_orbit_moe.py, x369_fixed_recurrent_executor.py; Core TaskModel route_decision, AdaptiveBank, BlockSection | Signed conditional routing and bounded output-stability exit added; actual adaptive compute on selected routes, per-token depth and learned halting cost open |
+| Neural ODE, DEQ, fixed-point, diffusion/denoising | Core x369_block_section.rs ranked completion/refine; Agda LatentAttractorDenoising, ContinuousOscillatorMemoryRefinementExact; Leech connectome recurrence | Bounded anchored message refinement added; fixed-point certificate, continuous solver, learned denoising/noise schedule and nonautoregressive transport open |
+| Multimodal pooling/cross-attention | Core audio_context.rs resolve/rank_sequence; Leech x369_embodied_lila.py (path donor, not audited here); Agda MultimodalPhaseFutureEquivalenceExact | Actual aligned paired source, modality-labelled distribution ports and measured cross-modal transfer open |
+| Latent/state, emission, intervention/control | Core EventModel, ContextResidual, RolloutPolicy; Agda AttentionValueActuationSeparationExact, X369InputIndexedFutureConsumerExact, X369JointIndexedConsumerClosureExact | Native shared architecture receiver + free-running assay added; joint rollout/architecture composition, resident causal transport open |
+
+## BIDI weld and new executable slice
+
+Forward: original chronological stream -> bounded ternary phase register,
+existing event bank, six typed addresses -> original weighted target counts.
+Backward: original suffix residual -> signed group-confirmed route -> required
+addressed target evidence -> candidate readout. Existing non-suffix and
+context interventions are preserved. Shared witness is an original vocabulary
+target, not an abstract neuron label.
+
+Eight candidate readouts: recurrent; slot; hyperedge; addressed attention;
+context plus selected geometry; bipartite message passing; bounded refinement;
+normalized context/geometry/graph mixture. All count tables are built on
+role 2; roles 0 and 1 propose and confirm; all original training groups
+refit only after freezing routes. Earlier context routes used these roles;
+this is not an independent test of complete-model selection. At inference
+only intervene on the suffix-equal residual of the measured context weld.
+Integer normalizations round down and singleton cells are refused; this is
+not exact real softmax nor an information-preserving compression theorem.
+
+Phase recurrence p_j <- (2 p_j + x mod 9 + 1) mod 9 on clock j mod 3.
+It is a finite recurrent sketch, not the original floating recurrent state.
+Distinct long histories can collide. Do not infer semantic sufficiency.
+Iteration uses an anchored graph and reweights source nodes that support
+the previous selected target; stop on two consecutive unchanged targets
+or three rounds. Output stability is not full-state convergence.
+
+## Controlling max-cut and acceptance
+
+A — shared original target distribution and causal state graph: source
+implemented in x369_context_architecture.rs, native execution unmeasured.
+B — signed train-only selection, checkpoint, generation and reference
+report: source implemented. Assay uses old context checkpoint, reports
+incremental gain/loss, recurrence and unique-token controls, refit route
+counts and iteration activity. No development-based route selection.
+C — independent per-node contribution: open, require paired gain/loss by
+node (frequency is not causal benefit), ablations and new-source transfer.
+D — exact fitted continuous F/T, donor-specific consumer squares and
+compression residuals: open. Reuse the existing Agda future theorem and
+counterexamples instead of claiming named-architecture equivalence.
+E — adaptive write/halting, actual multimodal, graph topology, learned
+iterative/noise schedule: open as specified in table; no fabricated data.
+F — native/resident integration, streaming incremental graph counts,
+new-source learning and throughput: open. Reuse compact packet/shard and
+credit machinery after native quality is measured. Do not requalify drivers.
+G — testing: source-level Rust tests, 90s per stage, fresh output;
+separate controls frozen. Native compiler unavailable in author environment.
+No claim of all max-cut gates closed.
+
+## Run
+
+    python scripts/x369_architecture_assay.py \
+      --handoff /var/tmp/x369-resident-d22eaa71/handoff.json \
+      --context-receipt /var/tmp/x369-context-residual-fresh/receipt.json \
+      --output /var/tmp/x369-architecture-fresh
+
+This builds only Rust, runs named architecture tests, acquires and seals the
+new sidecar, reports and reopens against the same development controls.
+The rollout experiment remains independently runnable and is not assumed
+accepted. Original generation, context generation and architecture generation
+must be compared before a promotion. No new-source claim for same corpus.
+
+## Attribution / literature calibration
+
+Original Leech-LILA: Anatolii Kornienko, DOI 10.5281/zenodo.18784424.
+DASHI-specific distribution receiver and BIDI weld are extensions.
+Katharopoulos et al., Transformers are RNNs, arXiv:2006.16236; Gu and Dao,
+Mamba, arXiv:2312.00752: external architecture comparators, not equivalences.
+Agda MultiResolutionAttentionFutureSufficiencyExact retains its existing
+DeepSeek-V4 source boundary; LatentAttractorDenoising retains its
+CognitiveResearchSources attribution. No new DOI claimed for those modules.

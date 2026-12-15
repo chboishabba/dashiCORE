@@ -23,7 +23,7 @@ struct Recurrent{
 impl Recurrent{
     fn empty()->Self{Self{state:State::empty(),phase:[0;3],clock:0}}
     fn advance(&mut self,x:u32){
-        let j=self.clock;self.phase[j]=(3*self.phase[j]+x%9)%9;
+        let j=self.clock;self.phase[j]=(2*self.phase[j]+x%9+1)%9;
         self.clock=(j+1)%3;self.state.advance(x);
     }
     fn addresses(&self)->[Address;6]{
@@ -201,6 +201,14 @@ impl ArchitectureResidual{
         let p=propose(&self.memory,&context.counts,&base.model,r,prior,work,b)?;
         if p.key!=key{return Err("architecture route mismatch");}
         let y=p.ids[i as usize];Ok((prior,y,(y!=prior).then_some(i as usize),p.rounds,p.stable))
+    }
+    pub fn generate(&self,base:&EventModel,context:&ContextResidual,prompt:&[u32],steps:usize,b:Budget)->Result<Vec<u32>,&'static str>{
+        if prompt.is_empty()||prompt.len()>4096||steps==0||steps>4096||prompt.iter().any(|&x|x>=self.vocab)||
+            self.vocab!=context.vocab{return Err("architecture generation scope");}
+        let mut r=Recurrent::empty();for &x in prompt{r.advance(x);}
+        let mut work=0;let mut out=Vec::with_capacity(steps);
+        for _ in 0..steps{let y=self.read(base,context,r,&mut work,b)?.1;out.push(y);r.advance(y);}
+        Ok(out)
     }
     pub fn report(&self,base:&EventModel,context:&ContextResidual,dev:&Source,b:Budget)->Result<String,&'static str>{
         if dev.vocab!=self.vocab{return Err("architecture dev vocabulary");}
