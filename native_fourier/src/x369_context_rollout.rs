@@ -155,8 +155,9 @@ fn viable(view:&View<'_>,trace:&Trace,mut r:Recurrent,mut y:u32,horizon:usize,
     }
     Ok(horizon)
 }
+type RankReads=BTreeMap<(u32,u32,u32),u64>;
 fn choose(view:&View<'_>,trace:&Trace,r:Recurrent,raw:u32,policy:usize,
-    work:&mut usize,b:Budget)->Result<(u32,bool),&'static str>{
+    work:&mut usize,b:Budget,reads:&mut Option<&mut RankReads>)->Result<(u32,bool),&'static str>{
     if policy==0{return Ok((raw,false));}
     // Avoid speculative work on fresh trajectories. Immediate
     // recurrence is checked unconditionally; anticipatory work is
@@ -178,6 +179,9 @@ fn choose(view:&View<'_>,trace:&Trace,r:Recurrent,raw:u32,policy:usize,
                 else{return Err("structural rollout architecture");};
             let coverage=evidence.iter().filter(|v|v.is_some()).count();
             let semantic=view.semantic.map_or(0,|p|p.score(r.state,y));
+            if r.state.depth()>=2{if let Some(trace)=reads.as_deref_mut(){
+                trace.insert((r.state.long[1],r.state.long[0],y),semantic);
+            }}
             ranked.push((std::cmp::Reverse(semantic),std::cmp::Reverse(coverage),i,y));
         }
         ranked.sort_unstable();alternatives=ranked.into_iter().map(|(_,_,_,y)|y).collect();
@@ -207,13 +211,17 @@ impl Metrics{
 }
 fn run(view:&View<'_>,prompt:&[u32],target:&[u32],steps:usize,policy:usize,
     work:&mut usize,b:Budget)->Result<(Vec<u32>,Metrics),&'static str>{
+    run_traced(view,prompt,target,steps,policy,work,b,None)
+}
+fn run_traced(view:&View<'_>,prompt:&[u32],target:&[u32],steps:usize,policy:usize,
+    work:&mut usize,b:Budget,mut reads:Option<&mut RankReads>)->Result<(Vec<u32>,Metrics),&'static str>{
     let mut r=Recurrent::empty();for &x in prompt{r.advance(x);}
     let mut trace=Trace::default();let mut out=Vec::with_capacity(steps);
     let mut m=Metrics{prompts:1,tokens:steps as u64,prefix_tokens:target.len().min(PREFIX).min(steps) as u64,..Metrics::default()};
     for i in 0..steps{
         charge(work,1,b)?;
         let raw=view.raw(r,work,b)?;
-        let (y,repaired)=choose(view,&trace,r,raw,policy,work,b)?;
+        let (y,repaired)=choose(view,&trace,r,raw,policy,work,b,&mut reads)?;
         m.repairs+=repaired as u64;
         m.supported_pairs+=view.pair_supported(r.state,y) as u64;
         if i<PREFIX&&target.get(i)==Some(&y){m.prefix_hits+=1;}
@@ -243,20 +251,29 @@ fn admissible(g:&GroupMetrics,i:usize)->bool{
     positive>=2&&positive>negative&&z.repeated_grams<a.repeated_grams&&z.repeated_prompts<=a.repeated_prompts&&
         z.supported_pairs+a.tokens/100>=a.supported_pairs&&z.prefix_hits+a.prefix_tokens/100>=a.prefix_hits
 }
-fn balanced<'a>(source:&'a Source,which:usize)->Vec<(u32,&'a [u32])>{
-    let mut groups=BTreeMap::<u32,Vec<&[u32]>>::new();
-    for (g,row) in &source.rows{if role(*g)==which&&row.len()>4{groups.entry(*g).or_default().push(row);}}
+fn balanced_indexed<'a>(source:&'a Source,which:usize,cap:usize)->Vec<(u32,usize,&'a [u32])>{
+    let mut groups=BTreeMap::<u32,Vec<(usize,&[u32])>>::new();
+    let mut ordinals=BTreeMap::<u32,usize>::new();
+    if cap==0{return Vec::new();}
+    for (g,row) in &source.rows{
+        let ordinal=ordinals.entry(*g).or_default();
+        if role(*g)==which&&row.len()>4{groups.entry(*g).or_default().push((*ordinal,row));}
+        *ordinal+=1;
+    }
     let mut out=Vec::new();
     // First cover distinct original groups, then additional prompts.
-    for j in 0..PROMPTS{
+    for j in 0..cap{
         let mut added=false;
         for (&g,rows) in &groups{
-            if let Some(&r)=rows.get(j){out.push((g,r));added=true;}
-            if out.len()==PROMPTS{return out;}
+            if let Some(&(ordinal,r))=rows.get(j){out.push((g,ordinal,r));added=true;}
+            if out.len()==cap{return out;}
         }
         if !added{break;}
     }
     out
+}
+fn balanced<'a>(source:&'a Source,which:usize)->Vec<(u32,&'a [u32])>{
+    balanced_indexed(source,which,PROMPTS).into_iter().map(|(g,_,r)|(g,r)).collect()
 }
 fn assay_groups(view:&View<'_>,train:&Source,which:usize,b:Budget)->Result<GroupMetrics,&'static str>{
     let mut groups=GroupMetrics::new();let mut work=0;
@@ -315,17 +332,62 @@ fn joint_group_json(g:&JointGroups)->String{
         ms.iter().map(|m|m.json()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>();
     format!("[{}]",rows.join(","))
 }
-fn joint_groups(mut view:View<'_>,train:&Source,which:usize,b:Budget)->Result<(JointGroups,usize),&'static str>{
-    let mut groups=JointGroups::new();let mut work=0;
-    for (g,row) in balanced(train,which){
-        let entry=groups.entry(g).or_default();
+#[derive(Clone)]
+struct TrialOutcome{metrics:Metrics,reads:RankReads,work:usize,reused:bool}
+#[derive(Clone)]
+struct PromptTrial{source_tokens:Vec<u32>,outcomes:Vec<TrialOutcome>}
+struct JointRun{
+    groups:JointGroups,work:usize,logical_work:usize,reused:usize,
+    trials:BTreeMap<(u32,usize),PromptTrial>,
+}
+impl JointRun{
+    fn prompt_json(&self)->String{
+        let mut rows=Vec::new();
+        for ((group,ordinal),trial) in &self.trials{
+            let modes=trial.outcomes.iter().map(|o|{
+                let reads=o.reads.iter().map(|(&(a,b,y),&v)|format!("[{a},{b},{y},{v}]")).collect::<Vec<_>>().join(",");
+                format!("{{\"metrics\":{},\"rank_reads\":[{reads}],\"logical_work\":{},\"reused\":{}}}",o.metrics.json(),o.work,o.reused)
+            }).collect::<Vec<_>>().join(",");
+            rows.push(format!("{{\"group\":{group},\"group_row\":{ordinal},\"modes\":[{modes}]}}"));
+        }
+        format!("[{}]",rows.join(","))
+    }
+    fn receipt_json(&self)->String{
+        format!("{{\"work\":{},\"logical_work\":{},\"reused_trials\":{},\"groups\":{},\"prompts\":{}}}",
+            self.work,self.logical_work,self.reused,joint_group_json(&self.groups),self.prompt_json())
+    }
+}
+fn reads_unchanged(rank:Option<&PnfRank>,reads:&RankReads)->bool{
+    reads.iter().all(|(k,&v)|rank.and_then(|p|p.counts.get(k)).copied().unwrap_or(0)==v)
+}
+// The prior may be supplied ONLY by the same acquisition on the exact same
+// base/fit/architecture view, with semantic rank as the sole changed input.
+// Missing rank reads are retained with value zero. Determinism of the existing
+// run implies identical control flow until the first differing read.
+// Reconcile selected prompt membership, never add stale group aggregates.
+fn joint_groups(mut view:View<'_>,train:&Source,which:usize,b:Budget,prior:Option<&JointRun>)
+    ->Result<JointRun,&'static str>{
+    let mut out=JointRun{groups:JointGroups::new(),work:0,logical_work:0,reused:0,trials:BTreeMap::new()};
+    for (g,ordinal,row) in balanced_indexed(train,which,PROMPTS){
+        let old=prior.and_then(|p|p.trials.get(&(g,ordinal))).filter(|p|p.source_tokens.as_slice()==row);
+        let mut outcomes=Vec::with_capacity(JOINT_MODES);
+        let entry=out.groups.entry(g).or_default();
         for i in 0..JOINT_MODES{
             let (mode,structural)=joint_mode(i);view.structural=structural;
-            let (_,m)=run(&view,&row[..4],&row[4..],STEPS,mode,&mut work,b)?;
-            entry[i].add(m);
+            let previous=old.and_then(|p|p.outcomes.get(i)).filter(|p|reads_unchanged(view.semantic,&p.reads));
+            let outcome=if let Some(p)=previous{
+                out.reused+=1;let mut p=p.clone();p.reused=true;p
+            }else{
+                let mut reads=RankReads::new();let before=out.work;
+                let (_,metrics)=run_traced(&view,&row[..4],&row[4..],STEPS,mode,&mut out.work,b,Some(&mut reads))?;
+                TrialOutcome{metrics,reads,work:out.work-before,reused:false}
+            };
+            out.logical_work=out.logical_work.checked_add(outcome.work).ok_or("joint logical work")?;
+            entry[i].add(outcome.metrics);outcomes.push(outcome);
         }
+        out.trials.insert((g,ordinal),PromptTrial{source_tokens:row.to_vec(),outcomes});
     }
-    Ok((groups,work))
+    Ok(out)
 }
 /// Separate generation-only policy. The original context classifier
 /// and its exact teacher-forced result remain frozen.
@@ -393,27 +455,27 @@ impl RolloutPolicy{
         let shadow=base.event_shadow.as_ref().ok_or("joint rollout fit shadow")?;
         let view=|semantic|View{semantic,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
             architecture:None,structural:false,fit_architecture:Some((a,ac))};
-        let (d,dwork)=joint_groups(view(rank),train,0,b)?;
-        let control_d=if rank.is_some(){Some(joint_groups(view(None),train,0,b)?)}else{None};
-        let totals=joint_totals(&d);
-        let proposed=(1..JOINT_MODES).filter(|&i|joint_admissible(&d,i)&&
-            control_d.as_ref().map_or(true,|(g,_)|i>=4&&semantic_improves(g,&d,i)))
+        let control_d=if rank.is_some(){Some(joint_groups(view(None),train,0,b,None)?)}else{None};
+        let d=joint_groups(view(rank),train,0,b,control_d.as_ref())?;
+        let totals=joint_totals(&d.groups);
+        let proposed=(1..JOINT_MODES).filter(|&i|joint_admissible(&d.groups,i)&&
+            control_d.as_ref().map_or(true,|g|i>=4&&semantic_improves(&g.groups,&d.groups,i)))
             .min_by_key(|&i|(totals[i].repeated_prompts,totals[i].repeated_grams,
                 std::cmp::Reverse(totals[i].supported_pairs),std::cmp::Reverse(totals[i].unique),i));
-        let (c,cwork)=joint_groups(view(rank),train,1,b)?;
-        let control_c=if rank.is_some(){Some(joint_groups(view(None),train,1,b)?)}else{None};
-        let selected=proposed.filter(|&i|joint_admissible(&c,i)&&
-            control_c.as_ref().map_or(true,|(g,_)|semantic_improves(g,&c,i))).unwrap_or(0);
+        let control_c=if rank.is_some(){Some(joint_groups(view(None),train,1,b,None)?)}else{None};
+        let c=joint_groups(view(rank),train,1,b,control_c.as_ref())?;
+        let selected=proposed.filter(|&i|joint_admissible(&c.groups,i)&&
+            control_c.as_ref().map_or(true,|g|semantic_improves(&g.groups,&c.groups,i))).unwrap_or(0);
         let (mode,structural)=joint_mode(selected);
         let tag=if rank.is_some(){"X369PNFSEMANTIC1"}else{"X369PNFROLLOUT1"};
         let policy=format!("{tag} {id} {selected}\n");
         let controls=match (&control_d,&control_c){
-            (Some((d,dw)),Some((c,cw)))=>format!("{{\"discovery_work\":{dw},\"confirmation_work\":{cw},\"discovery\":{},\"confirmation\":{}}}",joint_group_json(d),joint_group_json(c)),
+            (Some(d),Some(c))=>format!("{{\"discovery\":{},\"confirmation\":{}}}",d.receipt_json(),c.receipt_json()),
             _=>"null".to_owned(),
         };
-        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"semantic_candidate\":{},\"semantic_admitted\":{},\"same_horizon_controls\":{controls},\"discovery_work\":{dwork},\"confirmation_work\":{cwork},\"discovery\":{},\"confirmation\":{}}}",
-            proposed.unwrap_or(0),HORIZONS[mode],rank.is_some(),rank.is_some()&&selected>=4,joint_group_json(&d),joint_group_json(&c));
-            proposed.unwrap_or(0),HORIZONS[mode],joint_group_json(&d),joint_group_json(&c));
+        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"semantic_candidate\":{},\"semantic_admitted\":{},\"same_horizon_controls\":{controls},\"discovery_work\":{},\"confirmation_work\":{},\"discovery\":{},\"confirmation\":{},\"discovery_trial_receipt\":{},\"confirmation_trial_receipt\":{}}}",
+            proposed.unwrap_or(0),HORIZONS[mode],rank.is_some(),rank.is_some()&&selected>=4,d.work,c.work,
+            joint_group_json(&d.groups),joint_group_json(&c.groups),d.receipt_json(),c.receipt_json());
         Ok((policy,report))
     }
     pub fn report_acquired_joint(base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,
@@ -530,6 +592,19 @@ mod tests{
         assert!(joint_admissible(&g,5));assert_eq!(joint_mode(5),(2,true));
         g.get_mut(&4).unwrap()[5].unique=0;assert!(!joint_admissible(&g,5));
         g.remove(&4);assert!(!joint_admissible(&g,5));
+    }
+    #[test]
+    fn x369_rollout_rank_cache_and_prompt_eviction(){
+        let rank=PnfRank{vocab:8,counts:BTreeMap::from([((1,2,3),4)])};
+        assert!(reads_unchanged(Some(&rank),&BTreeMap::from([((1,2,3),4),((2,3,4),0)])));
+        assert!(!reads_unchanged(Some(&rank),&BTreeMap::from([((1,2,3),0)])));
+        let row=vec![0,1,2,3,4,5];
+        let mut s=Source{vocab:8,rows:vec![(0,row.clone()),(0,row.clone()),(5,row.clone())]};
+        let before=balanced_indexed(&s,0,3).iter().map(|(g,o,_)|(*g,*o)).collect::<Vec<_>>();
+        s.rows.push((10,row));
+        let after=balanced_indexed(&s,0,3).iter().map(|(g,o,_)|(*g,*o)).collect::<Vec<_>>();
+        assert_eq!(before,vec![(0,0),(5,0),(0,1)]);
+        assert_eq!(after,vec![(0,0),(5,0),(10,0)]);
     }
     #[test]
     fn x369_rollout_semantic_requires_paired_gain(){
