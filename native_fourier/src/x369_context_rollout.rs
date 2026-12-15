@@ -178,6 +178,7 @@ fn choose(view:&View<'_>,trace:&Trace,r:Recurrent,raw:u32,policy:usize,
                 else if let Some((a,credit))=view.fit_architecture{a.fit_support(credit,r,y,work,b)?}
                 else{return Err("structural rollout architecture");};
             let coverage=evidence.iter().filter(|v|v.is_some()).count();
+            charge(work,1,b)?; // same logical rank probe in the zero-rank control
             let semantic=view.semantic.map_or(0,|p|p.score(r.state,y));
             if r.state.depth()>=2{if let Some(trace)=reads.as_deref_mut(){
                 trace.insert((r.state.long[1],r.state.long[0],y),semantic);
@@ -374,7 +375,9 @@ fn joint_groups(mut view:View<'_>,train:&Source,which:usize,b:Budget,prior:Optio
         let entry=out.groups.entry(g).or_default();
         for i in 0..JOINT_MODES{
             let (mode,structural)=joint_mode(i);view.structural=structural;
-            let previous=old.and_then(|p|p.outcomes.get(i)).filter(|p|reads_unchanged(view.semantic,&p.reads));
+            let candidate=old.and_then(|p|p.outcomes.get(i));
+            if let Some(p)=candidate{charge(&mut out.work,p.reads.len(),b)?;}
+            let previous=candidate.filter(|p|reads_unchanged(view.semantic,&p.reads));
             let outcome=if let Some(p)=previous{
                 out.reused+=1;let mut p=p.clone();p.reused=true;p
             }else{
