@@ -1227,7 +1227,7 @@ fn run()->R<()>{
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             if planning{
                 let (packet,audit)=EventCredit::discovery_plan_streamed(retained,old_id,delta,&prior,b)?;
-                eprintln!("stream retained={} distinct={} affected_old={} affected_new={} delta={} reused_fibres={} affected_fibres={}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres);
+                eprintln!("{{\"schema\":\"x369.stream-credit-audit.v1\",\"retained_mass\":{},\"retained_distinct\":{},\"affected_old_distinct\":{},\"affected_new_distinct\":{},\"delta_mass\":{},\"unaffected_fibres\":{},\"affected_fibres\":{},\"active_cells\":{},\"active_work\":{},\"cumulative_mass\":{}}}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres,audit.active_cells,audit.active_work,audit.cumulative_mass);
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[5])?;
                 f.write_all(packet.as_bytes())?;f.sync_all()?;return Ok(());
             }
@@ -1238,7 +1238,7 @@ fn run()->R<()>{
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("local device continuation parity");}
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
             f.write_all(raw.as_bytes())?;f.sync_all()?;drop(f);
-            eprintln!("stream retained={} distinct={} affected_old={} affected_new={} delta={} reused_fibres={} affected_fibres={}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres);
+            eprintln!("{{\"schema\":\"x369.stream-credit-audit.v1\",\"retained_mass\":{},\"retained_distinct\":{},\"affected_old_distinct\":{},\"affected_new_distinct\":{},\"delta_mass\":{},\"unaffected_fibres\":{},\"affected_fibres\":{},\"active_cells\":{},\"active_work\":{},\"cumulative_mass\":{}}}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres,audit.active_cells,audit.active_work,audit.cumulative_mass);
             println!("{}",report);Ok(())
         },
         Some("history-credit-extend-local") if args.len()==12=>{

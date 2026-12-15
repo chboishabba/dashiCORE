@@ -134,7 +134,7 @@ impl EventCredit{
         if stats[0].mass!=mass{return Err("incremental marginal mass");}
         let mut asset_counts=[0usize;3];
         for &g in self.groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
-        let model=EventModel::extend_weld_fibres(prior,&old_rows,&new_rows,affected,&stats,asset_counts,b,device)?;
+        let model=EventModel::extend_weld_fibres(prior,&old_rows,&new_rows,affected,&stats,asset_counts,b,device,false)?;
         device.finish()?;
         Ok((model,affected.len(),reused))
     }
@@ -214,7 +214,9 @@ use std::io::{Read,Write,BufReader,BufWriter};
 use std::path::Path;
 
 const CREDIT_STRIDE:usize=4*(H+BANKS+3);
-const CREDIT_BYTES:usize=128<<20;
+// A disk archive quota, not an allocation budget. Each original row
+// multiplicity and each shader request remain in the old physical domain.
+const CREDIT_BYTES:usize=STREAM_MASS*CREDIT_STRIDE+161;
 struct CreditReader<R:Read>{
     input:R,vocab:u32,distinct:usize,mass:usize,left:usize,total:usize,
     previous:Option<EventObs>,finished:bool,
@@ -233,7 +235,7 @@ impl<R:Read> CreditReader<R>{
         let mut it=raw.split_whitespace();
         if it.next()!=Some("X369ECREDIT1")||it.next()!=Some(id){return Err("stream credit version/identity");}
         let vocab:u32=number(&mut it)?;let distinct:usize=number(&mut it)?;let mass:usize=number(&mut it)?;
-        if it.next().is_some()||!(2..=65536).contains(&vocab)||distinct==0||distinct>mass||mass>2_000_000||
+        if it.next().is_some()||!(2..=65536).contains(&vocab)||distinct==0||distinct>mass||mass>STREAM_MASS||
             distinct.checked_mul(CREDIT_STRIDE).and_then(|v|v.checked_add(header.len()+1)).filter(|&v|v<=CREDIT_BYTES).is_none()||
             raw!=format!("X369ECREDIT1 {id} {vocab} {distinct} {mass}"){
             return Err("stream credit shape/noncanonical header");
@@ -263,7 +265,7 @@ impl<R:Read> CreditReader<R>{
         if depth==0||state.h.0[..depth].iter().any(|&v|v>=self.vocab)||
             state.h.0[depth..].iter().any(|&v|v!=MISSING)||
             state.bank.iter().enumerate().any(|(i,&v)|v!=MISSING&&(v>=self.vocab||v%3!=i as u32))||
-            (depth<H&&state.bank.iter().any(|&v|v!=MISSING))||y>=self.vocab||count==0||
+            (depth<H&&state.bank.iter().any(|&v|v!=MISSING))||y>=self.vocab||count==0||count>2_000_000||
             self.previous.is_some_and(|p|p>=row){
             return Err("stream credit row/order");
         }
@@ -288,6 +290,7 @@ pub struct StreamCreditAudit{
     pub retained_mass:usize,pub retained_distinct:usize,pub delta_mass:usize,
     pub affected_old_distinct:usize,pub affected_new_distinct:usize,
     pub unaffected_fibres:usize,pub affected_fibres:usize,
+    pub active_cells:usize,pub active_work:usize,pub cumulative_mass:usize,
 }
 struct StreamLocal{
     stats:[HistoryMarginal;3],asset_counts:[usize;3],
@@ -299,10 +302,14 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
         prior.fusion.is_none()||prior.confirmed.is_none()||prior.event_shadow.is_none()||prior.fusion_shadow.is_none(){
         return Err("stream local prior model/vocabulary");
     }
-    let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=2_000_000).ok_or("stream credit cumulative extent")?;
-    // Keep the existing logical budget; independently bound the live
-    // affected rows. This is NOT yet an unbounded-mass learner.
-    if mass.saturating_mul(12)>b.cells{return Err("stream local logical cell budget");}
+    let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS).ok_or("stream credit cumulative extent")?;
+    // Separate immutable archive mass from the active relation budget.
+    // Per-source and per-fibre physical limits have not been enlarged.
+    let mut scan_cells=0usize;
+    let retained=prior.retained_cells();
+    let delta_cells=delta.counts.len().saturating_mul(12).saturating_add(delta.marginals.iter().map(|s|s.cells()).sum::<usize>());
+    let base_cells=retained.saturating_mul(2).saturating_add(delta_cells);
+    if base_cells>b.cells{return Err("stream retained/delta working set");}
     let mut stats=std::array::from_fn(|_|HistoryMarginal::default());
     let mut fibres=BTreeSet::new();let mut groups=BTreeSet::new();
     let mut touched=BTreeMap::<Key,Vec<EventObs>>::new();
@@ -311,12 +318,20 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
         if delta.groups.contains(&r.g){return Err("stream credit repeated group");}
         let key=r.state.h.key();
         if !prior.model.two.contains_key(&key){return Err("stream credit prior fibre domain");}
+        let obs=Obs{h:r.state.h,y:r.y,g:r.g,n:n as u64};
+        let growth=(!fibres.contains(&key)) as usize+(!groups.contains(&r.g)) as usize+
+            stats[0].added_cells(obs)+(if role(r.g)==2{stats[1].added_cells(obs)}else{0})+
+            (if !gate_held(r.g){stats[2].added_cells(obs)}else{0});
+        scan_cells=scan_cells.checked_add(growth).ok_or("stream marginal working set")?;
+        if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24))>b.cells{
+            return Err("stream marginal working set");
+        }
         fibres.insert(key);groups.insert(r.g);
         let row=EventObs{n:n as u64,..r};
         marginal_add(&mut stats,row);
         if delta.fibres.contains(&key){
             active=active.checked_add(1).ok_or("stream active rows overflow")?;
-            if active.saturating_add(delta.counts.len()).saturating_mul(12)>b.cells{
+            if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24)).saturating_add(delta.counts.len().saturating_mul(12))>b.cells{
                 return Err("stream affected rows budget");
             }
             touched.entry(key).or_default().push(row);
@@ -334,20 +349,35 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     if stats[0].mass!=mass{return Err("stream marginal mass");}
     let mut asset_counts=[0usize;3];
     for &g in groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
+    let mass_of=|rows:&[EventObs]|rows.iter().map(|r|r.n).sum::<u64>();
+    let old_mass=mass_of(&old);let new_mass=mass_of(&new);
+    if old_mass>2_000_000||new_mass>2_000_000{return Err("stream active affected mass");}
+    // Active cells/work are deliberately conservative accounting units,
+    // not a claim of allocator bytes or elapsed time. Charge the complete
+    // retained receiver and all touched weighted rows, plus both scans.
+    let marginal=stats.iter().map(|s|s.cells()).sum::<usize>();
+    let active_cells=retained.saturating_mul(2).saturating_add(marginal).saturating_add(delta_cells)
+        .saturating_add(fibres.len()+groups.len()).saturating_add((old.len()+new.len()).saturating_mul(12));
+    let active_work=(old_mass+new_mass).saturating_mul(4096)
+        .saturating_add((retained as u64).saturating_mul(32))
+        .saturating_add((reader.distinct as u64+delta.counts.len() as u64).saturating_mul(32));
+    if active_cells>b.cells||active_work>b.work as u64{return Err("stream active receiver budget");}
     let audit=StreamCreditAudit{retained_mass:reader.mass,retained_distinct:reader.distinct,delta_mass:delta.mass,
         affected_old_distinct:old.len(),affected_new_distinct:new.len(),
-        unaffected_fibres:fibres.difference(&delta.fibres).count(),affected_fibres:delta.fibres.len()};
+        unaffected_fibres:fibres.difference(&delta.fibres).count(),affected_fibres:delta.fibres.len(),
+        active_cells,active_work:active_work as usize,cumulative_mass:mass};
     Ok(StreamLocal{stats,asset_counts,old,new,audit})
 }
 fn stream_local_model(local:&StreamLocal,delta:&EventCredit,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
     ->Result<EventModel,&'static str>{
-    let out=EventModel::extend_weld_fibres(prior,&local.old,&local.new,&delta.fibres,&local.stats,local.asset_counts,b,device)?;
+    let out=EventModel::extend_weld_fibres(prior,&local.old,&local.new,&delta.fibres,&local.stats,local.asset_counts,b,device,true)?;
+    if out.retained_cells()>b.cells||out.work as u64>STREAM_AUDIT_WORK{return Err("stream retained receiver extent");}
     device.finish()?;Ok(out)
 }
 fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mut out:impl Write)->Result<(),&'static str>{
     if !snapshot_identity(id)||reader.vocab!=delta.vocab{return Err("stream merge identity");}
     let distinct=reader.distinct.checked_add(delta.counts.len()).ok_or("stream merge distinct")?;
-    let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=2_000_000).ok_or("stream merge mass")?;
+    let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS).ok_or("stream merge mass")?;
     let header=format!("X369ECREDIT1 {id} {} {distinct} {mass}\n",reader.vocab);
     if distinct.checked_mul(CREDIT_STRIDE).and_then(|v|v.checked_add(header.len())).filter(|&v|v<=CREDIT_BYTES).is_none(){
         return Err("stream merge output extent");
@@ -614,18 +644,18 @@ impl EventModel{
     }
     fn learn_confirmed_observations(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>,
         reuse:Option<(&EventModel,&BTreeSet<Key>)>)->Result<Self,&'static str>{
-        Self::learn_confirmed_fibres(vocab,obs,b,recursive,device,reuse,None)
+        Self::learn_confirmed_fibres(vocab,obs,b,recursive,device,reuse,None,false)
     }
     fn learn_confirmed_fibres(vocab:u32,obs:&[EventObs],b:Budget,recursive:bool,device:&mut DiscoveryCredit<'_>,
-        reuse:Option<(&EventModel,&BTreeSet<Key>)>,prepared:Option<(Model,Model,usize,[usize;3])>)->Result<Self,&'static str>{
+        reuse:Option<(&EventModel,&BTreeSet<Key>)>,prepared:Option<(Model,Model,usize,[usize;3])>,streamed:bool)->Result<Self,&'static str>{
         let local=prepared.is_some();
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         if (H+BANKS)*(d+1)>=NATIVE_WIDTH{return Err("confirmed event carrier");}
         let mass=if let Some((_,_,mass,_))=&prepared{*mass}else{
             obs.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?)).ok_or("confirmed event weighted mass")?
         };
-        if mass==0||mass>2_000_000{return Err("confirmed event weighted mass");}
-        if mass.saturating_mul(12)>b.cells{return Err("confirmed event cells");}
+        if mass==0||mass>(if streamed{STREAM_MASS}else{2_000_000})||streamed&&!local{return Err("confirmed event weighted mass");}
+        if !streamed&&mass.saturating_mul(12)>b.cells{return Err("confirmed event cells");}
         let feature_work=mass.checked_mul(BANKS*d*(if recursive{8}else{4})+24).ok_or("confirmed event work")?;
         let fit_source=obs.iter().filter(|r|role(r.g)==2)
             .map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect::<Vec<_>>();
@@ -736,12 +766,12 @@ impl EventModel{
         // The fallback may improve/change when fitted on all train.
         // Frozen event leaves are not recalculated. Independent dev
         // is still needed for transfer of the signed confirmation.
-        let remaining=b.work.checked_sub(spent).ok_or("confirmed refit budget")?;
+        let remaining=if streamed{b.work}else{b.work.checked_sub(spent).ok_or("confirmed refit budget")?};
         let model=match prepared_full{
             Some(model)=>model,
             None=>Model::learn_observations_device(vocab,&full,Budget{work:remaining,..b},reuse.map(|(old,keys)|(&old.model,keys)),device)?,
         };
-        if model.work>remaining{return Err("confirmed refit budget");}
+        if !streamed&&model.work>remaining{return Err("confirmed refit budget");}
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;
         Ok(Self{model,rules,live,gate_tokens,gate_gain,gate_loss,work,confirmed:Some(audit),fusion:None,deep,deep_audit,event_shadow:Some(base),fusion_shadow:None,fibre_audit,fusion_credits:FibreCredits::new()})
     }
@@ -773,15 +803,22 @@ impl EventModel{
     // unsupported fusion pairs have identical suffix/geometry fallback.
     // Untouched evidence therefore never needs to be revisited. The
     // global admission is still calculated from all signed fibre sums.
+    fn retained_cells(&self)->usize{
+        self.model.retained_cells()+self.event_shadow.as_ref().map_or(0,Model::retained_cells)+
+        self.fusion_shadow.as_ref().map_or(0,Model::retained_cells)+self.rules.len()+self.deep.len()+
+        self.deep.values().map(|r|r.children.len()).sum::<usize>()+self.fibre_audit.len()+
+        self.fusion.as_ref().map_or(0,|g|g.len())+self.fusion_credits.len()+
+        self.fusion_credits.values().map(|v|v.len()).sum::<usize>()
+    }
     fn extend_weld_fibres(prior:&Self,old:&[EventObs],new:&[EventObs],affected:&BTreeSet<Key>,
-        stats:&[HistoryMarginal;3],asset_counts:[usize;3],b:Budget,device:&mut DiscoveryCredit<'_>)
+        stats:&[HistoryMarginal;3],asset_counts:[usize;3],b:Budget,device:&mut DiscoveryCredit<'_>,streamed:bool)
         ->Result<Self,&'static str>{
         fn project(rows:&[EventObs],kind:usize)->Vec<Obs>{
             rows.iter().filter(|r|match kind{0=>true,1=>role(r.g)==2,_=>!gate_held(r.g)})
                 .map(|r|Obs{h:r.state.h,y:r.y,g:r.g,n:r.n}).collect()
         }
         let old_fusion=prior.fusion_shadow.as_ref().ok_or("local fusion predecessor")?;
-        let fusion=old_fusion.extend_from_fibres(&project(old,2),&project(new,2),affected,&stats[2],b,device)?;
+        let fusion=old_fusion.extend_from_fibres(&project(old,2),&project(new,2),affected,&stats[2],b,device,streamed)?;
         let gate_mass=stats[0].mass.checked_sub(stats[2].mass).ok_or("local fusion mass")?;
         if gate_mass==0{return Err("fusion needs disjoint training asset groups");}
         let spent=fusion.work.checked_add(gate_mass.saturating_mul(16)).ok_or("local fusion work overflow")?;
@@ -800,13 +837,13 @@ impl EventModel{
             }
         }
         let gate=aggregate_fusion_device(&credits,device_rows,device)?;
-        let remaining=b.work.checked_sub(spent).ok_or("local weld fusion work budget")?;
+        let remaining=if streamed{b.work}else{b.work.checked_sub(spent).ok_or("local weld fusion work budget")?};
         let budget=Budget{work:remaining,..b};
         let base=prior.event_shadow.as_ref().ok_or("local event predecessor")?
-            .extend_from_fibres(&project(old,1),&project(new,1),affected,&stats[1],budget,device)?;
-        let full=prior.model.extend_from_fibres(&project(old,0),&project(new,0),affected,&stats[0],budget,device)?;
+            .extend_from_fibres(&project(old,1),&project(new,1),affected,&stats[1],budget,device,streamed)?;
+        let full=prior.model.extend_from_fibres(&project(old,0),&project(new,0),affected,&stats[0],budget,device,streamed)?;
         let mut out=Self::learn_confirmed_fibres(prior.model.pack.len() as u32,new,budget,true,device,
-            Some((prior,affected)),Some((base,full,stats[0].mass,asset_counts)))?;
+            Some((prior,affected)),Some((base,full,stats[0].mass,asset_counts)),streamed)?;
         out.work=out.work.checked_add(spent).ok_or("local weld work overflow")?;
         out.fusion=Some(gate);out.fusion_shadow=Some(fusion);out.fusion_credits=credits;
         Ok(out)
@@ -884,11 +921,11 @@ impl EventModel{
         let a=Confirmation{asset_counts:[number(&mut it)?,number(&mut it)?,number(&mut it)?],
             tokens:number(&mut it)?,discovered_fibres:number(&mut it)?,proposed_leaves:number(&mut it)?,
             accepted_leaves:number(&mut it)?,gain:number(&mut it)?,loss:number(&mut it)?};
-        if a.asset_counts.iter().any(|&n|n<2||n>2_000_000)||a.tokens>2_000_000||
-            gate_tokens>2_000_000||gate_gain.checked_add(gate_loss).filter(|&v|v<=gate_tokens).is_none()||
+        if a.asset_counts.iter().any(|&n|n<2||n>STREAM_MASS)||a.tokens>STREAM_MASS as u64||
+            gate_tokens>STREAM_MASS as u64||gate_gain.checked_add(gate_loss).filter(|&v|v<=gate_tokens).is_none()||
             a.gain.checked_add(a.loss).filter(|&v|v<=a.tokens).is_none()||a.gain<a.loss||
             a.accepted_leaves>a.proposed_leaves||a.proposed_leaves>a.discovered_fibres.saturating_mul(3)||
-            work>1_000_000_000{return Err("weld checkpoint metrics");}
+            work as u64>STREAM_AUDIT_WORK{return Err("weld checkpoint metrics");}
         let mut cells=0usize;let mut live=[false;BANKS];let mut rules=BTreeMap::new();
         let mut accepted=0usize;
         for _ in 0..extent(&mut it,&mut cells,b.cells)?{
@@ -1342,6 +1379,29 @@ mod tests{
         let mut replay=DiscoveryCredit::replay(&actual);
         assert_eq!(replay.raw_histogram((0,0),0,expected.clone()).unwrap(),expected);
         replay.finish().unwrap();
+    }
+    #[test]
+    fn streamed_archive_mass_is_not_a_physical_span(){
+        use std::io::Cursor;
+        let id="a".repeat(64);
+        let mut state=EventState::empty();state.advance(1);
+        let mut raw=format!("X369ECREDIT1 {id} 81 3 3000000\n").into_bytes();
+        for g in 0..3{credit_row(&mut raw,EventObs{state,y:2,g,n:1},1_000_000).unwrap();}
+        let mut reader=CreditReader::open(Cursor::new(&raw),&id).unwrap();
+        assert_eq!(reader.mass,3_000_000);
+        for g in 0..3{let (r,n)=reader.next().unwrap().unwrap();assert_eq!((r.g,n),(g,1_000_000));}
+        assert!(reader.next().unwrap().is_none());
+        assert!(EventCredit::restore(&raw,&id).is_err()); // old whole-memory owner unchanged
+        let mut delta=Source{vocab:81,rows:Vec::new()};delta.rows.push((3,vec![1,2]));
+        let delta=EventCredit::from_source(&delta).unwrap();
+        let mut merged=Vec::new();
+        merge_credit(CreditReader::open(Cursor::new(&raw),&id).unwrap(),&delta,&id,&mut merged).unwrap();
+        let mut reopened=CreditReader::open(Cursor::new(&merged),&id).unwrap();
+        assert_eq!((reopened.distinct,reopened.mass),(4,3_000_001));
+        while reopened.next().unwrap().is_some(){}
+        let mut bad=format!("X369ECREDIT1 {id} 81 1 2000001\n").into_bytes();
+        credit_row(&mut bad,EventObs{state,y:2,g:0,n:1},2_000_001).unwrap();
+        assert!(CreditReader::open(Cursor::new(&bad),&id).unwrap().next().is_err());
     }
     #[test]
     fn streamed_credit_same_packet_and_model_and_bytes_as_memory(){

@@ -9,6 +9,13 @@ use crate::x369::{Field,Program,Gate,Chart,Port,Decision,execute_selected};
 use crate::x369_task::{corpus_architecture,TokenCodebook};
 
 const H:usize=8;
+// Logical counted mass is distinct from each physical request/span,
+// source delta, and active work budget. 8M is an explicit finite archive
+// policy, not a new per-dispatch arithmetic or allocation allowance.
+// d<=11 => three history work factors <=2352, event <=288,
+// fusion <=16; 4096 bounds the canonical cumulative audit per target.
+const STREAM_MASS:usize=8_000_000;
+const STREAM_AUDIT_WORK:u64=STREAM_MASS as u64*4096;
 // Complete ordered score table cap; physical dispatch page cap remains 65,535.
 // Whole logical replay bound; each physical shard still has the former 262,140-row cap.
 pub const MAX_DISCOVERY_SCORE_ROWS:usize=4_194_240;
@@ -179,6 +186,15 @@ impl HistoryMarginal{
         add_weight(self.one.entry(r.h.0[0]).or_default(),r.y,r.n);
         self.groups.insert(r.g);
     }
+    fn cells(&self)->usize{
+        self.global.len()+self.one.len()+self.one.values().map(|c|c.len()).sum::<usize>()+self.groups.len()
+    }
+    fn added_cells(&self,r:Obs)->usize{
+        (!self.global.contains_key(&r.y)) as usize+
+        (!self.one.contains_key(&r.h.0[0])) as usize+
+        (!self.one.get(&r.h.0[0]).is_some_and(|c|c.contains_key(&r.y))) as usize+
+        (!self.groups.contains(&r.g)) as usize
+    }
     fn merge(&mut self,delta:&Self){
         self.mass+=delta.mass;
         for (&y,&n) in &delta.global{add_weight(&mut self.global,y,n);}
@@ -347,16 +363,23 @@ impl Model{
     // continuation owner. Reopen only pair fibres touched by the delta.
     // Remove their old local audits, replace them with the new audits,
     // and use the additive global/one-token marginals for backoff.
+    fn retained_cells(&self)->usize{
+        self.one.len()+self.two.len()+self.long.len()+self.refined.len()+
+            self.refined.values().map(|r|r.bins.len()+r.bins.values().map(|c|c.len()).sum::<usize>()).sum::<usize>()
+    }
     fn extend_from_fibres(&self,old:&[Obs],new:&[Obs],affected:&BTreeSet<Key>,stats:&HistoryMarginal,
-        b:Budget,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
-        if stats.mass==0||stats.mass>2_000_000||stats.mass.saturating_mul(8)>b.cells||b.scope<2{
+        b:Budget,device:&mut DiscoveryCredit<'_>,streamed:bool)->Result<Self,&'static str>{
+        if stats.mass==0||stats.mass>(if streamed{STREAM_MASS}else{2_000_000})||
+            (!streamed&&stats.mass.saturating_mul(8)>b.cells)||b.scope<2{
             return Err("incremental history cell/scope budget");
         }
         let vocab=self.pack.len() as u32;
         let mut d=1usize;while 3u32.pow(d as u32)<vocab{d+=1;}
         let feature_count=(H-2)*(1+d)+d*d;
         let work=stats.mass.checked_mul(feature_count*4+12).ok_or("incremental history work overflow")?;
-        if work>b.work{return Err("incremental history work budget");}
+        // Preserve the canonical cumulative audit exactly. The streamed
+        // caller separately charges affected-row work and retained cells.
+        if (!streamed&&work>b.work)||work as u64>STREAM_AUDIT_WORK{return Err("incremental history work budget");}
         if old.iter().chain(new.iter()).any(|r|!affected.contains(&r.h.key())){
             return Err("incremental history fibre domain");
         }
@@ -400,7 +423,9 @@ impl Model{
         out.fit_asset_groups=stats.groups.iter().filter(|&&g|!held(g)).count();
         out.validation_asset_groups=stats.groups.len()-out.fit_asset_groups;
         out.work=work;
-        let cells=out.refined.values().flat_map(|r|r.bins.values()).try_fold(stats.mass*8,|a,c|a.checked_add(c.len())).ok_or("incremental history cells overflow")?;
+        let cells=if streamed{out.retained_cells()}else{
+            out.refined.values().flat_map(|r|r.bins.values()).try_fold(stats.mass*8,|a,c|a.checked_add(c.len())).ok_or("incremental history cells overflow")?
+        };
         if cells>b.cells{return Err("incremental history retained cells budget");}
         Ok(out)
     }
@@ -724,7 +749,7 @@ impl Model{
         let validation_base=number(&mut it)?;let validation_selected=number(&mut it)?;
         let work=number(&mut it)?;let fit_asset_groups=number(&mut it)?;let validation_asset_groups=number(&mut it)?;
         if validation_base>validation_selected||validation_selected>validation_tokens||
-            validation_tokens>2_000_000||fit_gain>2_000_000||work>1_000_000_000{
+            validation_tokens>STREAM_MASS as u64||fit_gain>STREAM_MASS as u64||work as u64>STREAM_AUDIT_WORK{
             return Err("history checkpoint metrics");
         }
         let mut cells=0usize;
