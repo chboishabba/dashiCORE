@@ -1104,6 +1104,46 @@ fn run()->R<()>{
             };
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
+        Some("history-weld-context-persist"|"history-weld-context-reopen") if args.len()==9=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,parse};
+            let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
+                let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
+                if raw.len()>64<<20{return fail("context history bytes");}Ok(parse(&raw)?)
+            };
+            let id=&args[3];let base=Path::new(&args[4]);let path=Path::new(&args[5]);let b=budget(&args[6..9])?;
+            let weld=EventModel::restore(&read(base,128<<20)?,id,b)?;
+            let dev=load(&args[2])?;
+            if args[0]=="history-weld-context-persist"{
+                // Exact admitted original train, not a different source
+                // supplied with the same training identity.
+                if fs::read(base.with_extension("evidence"))?!=fs::read(&args[1])?{return fail("context base evidence mismatch");}
+                let train=load(&args[1])?;let m=ContextResidual::learn(&weld,&train,b)?;
+                let raw=m.snapshot(id)?;let restored=ContextResidual::restore(&raw,id,b)?;
+                let before=m.report(&weld,&dev,b)?;let after=restored.report(&weld,&dev,b)?;
+                if before!=after{return fail("context reopen parity");}
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                f.write_all(&raw)?;f.sync_all()?;
+                println!("{}",after);
+            }else{
+                if args[1]!="-"{return fail("context reopen does not consume train");}
+                let raw=fs::read(path)?;
+                if raw.len()>256<<20{return fail("context checkpoint bytes");}
+                let m=ContextResidual::restore(&raw,id,b)?;
+                println!("{}",m.report(&weld,&dev,b)?);
+            }
+            Ok(())
+        },
+        Some("history-weld-context-generate") if args.len()>=9=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual};
+            let id=&args[1];let b=budget(&args[5..8])?;
+            let base=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,id,b)?;
+            let raw=fs::read(&args[3])?;if raw.len()>256<<20{return fail("context checkpoint bytes");}
+            let m=ContextResidual::restore(&raw,id,b)?;
+            let steps=args[4].parse::<usize>()?;
+            let prompt=args[8..].iter().map(|x|x.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            println!("{{\"schema\":\"x369.history-context-generation.v1\",\"prompt_ids\":{:?},\"tokens\":{:?}}}",prompt,m.generate(&base,&prompt,steps,b)?);
+            Ok(())
+        },
         Some("history-weld-persist"|"history-weld-reopen") if args.len()==8=>{
             use dashi_native_fourier::x369_history::{EventModel,EventCredit,parse,encode_source};
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{

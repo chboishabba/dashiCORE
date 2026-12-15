@@ -1040,7 +1040,7 @@ impl Model{
 
 #[path="x369_event_memory.rs"]
 mod event_memory;
-pub use event_memory::{EventModel,EventCredit};
+pub use event_memory::{EventModel,EventCredit,ContextResidual};
 
 #[cfg(test)]
 mod tests{
