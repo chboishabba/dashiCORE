@@ -7,9 +7,9 @@ use super::*;
 const L:usize=16;
 const DEPTHS:[usize;10]=[1,2,3,4,5,6,7,8,12,16];
 type Context=[u32;L];
-type Route=[u8;4];
+type Route=[u8;5];
 type Tables=BTreeMap<Context,Counts>;
-const METHODS:usize=3;
+const METHODS:usize=4;
 
 #[derive(Clone,Copy)]
 struct State{long:Context,event:EventState}
@@ -30,7 +30,8 @@ fn visit(s:&Source,role_filter:Option<usize>,mut f:impl FnMut(u32,State,u32)->Re
     Ok(())
 }
 fn insert(t:&mut Tables,state:State,y:u32,cells:&mut usize,b:Budget)->Result<(),&'static str>{
-    for d in DEPTHS.into_iter().filter(|&d|d<=state.depth()){
+    let depth_available=state.depth();
+    for d in DEPTHS.into_iter().filter(|&d|d<=depth_available){
         let c=t.entry(state.key(d)).or_default();
         if !c.contains_key(&y){*cells=cells.checked_add(1).ok_or("context cells overflow")?;}
         if *cells>b.cells{return Err("context distinct target cells budget");}
@@ -41,7 +42,7 @@ fn insert(t:&mut Tables,state:State,y:u32,cells:&mut usize,b:Budget)->Result<(),
 
 #[derive(Clone,Copy)]
 struct Candidates{key:Route,ids:[u32;METHODS]}
-fn candidates(t:&Tables,state:State,base:u32,depth:usize,support:u64,work:&mut usize,cap:usize)
+fn candidates(t:&Tables,geometry:Option<&Model>,state:State,base:u32,depth:usize,support:u64,work:&mut usize,cap:usize)
     ->Result<Candidates,&'static str>{
     let mut deep=(base,0usize,0u64);
     // Highest regularized empirical margin, compared exactly as ratios.
@@ -50,7 +51,8 @@ fn candidates(t:&Tables,state:State,base:u32,depth:usize,support:u64,work:&mut u
     // context horizons, with exact integer normalization. No vocabulary
     // expansion, no sampled alternative, and no future token is read.
     let mut pooled=BTreeMap::<u32,u128>::new();
-    for d in DEPTHS.into_iter().filter(|&d|d<=state.depth()){
+    let depth_available=state.depth();
+    for d in DEPTHS.into_iter().filter(|&d|d<=depth_available){
         let Some(c)=t.get(&state.key(d)) else{continue;};
         *work=work.checked_add(c.len()+1).ok_or("context work overflow")?;
         if *work>cap{return Err("context candidate work budget");}
@@ -68,9 +70,33 @@ fn candidates(t:&Tables,state:State,base:u32,depth:usize,support:u64,work:&mut u
             *pooled.entry(y).or_default()+=q;
         }
     }
-    let mix=pooled.into_iter().max_by_key(|&(y,n)|(n,std::cmp::Reverse(y))).map_or(base,|x|x.0);
-    Ok(Candidates{key:[depth as u8,support_bucket(support),deep.1 as u8,support_bucket(deep.2)],
-        ids:[deep.0,confident.0,mix]})
+    let mix=pooled.iter().map(|(&y,&n)|(y,n)).max_by_key(|&(y,n)|(n,std::cmp::Reverse(y))).map_or(base,|x|x.0);
+    // Actual learned geometry leaf of the corresponding fit-only or
+    // full weld model. Lift its complete target distribution rather
+    // than averaging its already collapsed modal output.
+    let mut geom_support=0u64;
+    if let Some(m)=geometry{
+        if let Some(r)=m.refined.get(&state.event.h.key()){
+            if let Some(c)=r.bins.get(&r.feature.value(state.event.h,&m.pack)){
+                let mass=c.values().sum::<u64>();
+                if mass>=2{
+                    geom_support=mass;
+                    *work=work.checked_add(c.len()+1).ok_or("context geometry work overflow")?;
+                    if *work>cap{return Err("context geometry work budget");}
+                    // Actual receptive horizon of the selected feature;
+                    // the pair family reads two cross-site trits at lags 2,3.
+                    let horizon=match r.feature{Feature::Token(l)|Feature::Digit(l,_)=>l+1,Feature::Pair(..)=>4};
+                    for (&y,&n) in c{
+                        let q=(n as u128)*(horizon as u128)*(1u128<<20)/((mass+2) as u128);
+                        *pooled.entry(y).or_default()+=q;
+                    }
+                }
+            }
+        }
+    }
+    let fused=pooled.into_iter().max_by_key(|&(y,n)|(n,std::cmp::Reverse(y))).map_or(base,|x|x.0);
+    Ok(Candidates{key:[depth as u8,support_bucket(support),deep.1 as u8,support_bucket(deep.2),support_bucket(geom_support)],
+        ids:[deep.0,confident.0,mix,fused]})
 }
 fn choose_route(scores:&[Signed;METHODS])->Option<usize>{
     scores.iter().enumerate().filter(|(_,s)|s.admits())
@@ -99,7 +125,7 @@ impl ContextResidual{
         if work>b.work{return Err("context acquisition work budget");}
         visit(s,Some(0),|_,state,y|{
             let (a,d,n)=shadow.suffix_evidence(state.event.h);
-            let c=candidates(&counts,state,a,d,n,&mut work,b.work)?;
+            let c=candidates(&counts,Some(shadow),state,a,d,n,&mut work,b.work)?;
             let scores=discovery.entry(c.key).or_default();
             for i in 0..METHODS{scores[i].add(a,c.ids[i],y);}
             Ok(())
@@ -108,7 +134,7 @@ impl ContextResidual{
         let mut confirmation=BTreeMap::<Route,BTreeMap<u32,Signed>>::new();
         visit(s,Some(1),|g,state,y|{
             let (a,d,n)=shadow.suffix_evidence(state.event.h);
-            let c=candidates(&counts,state,a,d,n,&mut work,b.work)?;
+            let c=candidates(&counts,Some(shadow),state,a,d,n,&mut work,b.work)?;
             if let Some(&i)=proposals.get(&c.key){
                 confirmation.entry(c.key).or_default().entry(g).or_default().add(a,c.ids[i],y);
             }
@@ -133,7 +159,7 @@ impl ContextResidual{
         // Every non-suffix intervention remains owned by the existing
         // event/fusion/recursive weld; this is its residual consumer.
         if original!=suffix{return Ok((original,original,None));}
-        let c=candidates(&self.counts,state,suffix,d,n,work,b.work)?;
+        let c=candidates(&self.counts,Some(&base.model),state,suffix,d,n,work,b.work)?;
         let Some(&i)=self.routes.get(&c.key)else{return Ok((original,original,None));};
         let y=c.ids[i as usize];
         Ok((original,y,if y!=original{Some(i as usize)}else{None}))
@@ -171,7 +197,7 @@ impl ContextResidual{
             }
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"baseline\":{:?},\"tokens\":{:?}}}",prompt,original,generated));}
         }
-        Ok(format!("{{\"schema\":\"x369.history-context-residual-quality.v1\",\"tokens\":{tokens},\"baseline_exact\":{baseline},\"exact\":{exact},\"gain\":{},\"loss\":{},\"disagreements\":{},\"interventions_by_method\":{:?},\"training_mass\":{},\"target_cells\":{},\"contexts\":{},\"proposed_routes\":{},\"confirmed_routes\":{},\"confirmation_gain\":{},\"confirmation_loss\":{},\"prompt_count\":{},\"baseline_repeated_8gram_prompts\":{},\"repeated_8gram_prompts\":{},\"baseline_unique_token_sum\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+        Ok(format!("{{\"schema\":\"x369.history-context-residual-quality.v1\",\"tokens\":{tokens},\"baseline_exact\":{baseline},\"exact\":{exact},\"gain\":{},\"loss\":{},\"disagreements\":{},\"method_order\":[\"deepest\",\"margin\",\"context_pool\",\"geometry_pool\"],\"interventions_by_method\":{:?},\"training_mass\":{},\"target_cells\":{},\"contexts\":{},\"proposed_routes\":{},\"confirmed_routes\":{},\"confirmation_gain\":{},\"confirmation_loss\":{},\"prompt_count\":{},\"baseline_repeated_8gram_prompts\":{},\"repeated_8gram_prompts\":{},\"baseline_unique_token_sum\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
             signed.gain,signed.loss,signed.disagreements,methods,self.mass,self.cells,self.counts.len(),self.proposed,self.routes.len(),self.confirm_gain,self.confirm_loss,dev.rows.len().min(64),repeat[0],repeat[1],unique[0],unique[1],samples.join(",")))
     }
     // Compact deterministic binary checkpoint. All target counts and
@@ -203,7 +229,7 @@ impl ContextResidual{
         let mass:usize=number(&mut it)?;let cells:usize=number(&mut it)?;let proposed:usize=number(&mut it)?;
         let confirm_gain:u64=number(&mut it)?;
         if it.next().is_some()||!(2..=65536).contains(&vocab)||mass==0||mass>2_000_000||
-            contexts==0||contexts>cells||cells>b.cells||nr>proposed||proposed>9*5*17*5||b.scope<L{return Err("context checkpoint extent");}
+            contexts==0||contexts>cells||cells>b.cells||nr>proposed||proposed>9*5*17*5*5||b.scope<L{return Err("context checkpoint extent");}
         let mut body=&raw[nl+1..];let confirm_loss=u64::from_le_bytes(take(&mut body)?);
         let mut counts=Tables::new();let mut actual=0usize;let mut totals=[0u64;L+1];
         for _ in 0..contexts{
@@ -225,8 +251,8 @@ impl ContextResidual{
         }
         let mut routes=BTreeMap::new();
         for _ in 0..nr{
-            let k=take::<4>(&mut body)?;let i=take::<1>(&mut body)?[0];
-            if k[0]>8||k[1]>4||k[2]>16||k[3]>4||i as usize>=METHODS||routes.insert(k,i).is_some(){
+            let k=take::<5>(&mut body)?;let i=take::<1>(&mut body)?[0];
+            if k[0]>8||k[1]>4||k[2]>16||k[3]>4||k[4]>4||i as usize>=METHODS||routes.insert(k,i).is_some(){
                 return Err("context checkpoint route");
             }
         }
@@ -245,8 +271,8 @@ mod tests{
         for x in 0..16{s.advance(x%3);}
         for _ in 0..5{insert(&mut t,s,2,&mut cells,b).unwrap();}
         insert(&mut t,s,1,&mut cells,b).unwrap();
-        let mut w=0;let c=candidates(&t,s,0,0,0,&mut w,b.work).unwrap();
-        assert_eq!(c.ids,[2,2,2]);assert_eq!(c.key[2],16);assert_eq!(cells,20);
+        let mut w=0;let c=candidates(&t,None,s,0,0,0,&mut w,b.work).unwrap();
+        assert_eq!(c.ids,[2,2,2,2]);assert_eq!(c.key[2],16);assert_eq!(cells,20);
         let model=ContextResidual{vocab:3,counts:t,routes:BTreeMap::from([(c.key,2)]),mass:6,cells,proposed:1,confirm_gain:8,confirm_loss:0};
         let id="a".repeat(64);let raw=model.snapshot(&id).unwrap();
         let z=ContextResidual::restore(&raw,&id,b).unwrap();
@@ -256,7 +282,7 @@ mod tests{
     #[test]
     fn x369_context_discovery_ties_and_independent_refusal(){
         let a=Signed{gain:8,loss:0,disagreements:8};
-        assert_eq!(choose_route(&[a,a,Signed::default()]),Some(0));
+        assert_eq!(choose_route(&[a,a,Signed::default(),Signed::default()]),Some(0));
         assert!(!confirm_leaf(&BTreeMap::from([(1,a)])).0);
         assert!(confirm_leaf(&BTreeMap::from([(1,a),(6,a)])).0);
     }
