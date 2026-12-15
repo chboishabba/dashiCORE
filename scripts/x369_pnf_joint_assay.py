@@ -22,7 +22,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("handoff","context-receipt","architecture-receipt","rollout-receipt","output"):
         p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--pnf-rank-receipt",type=Path)
+    p.add_argument("--pnf-rank-receipt-sha256")
     a=p.parse_args()
+    require((a.pnf_rank_receipt is None)==(a.pnf_rank_receipt_sha256 is None),"rank receipt identity arguments")
     h,c,g,r=map(read,(a.handoff,a.context_receipt,a.architecture_receipt,a.rollout_receipt))
     require(c["status"]=="PASS_NATIVE_EXPERIMENT" and g["status"]=="PASS_NATIVE_ARCHITECTURE_ASSAY"
         and r["status"]=="PASS_NATIVE_ROLLOUT_ASSAY","frozen native receipts")
@@ -42,6 +45,24 @@ def main():
     require(sha(arch)==g["architecture_sha256"] and sha(arch.with_suffix(".credit"))==g["architecture_credit_sha256"],"architecture identity")
     require(sha(rollout)==r["policy_sha256"],"rollout identity")
     frozen={str(x):sha(x) for x in (base,context,context.with_suffix(".credit"),arch,arch.with_suffix(".credit"),rollout,dev,train)}
+    rank=None;rank_receipt=None
+    if a.pnf_rank_receipt is not None:
+        rp=a.pnf_rank_receipt.resolve(strict=True)
+        require(sha(rp)==a.pnf_rank_receipt_sha256,"SLR rank receipt digest")
+        rank_receipt=read(rp)
+        require(rank_receipt["schema"]=="x369.slr-pnf-rank.v1" and
+                rank_receipt["slr_pin"]=="807d4f62bde9eeff36108a1491dd886a2e746db9" and
+                rank_receipt["training_identity"]==identity and rank_receipt["train_sha256"]==sha(train) and
+                rank_receipt["vocab"]==manifest["vocab"] and rank_receipt["semantic_authority"] is False and
+                rank_receipt["fit_transitions"]==rank_receipt["represented_transitions"]+rank_receipt["unresolved_transitions"],
+                "SLR rank scope")
+        rank=rp.parent/"rank.x369"
+        for name,k in (("rank.x369","rank_sha256"),("postings.jsonl","postings_sha256"),
+                       ("dependencies.jsonl","dependencies_sha256"),("moments.json","moments_sha256")):
+            file=rp.parent/name;require(sha(file)==rank_receipt[k],"SLR attachment artifact identity")
+            frozen[str(file)]=rank_receipt[k]
+        frozen[str(rp)]=a.pnf_rank_receipt_sha256
+
     out=a.output.resolve();require(not out.is_relative_to(ROOT),"output outside checkout");out.mkdir(parents=True,exist_ok=False)
     elapsed={}
     def run(name,cmd):
@@ -91,6 +112,32 @@ def main():
     for arow,brow in zip(rr["samples"],report["samples"]):
         require(arow["prompt_ids"]==brow["prompt_ids"] and arow["tokens"]==brow["context_rollout"],"rollout sample parity")
     # Admission separated from execution, no post-hoc policy selection.
+    if rank is not None:
+        sp=out/"semantic-rollout.x369"
+        run("semantic-acquire",[binary,"history-weld-pnf-semantic-acquire",train,identity,base,context,context.with_suffix(".credit"),arch,arch.with_suffix(".credit"),sp,rank,*limits])
+        sa=read(out/"semantic-acquire.stdout")
+        receipt.update(semantic_acquisition=sa,slr_rank=rank_receipt,semantic_policy_sha256=sha(sp))
+        save()
+        semantic_cmd=[binary,"history-weld-pnf-semantic-report",dev,identity,base,context,arch,sp,rank,*limits]
+        run("semantic-report",semantic_cmd);run("semantic-reopen",semantic_cmd)
+        sr=read(out/"semantic-report.stdout")
+        require(sr==read(out/"semantic-reopen.stdout") and sha(sp)==receipt["semantic_policy_sha256"] and
+                all(sa[k]==sr[k] for k in ("selected","horizon","structural")),"semantic frozen replay")
+        # Fixed same-horizon lexical/structural comparison, not development
+        # selection: the control policy is the already frozen semantic choice.
+        control=out/"semantic-same-horizon-control.x369"
+        with control.open("x") as f:f.write(f"X369PNFROLLOUT1 {identity} {sa['selected']}\n")
+        run("semantic-control",[binary,"history-weld-pnf-learned-report",dev,identity,base,context,arch,control,*limits])
+        control_metrics=read(out/"semantic-control.stdout")["metrics"]
+        sm=sr["metrics"]
+        improvement=(quality(sm,control_metrics,control_metrics) and
+                     any(sm[k]!=control_metrics[k] for k in ("repeated_prompts","repeated_8grams","unique_token_sum","supported_pairs","prefix_hits")))
+        receipt.update(semantic_report=sr,semantic_same_horizon_control=control_metrics,
+            semantic_quality_pass=(sa["semantic_admitted"] is True and rank_receipt["represented_transitions"]>0 and
+                improvement and quality(sm,rr["baseline"],rr["rollout"]) and
+                quality(sm,learned["metrics"],learned["metrics"])))
+        require(all(sha(Path(k))==v for k,v in frozen.items()),"semantic frozen artifact change")
+        save()
     receipt.update(status="PASS_NATIVE_PNF_JOINT_ASSAY",joint_quality_pass=quality(report["architecture_rollout"],rr["baseline"],rr["rollout"]),
         structural_quality_pass=quality(report["structural_rollout"],rr["baseline"],rr["rollout"]),
         learned_quality_pass=quality(learned["metrics"],rr["baseline"],rr["rollout"]))
