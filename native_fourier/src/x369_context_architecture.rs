@@ -58,11 +58,11 @@ fn scan(s:&Source,mut f:impl FnMut(u32,Recurrent,u32)->Result<(),&'static str>)-
     }
     Ok(mass)
 }
-fn insert(memory:&mut Memory,r:Recurrent,y:u32,cells:&mut usize,b:Budget)->Result<(),&'static str>{
+fn insert(memory:&mut Memory,r:Recurrent,y:u32,n:u64,cells:&mut usize,b:Budget)->Result<(),&'static str>{
     for k in r.addresses(){
         let c=memory.entry(k).or_default();
         if !c.contains_key(&y){*cells=cells.checked_add(1).filter(|&n|n<=b.cells).ok_or("architecture cells")?;}
-        add_weight(c,y,1);
+        add_weight(c,y,n);
     }
     Ok(())
 }
@@ -171,36 +171,141 @@ fn best(s:&[Signed;N])->Option<usize>{
 pub struct ArchitectureResidual{
     vocab:u32,memory:Memory,routes:BTreeMap<GateKey,u8>,cells:usize,mass:usize,proposed:usize,gain:u64,loss:u64,
 }
-impl ArchitectureResidual{
-    pub fn learn(base:&EventModel,context:&ContextResidual,credit:&ContextCredit,train:&Source,b:Budget)->Result<Self,&'static str>{
-        if train.vocab!=context.vocab||credit.vocab!=context.vocab||credit.mass!=context.mass||
-            train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{return Err("architecture lineage");}
-        let shadow=base.event_shadow.as_ref().ok_or("architecture fit shadow")?;
-        let mut memory=Memory::new();let mut cells=0;
-        let mass=scan(train,|g,r,y|{if role(g)==2{insert(&mut memory,r,y,&mut cells,b)?;}Ok(())})?;
-        if mass!=credit.mass{return Err("architecture source mass");}
-        let mut discovery=BTreeMap::<GateKey,[Signed;N]>::new();let mut work=0;
-        scan(train,|g,r,y|{
-            if role(g)!=0{return Ok(());}
-            let a=shadow.suffix(r.state.event.h);
-            let p=propose(&memory,&credit.fit,shadow,r,a,None,&mut work,b)?;
-            let scores=discovery.entry(p.key).or_default();
-            for i in 0..N{scores[i].add(a,p.ids[i],y);}
+// Counted original held states are sufficient for this particular
+// architecture family: future alternative state updates are not learned
+// from them. New feature families require original chronological evidence.
+type HeldKey=(u32,Context,[u32;3],[u32;3],u8,u32);
+pub struct ArchitectureCredit{
+    vocab:u32,fit:Memory,fit_cells:usize,fit_mass:usize,mass:usize,
+    groups:BTreeSet<u32>,held:BTreeMap<HeldKey,u64>,
+}
+fn held_state(k:&HeldKey)->Recurrent{
+    let mut state=State::held(k.1);state.event.bank=k.2;
+    Recurrent{state,phase:k.3,clock:k.4 as usize}
+}
+impl ArchitectureCredit{
+    pub fn from_source(train:&Source,b:Budget)->Result<Self,&'static str>{
+        let mut out=Self{vocab:train.vocab,fit:Memory::new(),fit_cells:0,fit_mass:0,mass:0,
+            groups:BTreeSet::new(),held:BTreeMap::new()};
+        out.mass=scan(train,|g,r,y|{
+            out.groups.insert(g);
+            if role(g)==2{
+                out.fit_mass+=1;insert(&mut out.fit,r,y,1,&mut out.fit_cells,b)?;
+            }else{
+                *out.held.entry((g,r.state.long,r.state.event.bank,r.phase,r.clock as u8,y)).or_default()+=1;
+            }
+            if out.fit_cells+out.held.len()>b.cells{return Err("architecture credit cells");}
             Ok(())
         })?;
+        Ok(out)
+    }
+    pub fn merged(mut self,delta:Self,b:Budget)->Result<Self,&'static str>{
+        if self.vocab!=delta.vocab||delta.groups.iter().any(|g|self.groups.contains(g)){return Err("architecture overlapping source");}
+        self.mass=self.mass.checked_add(delta.mass).filter(|&x|x<=2_000_000).ok_or("architecture credit mass")?;
+        self.fit_mass+=delta.fit_mass;
+        for (k,c) in delta.fit{
+            let out=self.fit.entry(k).or_default();
+            for (y,n) in c{
+                if !out.contains_key(&y){self.fit_cells+=1;}
+                add_weight(out,y,n);
+            }
+        }
+        self.held.extend(delta.held);self.groups.extend(delta.groups);
+        if self.fit_cells+self.held.len()>b.cells{return Err("architecture credit extension cells");}
+        Ok(self)
+    }
+    pub fn learn(&self,base:&EventModel,context:&ContextResidual,credit:&ContextCredit,b:Budget)->Result<ArchitectureResidual,&'static str>{
+        if self.vocab!=context.vocab||credit.vocab!=context.vocab||credit.mass!=context.mass||
+            self.mass!=credit.mass||self.groups!=credit.groups{return Err("architecture lineage");}
+        let shadow=base.event_shadow.as_ref().ok_or("architecture fit shadow")?;
+        let roles:[usize;3]=std::array::from_fn(|k|self.groups.iter().filter(|&&g|role(g)==k).count());
+        if roles.iter().any(|&n|n<2)||base.confirmed.as_ref().map(|a|a.asset_counts)!=Some(roles){
+            return Err("architecture matching original training roles");
+        }
+        let mut discovery=BTreeMap::<GateKey,[Signed;N]>::new();let mut work=0;
+        for (k,&n) in &self.held{
+            if role(k.0)!=0{continue;}
+            let r=held_state(k);let a=shadow.suffix(r.state.event.h);
+            let p=propose(&self.fit,&credit.fit,shadow,r,a,None,&mut work,b)?;
+            let scores=discovery.entry(p.key).or_default();
+            for i in 0..N{scores[i].add_weight(a,p.ids[i],k.5,n);}
+        }
         let proposed=discovery.iter().filter_map(|(&k,s)|best(s).map(|i|(k,i))).collect::<BTreeMap<_,_>>();
         let mut confirm=BTreeMap::<GateKey,BTreeMap<u32,Signed>>::new();
-        scan(train,|g,r,y|{
-            if role(g)!=1{return Ok(());}
-            let a=shadow.suffix(r.state.event.h);
-            let p=propose(&memory,&credit.fit,shadow,r,a,None,&mut work,b)?;
-            if let Some(&i)=proposed.get(&p.key){confirm.entry(p.key).or_default().entry(g).or_default().add(a,p.ids[i],y);}
-            Ok(())
-        })?;
+        for (k,&n) in &self.held{
+            if role(k.0)!=1{continue;}
+            let r=held_state(k);let a=shadow.suffix(r.state.event.h);
+            let p=propose(&self.fit,&credit.fit,shadow,r,a,None,&mut work,b)?;
+            if let Some(&i)=proposed.get(&p.key){confirm.entry(p.key).or_default().entry(k.0).or_default().add_weight(a,p.ids[i],k.5,n);}
+        }
         let mut routes=BTreeMap::new();let mut gain=0;let mut loss=0;
         for (k,s) in confirm{let (ok,x)=confirm_leaf(&s);if ok{routes.insert(k,proposed[&k] as u8);gain+=x.gain;loss+=x.loss;}}
-        scan(train,|g,r,y|{if role(g)!=2{insert(&mut memory,r,y,&mut cells,b)?;}Ok(())})?;
-        Ok(Self{vocab:train.vocab,memory,routes,cells,mass,proposed:proposed.len(),gain,loss})
+        let mut memory=self.fit.clone();let mut cells=self.fit_cells;
+        for (k,&n) in &self.held{insert(&mut memory,held_state(k),k.5,n,&mut cells,b)?;}
+        Ok(ArchitectureResidual{vocab:self.vocab,memory,routes,cells,mass:self.mass,proposed:proposed.len(),gain,loss})
+    }
+    pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
+        let fit=encode_architecture(id,self.vocab,&self.fit,&BTreeMap::new(),self.fit_cells,self.fit_mass,0,0,0)?;
+        let mut out=format!("X369ARCHCREDIT1 {id} {} {} {} {} {}\n",self.vocab,self.mass,self.groups.len(),self.held.len(),fit.len()).into_bytes();
+        out.extend(fit);
+        for &g in &self.groups{out.extend(g.to_le_bytes());}
+        for (k,&n) in &self.held{
+            out.extend(k.0.to_le_bytes());
+            let d=k.1.iter().take_while(|&&v|v!=MISSING).count();out.push(d as u8);
+            for &x in &k.1[..d]{out.extend((x as u16).to_le_bytes());}
+            for x in k.2{out.extend(x.to_le_bytes());}
+            for x in k.3{out.push(x as u8);}
+            out.push(k.4);out.extend((k.5 as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());
+        }
+        Ok(out)
+    }
+    pub fn restore(raw:&[u8],id:&str,b:Budget)->Result<Self,&'static str>{
+        let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<256).ok_or("architecture credit header")?;
+        let mut it=std::str::from_utf8(&raw[..nl]).map_err(|_|"architecture credit header")?.split_whitespace();
+        if !snapshot_identity(id)||it.next()!=Some("X369ARCHCREDIT1")||it.next()!=Some(id){return Err("architecture credit identity");}
+        let vocab:u32=number(&mut it)?;let mass:usize=number(&mut it)?;let ng:usize=number(&mut it)?;
+        let nh:usize=number(&mut it)?;let bytes:usize=number(&mut it)?;
+        let mut body=&raw[nl+1..];
+        if it.next().is_some()||mass==0||mass>2_000_000||ng==0||ng>mass||nh>mass||bytes>body.len(){return Err("architecture credit extent");}
+        let fit=ArchitectureResidual::restore(&body[..bytes],id,b)?;body=&body[bytes..];
+        if fit.vocab!=vocab||fit.mass>mass||fit.cells+nh>b.cells||!fit.routes.is_empty()||fit.proposed!=0||fit.gain!=0||fit.loss!=0{return Err("architecture fit credit");}
+        let mut groups=BTreeSet::new();
+        for _ in 0..ng{if !groups.insert(u32::from_le_bytes(take(&mut body)?)){return Err("architecture duplicate group");}}
+        let mut held=BTreeMap::new();let mut total=fit.mass;
+        for _ in 0..nh{
+            let g=u32::from_le_bytes(take(&mut body)?);let d=take::<1>(&mut body)?[0] as usize;
+            if !groups.contains(&g)||role(g)==2||d==0||d>L{return Err("architecture held scope");}
+            let mut long=[MISSING;L];
+            for x in &mut long[..d]{*x=u16::from_le_bytes(take(&mut body)?) as u32;if *x>=vocab{return Err("architecture held token");}}
+            let mut banks=[MISSING;3];
+            for (i,x) in banks.iter_mut().enumerate(){
+                *x=u32::from_le_bytes(take(&mut body)?);
+                if *x!=MISSING&&(*x>=vocab||*x%3!=i as u32){return Err("architecture held slot");}
+            }
+            let mut phase=[0;3];for x in &mut phase{*x=take::<1>(&mut body)?[0] as u32;if *x>=9{return Err("architecture held phase");}}
+            let clock=take::<1>(&mut body)?[0];let y=u16::from_le_bytes(take(&mut body)?) as u32;let n=u32::from_le_bytes(take(&mut body)?) as usize;
+            if clock>=3||y>=vocab||n==0||held.insert((g,long,banks,phase,clock,y),n as u64).is_some(){return Err("architecture held cell");}
+            total=total.checked_add(n).filter(|&x|x<=mass).ok_or("architecture held mass")?;
+        }
+        if total!=mass||!body.is_empty(){return Err("architecture credit coverage");}
+        Ok(Self{vocab,fit:fit.memory,fit_cells:fit.cells,fit_mass:fit.mass,mass,groups,held})
+    }
+}
+fn encode_architecture(id:&str,vocab:u32,memory:&Memory,routes:&BTreeMap<GateKey,u8>,cells:usize,mass:usize,
+    proposed:usize,gain:u64,loss:u64)->Result<Vec<u8>,&'static str>{
+    if !snapshot_identity(id){return Err("architecture identity");}
+    let mut out=format!("X369ARCH1 {id} {} {} {} {} {} {} {} {}\n",vocab,memory.len(),cells,mass,routes.len(),proposed,gain,loss).into_bytes();
+    for (k,c) in memory{
+        for x in k{out.extend(x.to_le_bytes());}
+        out.extend((c.len() as u32).to_le_bytes());
+        for (&y,&n) in c{out.extend((y as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());}
+    }
+    for (k,&i) in routes{out.extend(k);out.push(i);}
+    Ok(out)
+}
+impl ArchitectureResidual{
+    pub fn learn(base:&EventModel,context:&ContextResidual,credit:&ContextCredit,train:&Source,b:Budget)->Result<Self,&'static str>{
+        ArchitectureCredit::from_source(train,b)?.learn(base,context,credit,b)
     }
     fn read(&self,base:&EventModel,context:&ContextResidual,r:Recurrent,work:&mut usize,b:Budget)
         ->Result<(u32,u32,Option<usize>,usize,bool),&'static str>{
@@ -259,15 +364,7 @@ impl ArchitectureResidual{
             credit.gain,credit.loss,credit.disagreements,NAMES,methods,per_method.map(|v|v.gain),per_method.map(|v|v.loss),self.memory.len(),self.cells,self.mass,self.proposed,self.routes.len(),self.gain,self.loss,repeats[0],repeats[1],unique[0],unique[1],samples.join(",")))
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
-        if !snapshot_identity(id){return Err("architecture identity");}
-        let mut out=format!("X369ARCH1 {id} {} {} {} {} {} {} {} {}\n",self.vocab,self.memory.len(),self.cells,self.mass,self.routes.len(),self.proposed,self.gain,self.loss).into_bytes();
-        for (k,c) in &self.memory{
-            for x in k{out.extend(x.to_le_bytes());}
-            out.extend((c.len() as u32).to_le_bytes());
-            for (&y,&n) in c{out.extend((y as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());}
-        }
-        for (k,&i) in &self.routes{out.extend(k);out.push(i);}
-        Ok(out)
+        encode_architecture(id,self.vocab,&self.memory,&self.routes,self.cells,self.mass,self.proposed,self.gain,self.loss)
     }
     pub fn restore(raw:&[u8],id:&str,b:Budget)->Result<Self,&'static str>{
         let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<256).ok_or("architecture header")?;
@@ -310,13 +407,24 @@ mod tests{
     fn x369_architecture_recurrent_causal_addresses_and_snapshot(){
         let b=Budget{cells:10000,work:100000,scope:16};
         let mut a=Recurrent::empty();let mut memory=Memory::new();let mut cells=0;
-        for i in 0..24{a.advance(i%3);insert(&mut memory,a,(i+1)%3,&mut cells,b).unwrap();}
+        for i in 0..24{a.advance(i%3);insert(&mut memory,a,(i+1)%3,1,&mut cells,b).unwrap();}
         let m=ArchitectureResidual{vocab:3,memory,routes:BTreeMap::new(),cells,mass:24,proposed:0,gain:0,loss:0};
         let id="a".repeat(64);let raw=m.snapshot(&id).unwrap();
         assert_eq!(ArchitectureResidual::restore(&raw,&id,b).unwrap().snapshot(&id).unwrap(),raw);
         assert!(ArchitectureResidual::restore(&raw[..raw.len()-1],&id,b).is_err());
         assert!(a.phase.iter().all(|&x|x<9));
         let mut z=a;z.advance(2);assert_eq!(z.state.event.h.0[0],2);
+    }
+    #[test]
+    fn x369_architecture_counted_disjoint_credit(){
+        let b=Budget{cells:100000,work:100000,scope:16};
+        let make=|range:std::ops::Range<u32>|Source{vocab:9,rows:range.map(|g|(g,(0..32).map(|i|(i+g)%9).collect())).collect()};
+        let a=make(0..10);let z=make(10..20);let all=make(0..20);let id="b".repeat(64);
+        let old=ArchitectureCredit::from_source(&a,b).unwrap();
+        let old=ArchitectureCredit::restore(&old.snapshot(&id).unwrap(),&id,b).unwrap();
+        let merged=old.merged(ArchitectureCredit::from_source(&z,b).unwrap(),b).unwrap();
+        assert_eq!(merged.snapshot(&id).unwrap(),ArchitectureCredit::from_source(&all,b).unwrap().snapshot(&id).unwrap());
+        assert!(merged.merged(ArchitectureCredit::from_source(&a,b).unwrap(),b).is_err());
     }
     #[test]
     fn x369_architecture_distribution_preserves_support_and_ties(){

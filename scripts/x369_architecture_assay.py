@@ -44,7 +44,7 @@ def main():
     receipt=dict(schema="x369.architecture-assay.v1",status="PASS_NATIVE_ARCHITECTURE_ASSAY",
         core_head=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True,timeout=5).strip(),
         training_identity=identity,base_model_sha256=sha(base),context_model_sha256=sha(model),
-        architecture_sha256=frozen,gpu_executed=False,counts_as_new_source_training=False,elapsed_seconds=elapsed,report=report)
+        architecture_sha256=frozen,architecture_credit_sha256=sha(policy.with_suffix(".credit")),gpu_executed=False,counts_as_new_source_training=False,elapsed_seconds=elapsed,report=report)
     (out/"receipt.json").write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="samples"},sort_keys=True))
 if __name__=="__main__":main()

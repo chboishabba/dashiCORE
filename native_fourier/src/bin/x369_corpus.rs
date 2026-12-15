@@ -1105,16 +1105,36 @@ fn run()->R<()>{
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
         Some("history-weld-architecture-acquire") if args.len()==10=>{
-            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureResidual,parse};
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureCredit,parse};
             let b=budget(&args[7..10])?;let id=&args[2];let basepath=Path::new(&args[3]);
             let raw=fs::read(&args[1])?;
             if raw!=fs::read(basepath.with_extension("evidence"))?{return fail("architecture base evidence mismatch");}
             let base=EventModel::restore(&read(basepath,128<<20)?,id,b)?;
             let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
             let credit=ContextCredit::restore(&fs::read(&args[5])?,id,b)?;
-            let model=ArchitectureResidual::learn(&base,&context,&credit,&parse(&raw)?,b)?;
-            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
-            f.write_all(&model.snapshot(id)?)?;f.sync_all()?;Ok(())
+            let architecture_credit=ArchitectureCredit::from_source(&parse(&raw)?,b)?;
+            let model=architecture_credit.learn(&base,&context,&credit,b)?;
+            let path=Path::new(&args[6]);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(&model.snapshot(id)?)?;f.sync_all()?;drop(f);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("credit"))?;
+            f.write_all(&architecture_credit.snapshot(id)?)?;f.sync_all()?;Ok(())
+        },
+        Some("history-weld-architecture-extend") if args.len()==12=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureCredit,parse};
+            let b=budget(&args[9..12])?;let id=&args[4];
+            let old=ArchitectureCredit::restore(&fs::read(&args[1])?,&args[3],b)?;
+            let delta=parse(&fs::read(&args[2])?)?;
+            let credit=old.merged(ArchitectureCredit::from_source(&delta,b)?,b)?;
+            let base=EventModel::restore(&read(Path::new(&args[5]),128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[6])?,id,b)?;
+            let context_credit=ContextCredit::restore(&fs::read(&args[7])?,id,b)?;
+            let model=credit.learn(&base,&context,&context_credit,b)?;
+            let path=Path::new(&args[8]);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(&model.snapshot(id)?)?;f.sync_all()?;drop(f);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("credit"))?;
+            f.write_all(&credit.snapshot(id)?)?;f.sync_all()?;Ok(())
         },
         Some("history-weld-architecture-generate") if args.len()>=10=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual};

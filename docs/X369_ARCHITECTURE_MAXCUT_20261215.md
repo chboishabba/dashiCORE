@@ -74,8 +74,8 @@ compression residuals: open. Reuse the existing Agda future theorem and
 counterexamples instead of claiming named-architecture equivalence.
 E — adaptive write/halting, actual multimodal, graph topology, learned
 iterative/noise schedule: open as specified in table; no fabricated data.
-F — native/resident integration, streaming incremental graph counts,
-new-source learning and throughput: open. Reuse compact packet/shard and
+F — native/resident integration, additive graph credit/disjoint-source merge now source-implemented;
+full-source streaming limits, physical new-source learning and throughput: open. Reuse compact packet/shard and
 credit machinery after native quality is measured. Do not requalify drivers.
 G — testing: source-level Rust tests, 90s per stage, fresh output;
 separate controls frozen. Native compiler unavailable in author environment.
@@ -105,3 +105,5 @@ DeepSeek-V4 source boundary; LatentAttractorDenoising retains its
 CognitiveResearchSources attribution. No new DOI claimed for those modules.
 
 Formal companion: [X369DistributionArchitectureFederationExact.agda](https://github.com/chboishabba/dashi_agda/blob/9a56852626192c48c776b10fb5265c73a04c39c5/DASHI/Cognition/PNF/X369DistributionArchitectureFederationExact.agda), reuses inputIndexedTraceDescent. A gate, both readouts, and next state must descend together. A finite pooled-code collision refutes future sufficiency when addressed memory distinguishes it. Agda kernel execution open.
+
+Counted graph credit now retains additive fit-role target tables and original held tuples (group, 16-token suffix, 3 event banks, 3 phase registers, clock, target). Extend merges disjoint groups without replaying old fit rows, then reacquires routes against the new admitted context/weld shadows. This is specific to the present address families, not a proof of sufficient compression for arbitrary new features. Rust tests assert canonical one-shot/merged credit parity and repeated-group refusal. Native extension command history-weld-architecture-extend takes old credit, delta, old identity, new identity, new admitted base, new context model, new context credit, output, budget; caller owns original source lineage.
