@@ -137,6 +137,7 @@ def main():
     receipt=dict(schema="x369.original-pnf-alignment.v1",prepared_sha256=a.prepared_sha256,
                  training_identity=m["training_identity"],tokenizer_sha256=m["tokenizer_sha256"],
                  source_provenance_sha256=m["source_provenance_sha256"],leech_pin=LEECH_PIN,
+                 vocab=m["vocab"],split_sha256={s:m["splits"][s]["sha256"] for s in SPLITS},
                  rows=rows,rows_sha256=sha((out/"rows.jsonl").read_bytes()),
                  documents=[v[2] for v in documents.values()],semantic_authority=False)
     write_private(out/"receipt.json",(json.dumps(receipt,sort_keys=True,indent=2)+"\n").encode())
