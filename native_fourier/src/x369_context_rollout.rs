@@ -358,6 +358,97 @@ impl JointRun{
             self.work,self.logical_work,self.reused,joint_group_json(&self.groups),self.prompt_json())
     }
 }
+// The durable receipt contains exact source rows and every observed rank
+// value, including misses. A caller MUST authenticate the receipt bytes
+// and bind scope to the executable, complete non-rank fit view and budget.
+// This is continuation across rank generations, not arbitrary model reuse.
+fn append_trial_credit(out:&mut String,run:&JointRun,which:usize,control:bool){
+    use std::fmt::Write as _;
+    writeln!(out,"RUN {which} {} {}",control as u8,run.trials.len()).unwrap();
+    for (&(g,o),trial) in &run.trials{
+        write!(out,"P {g} {o} {}",trial.source_tokens.len()).unwrap();
+        for x in &trial.source_tokens{write!(out," {x}").unwrap();}
+        out.push('\n');
+        for t in &trial.outcomes{
+            let m=t.metrics;
+            writeln!(out,"T {} {} {} {} {} {} {} {} {} {} {}",t.work,
+                m.prompts,m.tokens,m.repeated_prompts,m.repeated_grams,m.unique,
+                m.supported_pairs,m.prefix_tokens,m.prefix_hits,m.repairs,t.reads.len()).unwrap();
+            for (&(a,b,y),&v) in &t.reads{writeln!(out,"R {a} {b} {y} {v}").unwrap();}
+        }
+    }
+}
+fn restore_trial_credit(lines:&mut std::str::Lines<'_>,train:&Source,which:usize,control:bool,b:Budget)
+    ->Result<JointRun,&'static str>{
+    let mut h=lines.next().ok_or("trial credit run")?.split_whitespace();
+    if h.next()!=Some("RUN")||number::<usize>(&mut h)?!=which||
+        number::<u8>(&mut h)?!=control as u8{return Err("trial credit role");}
+    let n:usize=number(&mut h)?;
+    let expected=balanced_indexed(train,which,PROMPTS).into_iter()
+        .map(|(g,o,row)|((g,o),row)).collect::<BTreeMap<_,_>>();
+    if h.next().is_some()||n!=expected.len(){return Err("trial credit coverage");}
+    let mut run=JointRun{groups:JointGroups::new(),work:0,logical_work:0,reused:0,trials:BTreeMap::new()};
+    for ((g,o),row) in expected{
+        let mut p=lines.next().ok_or("trial credit prompt")?.split_whitespace();
+        if p.next()!=Some("P")||number::<u32>(&mut p)?!=g||number::<usize>(&mut p)?!=o||
+            number::<usize>(&mut p)?!=row.len(){return Err("trial credit prompt identity");}
+        charge(&mut run.work,row.len()+1,b)?;
+        for &x in row{if number::<u32>(&mut p)?!=x{return Err("trial credit source tokens");}}
+        if p.next().is_some(){return Err("trial credit prompt extent");}
+        let mut outcomes=Vec::with_capacity(JOINT_MODES);
+        for i in 0..JOINT_MODES{
+            charge(&mut run.work,1,b)?;
+            let mut t=lines.next().ok_or("trial credit outcome")?.split_whitespace();
+            if t.next()!=Some("T"){return Err("trial credit outcome tag");}
+            let work:usize=number(&mut t)?;
+            let m=Metrics{prompts:number(&mut t)?,tokens:number(&mut t)?,
+                repeated_prompts:number(&mut t)?,repeated_grams:number(&mut t)?,
+                unique:number(&mut t)?,supported_pairs:number(&mut t)?,
+                prefix_tokens:number(&mut t)?,prefix_hits:number(&mut t)?,repairs:number(&mut t)?};
+            let nr:usize=number(&mut t)?;
+            if t.next().is_some()||work<STEPS||work>b.work||m.prompts!=1||m.tokens!=STEPS as u64||
+                m.repeated_grams>STEPS.saturating_sub(7) as u64||
+                m.repeated_prompts!=(m.repeated_grams>0) as u64||
+                m.unique==0||m.unique>m.tokens||m.unique>train.vocab as u64||
+                m.supported_pairs>m.tokens||m.prefix_tokens!=(row.len()-4).min(PREFIX).min(STEPS) as u64||
+                m.prefix_hits>m.prefix_tokens||m.repairs>m.tokens||nr>STEPS*WIDTH||
+                (i<4&&nr!=0){return Err("trial credit outcome extent");}
+            let mut reads=RankReads::new();
+            for _ in 0..nr{
+                charge(&mut run.work,1,b)?;
+                let mut q=lines.next().ok_or("trial credit read")?.split_whitespace();
+                if q.next()!=Some("R"){return Err("trial credit read tag");}
+                let a:u32=number(&mut q)?;let c:u32=number(&mut q)?;let y:u32=number(&mut q)?;let v:u64=number(&mut q)?;
+                if q.next().is_some()||[a,c,y].iter().any(|&x|x>=train.vocab)||v>2_000_000||
+                    (control&&v!=0)||reads.insert((a,c,y),v).is_some(){return Err("trial credit read extent");}
+            }
+            run.logical_work=run.logical_work.checked_add(work).ok_or("trial credit logical work")?;
+            run.groups.entry(g).or_default()[i].add(m);
+            outcomes.push(TrialOutcome{metrics:m,reads,work,reused:false});
+        }
+        run.trials.insert((g,o),PromptTrial{source_tokens:row.to_vec(),outcomes});
+    }
+    Ok(run)
+}
+fn restore_rank_generation(raw:&str,scope:&str,id:&str,train:&Source,b:Budget)
+    ->Result<(JointRun,JointRun,JointRun,JointRun),&'static str>{
+    let mut lines=raw.lines();
+    let mut h=lines.next().ok_or("trial credit header")?.split_whitespace();
+    if !snapshot_identity(scope)||!snapshot_identity(id)||h.next()!=Some("X369TRIALCREDIT1")||
+        h.next()!=Some(scope)||h.next()!=Some(id)||h.next().is_some(){return Err("trial credit scope");}
+    let cd=restore_trial_credit(&mut lines,train,0,true,b)?;
+    let cc=restore_trial_credit(&mut lines,train,1,true,b)?;
+    let d=restore_trial_credit(&mut lines,train,0,false,b)?;
+    let c=restore_trial_credit(&mut lines,train,1,false,b)?;
+    if lines.next().is_some(){return Err("trial credit trailing data");}
+    Ok((cd,cc,d,c))
+}
+fn rank_generation_snapshot(scope:&str,id:&str,cd:&JointRun,cc:&JointRun,d:&JointRun,c:&JointRun)->String{
+    let mut out=format!("X369TRIALCREDIT1 {scope} {id}\n");
+    append_trial_credit(&mut out,cd,0,true);append_trial_credit(&mut out,cc,1,true);
+    append_trial_credit(&mut out,d,0,false);append_trial_credit(&mut out,c,1,false);
+    out
+}
 fn reads_unchanged(rank:Option<&PnfRank>,reads:&RankReads)->bool{
     reads.iter().all(|(k,&v)|rank.and_then(|p|p.counts.get(k)).copied().unwrap_or(0)==v)
 }
@@ -366,18 +457,25 @@ fn reads_unchanged(rank:Option<&PnfRank>,reads:&RankReads)->bool{
 // Missing rank reads are retained with value zero. Determinism of the existing
 // run implies identical control flow until the first differing read.
 // Reconcile selected prompt membership, never add stale group aggregates.
-fn joint_groups(mut view:View<'_>,train:&Source,which:usize,b:Budget,prior:Option<&JointRun>)
+fn joint_groups(mut view:View<'_>,train:&Source,which:usize,b:Budget,prior:Option<&JointRun>,fallback:Option<&JointRun>)
     ->Result<JointRun,&'static str>{
     let mut out=JointRun{groups:JointGroups::new(),work:0,logical_work:0,reused:0,trials:BTreeMap::new()};
     for (g,ordinal,row) in balanced_indexed(train,which,PROMPTS){
         let old=prior.and_then(|p|p.trials.get(&(g,ordinal))).filter(|p|p.source_tokens.as_slice()==row);
+        let backup=fallback.and_then(|p|p.trials.get(&(g,ordinal))).filter(|p|p.source_tokens.as_slice()==row);
         let mut outcomes=Vec::with_capacity(JOINT_MODES);
         let entry=out.groups.entry(g).or_default();
         for i in 0..JOINT_MODES{
             let (mode,structural)=joint_mode(i);view.structural=structural;
             let candidate=old.and_then(|p|p.outcomes.get(i));
             if let Some(p)=candidate{charge(&mut out.work,p.reads.len(),b)?;}
-            let previous=candidate.filter(|p|reads_unchanged(view.semantic,&p.reads));
+            let mut previous=candidate.filter(|p|reads_unchanged(view.semantic,&p.reads));
+            if previous.is_none(){
+                if let Some(p)=backup.and_then(|p|p.outcomes.get(i)){
+                    charge(&mut out.work,p.reads.len(),b)?;
+                    if reads_unchanged(view.semantic,&p.reads){previous=Some(p);}
+                }
+            }
             let outcome=if let Some(p)=previous{
                 out.reused+=1;let mut p=p.clone();p.reused=true;p
             }else{
@@ -452,34 +550,70 @@ impl RolloutPolicy{
     fn acquire_joint_inner(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
         a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str,b:Budget,rank:Option<&PnfRank>)
         ->Result<(String,String),&'static str>{
-        if !snapshot_identity(id)||train.vocab!=model.vocab||credit.vocab!=model.vocab||credit.mass!=model.mass||
-            train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{return Err("joint rollout lineage");}
-        a.validate_fit(ac,credit)?;
+        Self::validate_joint_view(base,model,credit,a,ac,train,id)?;
         let shadow=base.event_shadow.as_ref().ok_or("joint rollout fit shadow")?;
         let view=|semantic|View{semantic,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
             architecture:None,structural:false,fit_architecture:Some((a,ac))};
-        let control_d=if rank.is_some(){Some(joint_groups(view(None),train,0,b,None)?)}else{None};
-        let d=joint_groups(view(rank),train,0,b,control_d.as_ref())?;
+        let control_d=if rank.is_some(){Some(joint_groups(view(None),train,0,b,None,None)?)}else{None};
+        let d=joint_groups(view(rank),train,0,b,control_d.as_ref(),None)?;
+        let control_c=if rank.is_some(){Some(joint_groups(view(None),train,1,b,None,None)?)}else{None};
+        let c=joint_groups(view(rank),train,1,b,control_c.as_ref(),None)?;
+        Ok(Self::finish_joint(id,rank.is_some(),&d,&c,control_d.as_ref(),control_c.as_ref(),false))
+    }
+    fn validate_joint_view(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
+        a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str)->Result<(),&'static str>{
+        if !snapshot_identity(id)||train.vocab!=model.vocab||credit.vocab!=model.vocab||credit.mass!=model.mass||
+            train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{return Err("joint rollout lineage");}
+        a.validate_fit(ac,credit)?;
+        if base.event_shadow.is_none(){return Err("joint rollout fit shadow");}
+        Ok(())
+    }
+    /// Rank-only continuation. The calling executable must authenticate
+    /// prior bytes and bind scope to the complete unchanged non-rank view.
+    /// No credit from a changed model/source/policy implementation is admitted.
+    pub fn acquire_semantic_continue(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
+        a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str,b:Budget,rank:&PnfRank,
+        scope:&str,prior:Option<&str>)->Result<(String,String,String),&'static str>{
+        if rank.vocab!=train.vocab||!snapshot_identity(scope){return Err("trial credit scope");}
+        Self::validate_joint_view(base,model,credit,a,ac,train,id)?;
+        let shadow=base.event_shadow.as_ref().ok_or("joint rollout fit shadow")?;
+        let view=|semantic|View{semantic,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
+            architecture:None,structural:false,fit_architecture:Some((a,ac))};
+        let (cd,cc,old_d,old_c)=if let Some(raw)=prior{
+            let (cd,cc,d,c)=restore_rank_generation(raw,scope,id,train,b)?;
+            (cd,cc,Some(d),Some(c))
+        }else{
+            (joint_groups(view(None),train,0,b,None,None)?,
+             joint_groups(view(None),train,1,b,None,None)?,None,None)
+        };
+        let d=joint_groups(view(Some(rank)),train,0,b,old_d.as_ref().or(Some(&cd)),
+            if old_d.is_some(){Some(&cd)}else{None})?;
+        let c=joint_groups(view(Some(rank)),train,1,b,old_c.as_ref().or(Some(&cc)),
+            if old_c.is_some(){Some(&cc)}else{None})?;
+        let (policy,report)=Self::finish_joint(id,true,&d,&c,Some(&cd),Some(&cc),prior.is_some());
+        let snapshot=rank_generation_snapshot(scope,id,&cd,&cc,&d,&c);
+        Ok((policy,report,snapshot))
+    }
+    fn finish_joint(id:&str,has_rank:bool,d:&JointRun,c:&JointRun,
+        control_d:Option<&JointRun>,control_c:Option<&JointRun>,reopened:bool)->(String,String){
         let totals=joint_totals(&d.groups);
         let proposed=(1..JOINT_MODES).filter(|&i|joint_admissible(&d.groups,i)&&
-            control_d.as_ref().map_or(true,|g|i>=4&&semantic_improves(&g.groups,&d.groups,i)))
+            control_d.map_or(true,|g|i>=4&&semantic_improves(&g.groups,&d.groups,i)))
             .min_by_key(|&i|(totals[i].repeated_prompts,totals[i].repeated_grams,
                 std::cmp::Reverse(totals[i].supported_pairs),std::cmp::Reverse(totals[i].unique),i));
-        let control_c=if rank.is_some(){Some(joint_groups(view(None),train,1,b,None)?)}else{None};
-        let c=joint_groups(view(rank),train,1,b,control_c.as_ref())?;
         let selected=proposed.filter(|&i|joint_admissible(&c.groups,i)&&
-            control_c.as_ref().map_or(true,|g|semantic_improves(&g.groups,&c.groups,i))).unwrap_or(0);
+            control_c.map_or(true,|g|semantic_improves(&g.groups,&c.groups,i))).unwrap_or(0);
         let (mode,structural)=joint_mode(selected);
-        let tag=if rank.is_some(){"X369PNFSEMANTIC1"}else{"X369PNFROLLOUT1"};
+        let tag=if has_rank{"X369PNFSEMANTIC1"}else{"X369PNFROLLOUT1"};
         let policy=format!("{tag} {id} {selected}\n");
-        let controls=match (&control_d,&control_c){
+        let controls=match (control_d,control_c){
             (Some(d),Some(c))=>format!("{{\"discovery\":{},\"confirmation\":{}}}",d.receipt_json(),c.receipt_json()),
             _=>"null".to_owned(),
         };
-        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"semantic_candidate\":{},\"semantic_admitted\":{},\"same_horizon_controls\":{controls},\"discovery_work\":{},\"confirmation_work\":{},\"discovery\":{},\"confirmation\":{},\"discovery_trial_receipt\":{},\"confirmation_trial_receipt\":{}}}",
-            proposed.unwrap_or(0),HORIZONS[mode],rank.is_some(),rank.is_some()&&selected>=4,d.work,c.work,
+        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"semantic_candidate\":{},\"semantic_admitted\":{},\"rank_generation_reopened\":{reopened},\"same_horizon_controls\":{controls},\"discovery_work\":{},\"confirmation_work\":{},\"discovery\":{},\"confirmation\":{},\"discovery_trial_receipt\":{},\"confirmation_trial_receipt\":{}}}",
+            proposed.unwrap_or(0),HORIZONS[mode],has_rank,has_rank&&selected>=4,d.work,c.work,
             joint_group_json(&d.groups),joint_group_json(&c.groups),d.receipt_json(),c.receipt_json());
-        Ok((policy,report))
+        (policy,report)
     }
     pub fn report_acquired_joint(base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,
         raw:&str,id:&str,b:Budget)->Result<String,&'static str>{
@@ -608,6 +742,62 @@ mod tests{
         let after=balanced_indexed(&s,0,3).iter().map(|(g,o,_)|(*g,*o)).collect::<Vec<_>>();
         assert_eq!(before,vec![(0,0),(5,0),(0,1)]);
         assert_eq!(after,vec![(0,0),(5,0),(10,0)]);
+    }
+    #[test]
+    fn x369_rollout_rank_generation_credit_roundtrip_and_refusal(){
+        let b=Budget{cells:10000,work:100000,scope:16};
+        let train=Source{vocab:8,rows:vec![(0,vec![0,1,2,3,4,5]),(1,vec![1,2,3,4,5,6])]};
+        let mk=|which,control|{
+            let mut run=JointRun{groups:JointGroups::new(),work:0,logical_work:0,reused:0,trials:BTreeMap::new()};
+            for (g,o,row) in balanced_indexed(&train,which,PROMPTS){
+                let metrics=Metrics{prompts:1,tokens:STEPS as u64,unique:4,prefix_tokens:2,..Metrics::default()};
+                let outcomes=(0..JOINT_MODES).map(|i|TrialOutcome{metrics,reads:if i>=4{
+                    BTreeMap::from([((1,2,3),if control{0}else{4}),((2,3,4),0)])
+                }else{BTreeMap::new()},work:STEPS,reused:false}).collect();
+                run.groups.insert(g,[metrics;JOINT_MODES]);
+                run.trials.insert((g,o),PromptTrial{source_tokens:row.to_vec(),outcomes});
+            }
+            run
+        };
+        let (cd,cc,d,c)=(mk(0,true),mk(1,true),mk(0,false),mk(1,false));
+        let scope="a".repeat(64);let id="b".repeat(64);
+        let raw=rank_generation_snapshot(&scope,&id,&cd,&cc,&d,&c);
+        let (cd2,cc2,d2,c2)=restore_rank_generation(&raw,&scope,&id,&train,b).unwrap();
+        assert_eq!(rank_generation_snapshot(&scope,&id,&cd2,&cc2,&d2,&c2),raw);
+        assert_eq!(d.groups,d2.groups);
+        assert!(restore_rank_generation(&raw,&id,&id,&train,b).is_err());
+        assert!(restore_rank_generation(&format!("{raw}extra\n"),&scope,&id,&train,b).is_err());
+        let mut changed=train.clone();changed.rows[0].1[0]=7;
+        assert!(restore_rank_generation(&raw,&scope,&id,&changed,b).is_err());
+        assert!(restore_rank_generation(&raw.replacen("R 1 2 3 0","R 1 2 3 1",1),&scope,&id,&train,b).is_err());
+        let new=PnfRank{vocab:8,counts:BTreeMap::from([((1,2,3),4),((6,6,6),1)])};
+        assert!(reads_unchanged(Some(&new),&d2.trials[&(0,0)].outcomes[4].reads));
+        let mut new=new;new.counts.insert((2,3,4),1);
+        assert!(!reads_unchanged(Some(&new),&d2.trials[&(0,0)].outcomes[4].reads));
+    }
+    #[test]
+    fn x369_rollout_rank_generation_warm_cold_parity(){
+        let b=Budget{cells:100000,work:100000000,scope:16};
+        // Six source groups for each held role, plus fit-only rows.
+        let train=Source{vocab:8,rows:(0..30).map(|g|{
+            let row=(0..32).map(|i|((i%4)+(g%2)*((i/8)%2))%8).collect();
+            (g,row)
+        }).collect()};
+        let base=EventModel::learn_weld(&train,b).unwrap();
+        let cc=ContextCredit::from_source(&train,b).unwrap();
+        let context=cc.learn(&base,b).unwrap();
+        let ac=ArchitectureCredit::from_source(&train,b).unwrap();
+        let arch=ac.learn(&base,&context,&cc,b).unwrap();
+        let id="a".repeat(64);let scope="b".repeat(64);
+        let a=PnfRank{vocab:8,counts:BTreeMap::from([((0,1,2),3),((1,2,3),5)])};
+        let z=PnfRank{vocab:8,counts:BTreeMap::from([((0,1,2),3),((1,2,4),7)])};
+        let (_,_,old)=RolloutPolicy::acquire_semantic_continue(&base,&context,&cc,&arch,&ac,&train,&id,b,&a,&scope,None).unwrap();
+        let (wp,wr,warm)=RolloutPolicy::acquire_semantic_continue(&base,&context,&cc,&arch,&ac,&train,&id,b,&z,&scope,Some(&old)).unwrap();
+        let (cp,_,cold)=RolloutPolicy::acquire_semantic_continue(&base,&context,&cc,&arch,&ac,&train,&id,b,&z,&scope,None).unwrap();
+        assert_eq!(wp,cp);assert_eq!(warm,cold);
+        assert!(wr.contains("\"rank_generation_reopened\":true"));
+        let (_,_,same)=RolloutPolicy::acquire_semantic_continue(&base,&context,&cc,&arch,&ac,&train,&id,b,&z,&scope,Some(&warm)).unwrap();
+        assert_eq!(same,warm);
     }
     #[test]
     fn x369_rollout_semantic_requires_paired_gain(){

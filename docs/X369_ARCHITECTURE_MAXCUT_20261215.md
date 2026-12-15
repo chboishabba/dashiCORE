@@ -283,3 +283,68 @@ and completed inventory, pinned local donor checkouts and available offline
 toolchains, fitted and multimodal sources, and the remaining native consumer
 attachments. Host joint assay accepts full rank and MP rank receipts and
 their explicit SHA256s; it is not a full resident training run. No CI.
+
+
+## Persistent rank-generation trajectory credit — 2026-12-15
+
+Forward edge: exact fitted view and selected original prompt row determine
+the adaptive trial. Backward edge: retain each observed rank key/value,
+including misses, per policy mode; preserve the selected row's entire
+token sequence. The shared requirement is equality of the values on
+the previous adaptive read path, not equality of all rank entries.
+For a fixed program and non-rank fit view, the first changed decision
+would need a first changed observed value. If all old reads agree, both
+the outcome and trace agree, even across successive rank generations.
+Agda [309cafc7](https://github.com/chboishabba/dashi_agda/commit/309cafc72dd7d68d2c23d60a276ca6d8104d6870)
+extends the existing FixedConsumerTrial owner with trace preservation
+and two-generation reuse; kernel execution unpaid.
+
+Native source-level implementation:
+- X369TRIALCREDIT1 persists both zero-rank controls and both rank
+  discovery/confirmation runs, exact original selected prompt rows,
+  seven mode outcomes and all observed rank coordinates. Reopen checks
+  role, selected membership, exact row tokens, extents, metrics bounds,
+  missing-read values and trailing data. Reconstruct group aggregates
+  from prompt outcomes rather than accepting stored totals.
+- history-weld-pnf-semantic-continue reopens a prior candidate and the
+  zero-rank controls. For each selected prompt/mode, verify the prior
+  observed values, then try the control's observed values, then execute
+  anew if neither suffices. Reacquire the candidate's policy against
+  the same independent zero-rank control; never import predecessor
+  selection. Distinguish current validation/execution work from logical
+  cold trial work. New credit files and policies are create-only.
+- The existing consolidated assay authenticates prior bytes with an
+  explicit SHA256 and binds scope to training identity, executable
+  SHA256, original source rows, base, context, architecture and their
+  fit credits, plus budget. Rank bytes are intentionally excluded
+  from the fixed-view scope so the full-to-MP transition can continue.
+  New rank arms automatically chain credit across processes. External
+  prior is optional and must match the same scope. A different compiled
+  executable, source, model or budget is refused, not silently reused.
+  A bare native CLI scope is not an authenticity proof: only accept
+  trusted prior acquisition receipts, not arbitrary caller-fabricated
+  metrics or their self-supplied digests.
+- Optional --verify-trajectory-cold independently reacquires each rank
+  and checks policy, group metrics, original prompt outcomes, all rank
+  reads and logical work, including the structural control. Added native
+  snapshot/refusal and warm/cold parity regression tests. Quality gate
+  now explicitly refuses zero coverage and mismatched baseline coverage.
+
+Independent local finite reference (not the native program): 59,049
+adaptive rank transitions, 7,047 predecessor reuses, 5,814 zero-control
+fallback reuses, 46,188 reruns; all outcomes and ordered traces matched
+cold evaluation. Eight changed-view scope refusals and one canonical
+scope ordering check, eight quality controls passed. Rust/Cargo/Agda
+unavailable in author environment; no native execution or source/GPU
+quality result claimed. No CI and no qualified checkpoint mutation.
+
+This closes the source implementation of persistent **rank-only**
+trajectory continuation under an authenticated identical non-rank
+view. It does not establish general cross-source/model-generation
+reuse, indexed producer-native wake closure for all non-rank consumer
+reads, learned semantic compatibility, learned writes/object binding,
+fitted/multimodal equivalence or resident PNF lowering. Existing SLR
+SparseDependencyIndex remains the owner for producer-native dependency
+closure; the native trial reader directly validates recorded rank
+values and does not introduce a replacement index. Complete the actual
+remaining cuts before a real workstation run.

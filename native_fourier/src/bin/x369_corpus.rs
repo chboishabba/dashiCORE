@@ -1194,6 +1194,29 @@ fn run()->R<()>{
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[8])?;
             f.write_all(policy.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
         },
+        // Persist rank-only trajectory credit. The assay wrapper authenticates
+        // prior credit and binds scope to executable, source, all fitted
+        // carriers and budget. A bare CLI scope is NOT an authenticity proof.
+        Some("history-weld-pnf-semantic-continue") if args.len()==16=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureResidual,ArchitectureCredit,RolloutPolicy,PnfRank,parse};
+            let b=budget(&args[13..16])?;let id=&args[2];let basepath=Path::new(&args[3]);
+            let bytes=fs::read(&args[1])?;
+            if bytes!=fs::read(basepath.with_extension("evidence"))?{return fail("joint rollout original source mismatch");}
+            let base=EventModel::restore(&read(basepath,128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let cc=ContextCredit::restore(&fs::read(&args[5])?,id,b)?;
+            let ab=fs::read(&args[6])?;let a=ArchitectureResidual::restore(&ab,id,b)?;
+            let ac=ArchitectureCredit::restore(&fs::read(&args[7])?,id,b)?;
+            if ac.learn(&base,&context,&cc,b)?.snapshot(id)?!=ab{return fail("joint rollout architecture credit mismatch");}
+            let rank=PnfRank::restore(&read(Path::new(&args[9]),128<<20)?,id)?;
+            let prior=if args[11]=="-"{None}else{Some(read(Path::new(&args[11]),128<<20)?)};
+            let (policy,report,credit)=RolloutPolicy::acquire_semantic_continue(
+                &base,&context,&cc,&a,&ac,&parse(&bytes)?,id,b,&rank,&args[10],prior.as_deref())?;
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[8])?;
+            f.write_all(policy.as_bytes())?;f.sync_all()?;
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[12])?;
+            f.write_all(credit.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
+        },
         Some("history-weld-pnf-semantic-report") if args.len()==11=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,RolloutPolicy,PnfRank,parse};
             let b=budget(&args[8..11])?;let id=&args[2];
