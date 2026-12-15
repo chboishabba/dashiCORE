@@ -3,6 +3,7 @@
 //! DASHI extension: retained original successor evidence and bounded
 //! forward trajectory viability. This is not continuous GELU equivalence.
 use super::*;
+use super::context_architecture::Recurrent;
 
 const POLICIES:usize=4;
 const HORIZONS:[usize;POLICIES]=[0,1,4,8];
@@ -16,9 +17,15 @@ struct View<'a>{
     model:&'a Model,
     routes:&'a BTreeMap<Route,u8>,
     weld:Option<&'a EventModel>,
+    architecture:Option<(&'a ArchitectureResidual,&'a ContextResidual)>,
+    structural:bool,
 }
 impl View<'_>{
-    fn raw(&self,s:State,work:&mut usize,b:Budget)->Result<u32,&'static str>{
+    fn raw(&self,r:Recurrent,work:&mut usize,b:Budget)->Result<u32,&'static str>{
+        if let Some((a,c))=self.architecture{
+            return Ok(a.read(self.weld.ok_or("joint rollout weld")?,c,r,work,b)?.1);
+        }
+        let s=r.state;
         let (suffix,d,n)=self.model.suffix_evidence(s.event.h);
         let base=self.weld.map_or(suffix,|m|m.reference(s.event));
         if base!=suffix||self.routes.is_empty(){return Ok(base);}
@@ -91,33 +98,46 @@ impl Trace{
 // Exact bounded forward edge, reusing the original prediction
 // receiver. Local virtual windows and retained windows share the
 // same representation. A path is viable until its first recurrence.
-fn viable(view:&View<'_>,trace:&Trace,mut s:State,mut y:u32,horizon:usize,
+fn viable(view:&View<'_>,trace:&Trace,mut r:Recurrent,mut y:u32,horizon:usize,
     work:&mut usize,b:Budget)->Result<usize,&'static str>{
     let mut local=BTreeSet::new();
     for k in 0..horizon{
         charge(work,1,b)?;
         if trace.produced+k>=7{
-            let g=gram::<8>(s,y);
+            let g=gram::<8>(r.state,y);
             if trace.seen.contains(&g)||!local.insert(g){return Ok(k);}
         }
-        s.advance(y);
-        if k+1<horizon{y=view.raw(s,work,b)?;}
+        r.advance(y);
+        if k+1<horizon{y=view.raw(r,work,b)?;}
     }
     Ok(horizon)
 }
-fn choose(view:&View<'_>,trace:&Trace,s:State,raw:u32,policy:usize,
+fn choose(view:&View<'_>,trace:&Trace,r:Recurrent,raw:u32,policy:usize,
     work:&mut usize,b:Budget)->Result<(u32,bool),&'static str>{
     if policy==0{return Ok((raw,false));}
     // Avoid speculative work on fresh trajectories. Immediate
     // recurrence is checked unconditionally; anticipatory work is
     // admitted only after a previously produced 4-gram returns.
-    let horizon=if trace.recurrent(s){HORIZONS[policy]}else{1};
-    if horizon==1&&!trace.repeats_next(s,raw){return Ok((raw,false));}
-    let old=viable(view,trace,s,raw,horizon,work,b)?;
+    let horizon=if trace.recurrent(r.state){HORIZONS[policy]}else{1};
+    if horizon==1&&!trace.repeats_next(r.state,raw){return Ok((raw,false));}
+    let old=viable(view,trace,r,raw,horizon,work,b)?;
     if old==horizon{return Ok((raw,false));}
     let mut best=raw;let mut length=old;
-    for y in view.alternatives(s,raw,work,b)?{
-        let n=viable(view,trace,s,y,horizon,work,b)?;
+    let mut alternatives=view.alternatives(r.state,raw,work,b)?;
+    // Experimental PNF structural projection: only reorder original supported
+    // alternatives by coverage of existing address families. No new token,
+    // absence-as-refutation, semantic role, or independent witness claim.
+    if view.structural{
+        let (a,_)=view.architecture.ok_or("structural rollout architecture")?;
+        let mut ranked=Vec::with_capacity(alternatives.len());
+        for (i,&y) in alternatives.iter().enumerate(){
+            let coverage=a.structural_support(r,y,work,b)?.iter().filter(|v|v.is_some()).count();
+            ranked.push((std::cmp::Reverse(coverage),i,y));
+        }
+        ranked.sort_unstable();alternatives=ranked.into_iter().map(|(_,_,y)|y).collect();
+    }
+    for y in alternatives{
+        let n=viable(view,trace,r,y,horizon,work,b)?;
         // Strict improvement; stable evidence rank resolves ties.
         if n>length{best=y;length=n;if n==horizon{break;}}
     }
@@ -141,17 +161,17 @@ impl Metrics{
 }
 fn run(view:&View<'_>,prompt:&[u32],target:&[u32],steps:usize,policy:usize,
     work:&mut usize,b:Budget)->Result<(Vec<u32>,Metrics),&'static str>{
-    let mut s=State::empty();for &x in prompt{s.advance(x);}
+    let mut r=Recurrent::empty();for &x in prompt{r.advance(x);}
     let mut trace=Trace::default();let mut out=Vec::with_capacity(steps);
     let mut m=Metrics{prompts:1,tokens:steps as u64,prefix_tokens:target.len().min(PREFIX).min(steps) as u64,..Metrics::default()};
     for i in 0..steps{
         charge(work,1,b)?;
-        let raw=view.raw(s,work,b)?;
-        let (y,repaired)=choose(view,&trace,s,raw,policy,work,b)?;
+        let raw=view.raw(r,work,b)?;
+        let (y,repaired)=choose(view,&trace,r,raw,policy,work,b)?;
         m.repairs+=repaired as u64;
-        m.supported_pairs+=view.pair_supported(s,y) as u64;
+        m.supported_pairs+=view.pair_supported(r.state,y) as u64;
         if i<PREFIX&&target.get(i)==Some(&y){m.prefix_hits+=1;}
-        trace.append(s,y);s.advance(y);out.push(y);
+        trace.append(r.state,y);r.advance(y);out.push(y);
     }
     m.repeated_grams=trace.repeats;m.repeated_prompts=(trace.repeats>0) as u64;
     m.unique=out.iter().copied().collect::<BTreeSet<_>>().len() as u64;
@@ -219,7 +239,7 @@ impl RolloutPolicy{
         // route identities were previously acquired using the same
         // two held training roles; this is policy confirmation
         // conditional on those frozen routes, not a new test split.
-        let view=View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None};
+        let view=View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,architecture:None,structural:false};
         let discovery=assay_groups(&view,train,0,b)?;
         let d=sum_groups(&discovery);
         let proposed=(1..POLICIES).filter(|&i|admissible(&discovery,i))
@@ -246,14 +266,35 @@ impl RolloutPolicy{
         ->Result<Vec<u32>,&'static str>{
         if prompt.is_empty()||prompt.len()>4096||steps==0||steps>4096||prompt.iter().any(|&x|x>=model.vocab)||
             base.model.pack.len()!=model.vocab as usize{return Err("rollout generation scope");}
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base)};
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false};
         Ok(run(&view,prompt,&[],steps,self.selected,&mut 0,b)?.0)
+    }
+    // Frozen factorial evaluation. Policy was acquired against context, NOT
+    // reselected on development. Structural ordering is a separate control.
+    pub fn joint_report(&self,base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,b:Budget)
+        ->Result<String,&'static str>{
+        let mut work=0;let (tokens,prior,exact)=a.teacher_exact(base,model,dev,&mut work,b)?;
+        let teacher_work=work;
+        let mut totals=[Metrics::default();5];let mut costs=[0usize;5];let mut samples=Vec::new();
+        for (_,row) in dev.rows.iter().take(PROMPTS){
+            let n=row.len().saturating_sub(1).min(4);if n==0{return Err("joint rollout prompt");}
+            let mut outputs=Vec::new();
+            for i in 0..5{
+                let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
+                    architecture:if i>=2{Some((a,model))}else{None},structural:i==4};
+                let policy=if i==0||i==2{0}else{self.selected};let before=work;
+                let (y,m)=run(&view,&row[..n],&row[n..],STEPS,policy,&mut work,b)?;
+                costs[i]+=work-before;totals[i].add(m);outputs.push(y);
+            }
+            if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"context\":{:?},\"context_rollout\":{:?},\"architecture\":{:?},\"architecture_rollout\":{:?},\"structural_rollout\":{:?}}}", &row[..n],outputs[0],outputs[1],outputs[2],outputs[3],outputs[4]));}
+        }
+        Ok(format!("{{\"schema\":\"x369.pnf-joint-rollout.v1\",\"horizon\":{},\"teacher_tokens\":{tokens},\"context_exact\":{prior},\"architecture_exact\":{exact},\"teacher_work\":{teacher_work},\"work\":{:?},\"total_work\":{work},\"context\":{},\"context_rollout\":{},\"architecture\":{},\"architecture_rollout\":{},\"structural_rollout\":{},\"samples\":[{}]}}",HORIZONS[self.selected],costs,totals[0].json(),totals[1].json(),totals[2].json(),totals[3].json(),totals[4].json(),samples.join(",")))
     }
     pub fn report(&self,base:&EventModel,model:&ContextResidual,dev:&Source,b:Budget)->Result<String,&'static str>{
         if dev.vocab!=model.vocab{return Err("rollout development vocabulary");}
         let empty=BTreeMap::new();
-        let baseline=View{counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base)};
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base)};
+        let baseline=View{counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base),architecture:None,structural:false};
+        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false};
         let mut work=0;let mut totals=[Metrics::default();3];let mut samples=Vec::new();
         for (_,row) in dev.rows.iter().take(PROMPTS){
             let n=row.len().saturating_sub(1).min(4);
