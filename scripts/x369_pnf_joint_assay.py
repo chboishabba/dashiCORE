@@ -8,6 +8,16 @@ import argparse,json,subprocess,time
 from x369_context_residual_assay import sha,read,require
 ROOT=Path(__file__).resolve().parents[1]
 
+# Do not regress the already-qualified rollout improvement to the weaker
+# pre-rollout baseline. Execution and frozen-policy quality remain separate.
+def quality(x, baseline, rollout):
+    return (all(x[k]==rollout[k] for k in ("prompts","tokens","prefix_tokens")) and
+            x["repeated_prompts"]<=min(baseline["repeated_prompts"],rollout["repeated_prompts"]) and
+            x["repeated_8grams"]<=rollout["repeated_8grams"] and
+            x["unique_token_sum"]>=max(baseline["unique_token_sum"],rollout["unique_token_sum"]) and
+            x["supported_pairs"]>=rollout["supported_pairs"] and
+            x["prefix_hits"]>=rollout["prefix_hits"])
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("handoff","context-receipt","architecture-receipt","rollout-receipt","output"):
@@ -75,19 +85,15 @@ def main():
     require(report["teacher_tokens"]==old["tokens"] and report["context_exact"]==old["context_exact"] and report["architecture_exact"]==old["exact"],"teacher forced controls")
     require(report["horizon"]==rr["horizon"] and report["context"]==rr["context"] and report["context_rollout"]==rr["rollout"],"context rollout controls")
     require(report["architecture"]["repeated_prompts"]==old["repeated_8gram_prompts"] and report["architecture"]["unique_token_sum"]==old["unique_token_sum"],"architecture controls")
+    require(0<len(report["samples"])==len(old["samples"])==len(rr["samples"]),"frozen sample coverage")
     for arow,brow in zip(old["samples"],report["samples"]):
         require(arow["prompt_ids"]==brow["prompt_ids"] and arow["tokens"]==brow["architecture"],"architecture sample parity")
     for arow,brow in zip(rr["samples"],report["samples"]):
         require(arow["prompt_ids"]==brow["prompt_ids"] and arow["tokens"]==brow["context_rollout"],"rollout sample parity")
     # Admission separated from execution, no post-hoc policy selection.
-    def quality(x):
-        return (x["repeated_prompts"]<=rr["baseline"]["repeated_prompts"] and
-                x["repeated_8grams"]<=rr["rollout"]["repeated_8grams"] and
-                x["unique_token_sum"]>=rr["baseline"]["unique_token_sum"] and
-                x["supported_pairs"]>=rr["rollout"]["supported_pairs"] and
-                x["prefix_hits"]>=rr["rollout"]["prefix_hits"])
-    receipt.update(status="PASS_NATIVE_PNF_JOINT_ASSAY",joint_quality_pass=quality(report["architecture_rollout"]),
-        structural_quality_pass=quality(report["structural_rollout"]),learned_quality_pass=quality(learned["metrics"]))
+    receipt.update(status="PASS_NATIVE_PNF_JOINT_ASSAY",joint_quality_pass=quality(report["architecture_rollout"],rr["baseline"],rr["rollout"]),
+        structural_quality_pass=quality(report["structural_rollout"],rr["baseline"],rr["rollout"]),
+        learned_quality_pass=quality(learned["metrics"],rr["baseline"],rr["rollout"]))
     save()
     print(json.dumps({k:v for k,v in receipt.items() if k!="report"},sort_keys=True))
     print(json.dumps({k:v for k,v in report.items() if k!="samples"},sort_keys=True))
