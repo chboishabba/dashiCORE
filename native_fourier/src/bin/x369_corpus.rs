@@ -3,7 +3,7 @@
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
 use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
-use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES};
+use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES,FUTURE_CLASSES};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,FutureInputDemand,SUPPORT_AXES};
@@ -332,12 +332,21 @@ fn batch_range(c:&ParallelCorpus,start:usize,end:usize)->R<BatchCredit>{
         if row.is_empty()||row.len()>2||row.iter().any(|s|s.axes.iter().any(|a|*a!=zero)){
             return fail("credit batch requires one/two-step all-missing support");
         }
+        if row.windows(2).any(|p|p[0].target!=p[1].token){return fail("credit batch broken causal token seam");}
         let mut r=vec![row[0].token];r.extend(row.iter().map(|s|s.target));
         rows.push(r);
     }
     Ok(BatchCredit::from_rows(c.vocab,c.width,&rows)?)
 }
 fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{batch_range(c,0,windows)}
+fn batch_arch(width:usize,future:bool)->String{
+    format!("parallel-panel-v2-w{width}{}",if future{"-future-all-lexical-h1-v1"}else{""})
+}
+fn batch_demands(ep:&FieldEpisode,digits:usize)->Vec<FutureInputDemand>{
+    (0..ep.steps.len().saturating_sub(1)).flat_map(|t|(0..digits).map(move |i|FutureInputDemand{
+        after_step:t,target_step:t+1,input_site:i,history_terms:vec![(1,0,i)],penalty:Some(1)
+    })).collect()
+}
 
 fn read_credit_table(path:&Path,n:usize)->R<Vec<u32>>{
     let mut raw=Vec::new();
@@ -350,11 +359,12 @@ fn read_credit_table(path:&Path,n:usize)->R<Vec<u32>>{
 // The prior table is a sealed caller-owned intermediate. Full original
 // prefix parity and witness replay remain mandatory in batch_commit.
 fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
-                    delta:&Path,out:&Path)->R<()>{
+                    delta:&Path,out:&Path,future:bool)->R<()>{
     let h=batch_range(c,start,end)?;
-    let n=h.digits*CLASSES;
+    let classes=if future{FUTURE_CLASSES}else{CLASSES};
+    let n=h.digits*classes;
     let losses=read_credit_table(delta,n)?;
-    h.verify_classes(&losses)?;
+    if future{h.verify_future(&losses)?;}else{h.verify_classes(&losses)?;}
     let prior=if start==0{
         if previous!="-"{return fail("empty prefix must have no prior table");}
         vec![0;n]
@@ -362,7 +372,12 @@ fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
         if previous=="-"{return fail("prior cumulative table required");}
         read_credit_table(Path::new(previous),n)?
     };
-    let cumulative=BatchCredit::add_verified_range(&prior,&losses,start,h.windows)?;
+    let cumulative=if future{
+        prior.iter().zip(&losses).map(|(&x,&y)|{
+            if x>3*start as u32||y>3*h.windows as u32{return Err("future range loss bound");}
+            x.checked_add(y).ok_or("future range loss overflow")
+        }).collect::<Result<Vec<_>,_>>()?
+    }else{BatchCredit::add_verified_range(&prior,&losses,start,h.windows)?};
     let mut dst=fs::OpenOptions::new().write(true).create_new(true).open(out)?;
     for v in cumulative{dst.write_all(&v.to_le_bytes())?;}
     dst.sync_all()?;
@@ -370,28 +385,42 @@ fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
         start,end,h.windows,h.transitions,n);
     Ok(())
 }
-fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget)->R<()>{
+fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget,future:bool)->R<()>{
     let start=std::time::Instant::now();
     let h=batch_prefix(c,windows)?;
-    let n=h.digits*CLASSES;
+    let n=h.digits*if future{FUTURE_CLASSES}else{CLASSES};
     let losses=read_credit_table(table,n)?;
-    let s=h.quotient_optimum(&losses,b)?;
-    let bank=h.quotient_bank(&losses,b)?;
+    let (s,bank)=if future{(h.future_optimum(&losses,b)?,h.future_bank(&losses,b)?)}
+        else{(h.quotient_optimum(&losses,b)?,h.quotient_bank(&losses,b)?)};
+    if future&&h.transitions==h.windows{return fail("no observed future targets in committed prefix");}
     let verified_ns=start.elapsed().as_nanos();
     let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.transported_architecture(c.vocab)?;
     if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
     let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
     let mut total=TokenMetrics::default();
+    let(mut future_targets,mut future_misses)=(0u64,0u64);
     for row in &c.rows[..windows]{
-        let ep=parallel_episode(&chart,&a,row)?;let z=m.evaluate_fields(&[ep])?;
+        let ep=parallel_episode(&chart,&a,row)?;
+        let z=if future{
+            let demands=[batch_demands(&ep,h.digits)];
+            let q=m.evaluate_future_fields(&[ep],&demands,Some(1))?;
+            future_targets+=q.future_targets;future_misses+=q.future_misses;q.token
+        }else{m.evaluate_fields(&[ep])?};
         total.tokens+=z.tokens;total.exact+=z.exact;total.invalid+=z.invalid;total.trit_loss+=z.trit_loss;
     }
-    if total.tokens!=h.transitions as u64||total.trit_loss!=s.optimum.loss{
+    if total.tokens!=h.transitions as u64||
+        (future&&future_targets!=((h.transitions-h.windows)*h.digits) as u64)||
+        total.trit_loss.checked_add(future_misses)!=Some(s.optimum.loss){
         return fail("GPU credit original native replay mismatch");
     }
     fs::create_dir_all(dir)?;
-    let arch=format!("parallel-panel-v2-w{}",c.width);
+    let arch=batch_arch(c.width,future);
     let dst=save_arch(dir,id,c.vocab,&arch,&bank)?;
+    if future{
+        println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"combined_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"checkpoint\":\"{}\"}}",
+            windows,total.tokens,total.trit_loss,future_targets,future_misses,s.optimum.loss,total.exact,total.invalid,bank.rows(),n,dst.file_name().unwrap().to_string_lossy());
+        return Ok(())
+    }
     println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
         windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,h.digits*MEMBERS,s.work.peak_scope,
         verified_ns,start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
@@ -546,7 +575,7 @@ fn run()->R<()>{
                 fs::write(Path::new(&args[5]),p.json())?;Ok(())
             }else{block_commit(&p,&m,&a,Path::new(&args[5]),b)}
         },
-        Some("parallel-generation-plan") if args.len()>=10&&args.len()<=73=>{
+        Some("parallel-generation-plan"|"parallel-future-generation-plan") if args.len()>=10&&args.len()<=73=>{
             // source identity checkpoint steps output cells work scope prompt...
             let c=parallel_corpus(Path::new(&args[1]))?;
             if !identity(&args[2]){return fail("generation corpus identity");}
@@ -554,7 +583,7 @@ fn run()->R<()>{
             if steps==0||steps>64{return fail("resident generation step limit");}
             let b=budget(&args[6..9])?;
             let prompt=args[9..].iter().map(|v|v.parse()).collect::<Result<Vec<u32>,_>>()?;
-            let arch=format!("parallel-panel-v2-w{}",c.width);
+            let arch=batch_arch(c.width,args[0]=="parallel-future-generation-plan");
             let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&arch,b)?;
             batch_prefix(&c,bank.windows())?;
             let a=ParallelChart::new(c.vocab,c.width)?.transported_architecture(c.vocab)?;
@@ -566,22 +595,48 @@ fn run()->R<()>{
             fs::write(dir.join("oracle.json"),oracle)?;
             Ok(())
         },
-        Some("parallel-credit-range-plan") if args.len()==4=>{
+        Some("parallel-credit-range-plan"|"parallel-future-credit-range-plan") if args.len()==4=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
-            println!("{}",batch_range(&c,args[2].parse()?,args[3].parse()?)?.json());Ok(())
+            let h=batch_range(&c,args[2].parse()?,args[3].parse()?)?;
+            println!("{}",if args[0]=="parallel-future-credit-range-plan"{h.future_json()}else{h.json()});Ok(())
         },
-        Some("parallel-credit-merge-range") if args.len()==7=>{
+        Some("parallel-credit-merge-range"|"parallel-future-credit-merge-range") if args.len()==7=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
-            batch_merge_range(&c,args[2].parse()?,args[3].parse()?,&args[4],Path::new(&args[5]),Path::new(&args[6]))
+            batch_merge_range(&c,args[2].parse()?,args[3].parse()?,&args[4],Path::new(&args[5]),Path::new(&args[6]),args[0]=="parallel-future-credit-merge-range")
         },
-        Some("parallel-credit-plan") if args.len()==3=>{
+        Some("parallel-credit-plan"|"parallel-future-credit-plan") if args.len()==3=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
-            println!("{}",batch_prefix(&c,args[2].parse()?)?.json());Ok(())
+            let h=batch_prefix(&c,args[2].parse()?)?;
+            println!("{}",if args[0]=="parallel-future-credit-plan"{h.future_json()}else{h.json()});Ok(())
         },
-        Some("parallel-credit-commit") if args.len()==9=>{
+        Some("parallel-credit-commit"|"parallel-future-credit-commit") if args.len()==9=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             if !identity(&args[2]){return fail("parallel corpus identity");}
-            batch_commit(&c,&args[2],args[3].parse()?,Path::new(&args[4]),Path::new(&args[5]),budget(&args[6..9])?)
+            batch_commit(&c,&args[2],args[3].parse()?,Path::new(&args[4]),Path::new(&args[5]),budget(&args[6..9])?,args[0]=="parallel-future-credit-commit")
+        },
+        Some("parallel-future-credit-eval") if args.len()==7=>{
+            // Independent evaluation stream; source identity names the
+            // training checkpoint, not the held-out labels.
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            if !identity(&args[2]){return fail("future evaluation checkpoint identity");}
+            let h=batch_prefix(&c,c.rows.len())?;
+            let b=budget(&args[4..7])?;
+            let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&batch_arch(c.width,true),b)?;
+            if bank.windows()==0{return fail("untrained future checkpoint");}
+            let chart=ParallelChart::new(c.vocab,c.width)?;
+            let a=chart.transported_architecture(c.vocab)?;
+            let m=model(&a,&bank,b)?;
+            let(mut token_loss,mut exact,mut invalid,mut targets,mut misses)=(0u64,0u64,0u64,0u64,0u64);
+            for row in &c.rows{
+                let ep=parallel_episode(&chart,&a,row)?;
+                let demands=[batch_demands(&ep,h.digits)];
+                let q=m.evaluate_future_fields(&[ep],&demands,Some(1))?;
+                token_loss+=q.token.trit_loss;exact+=q.token.exact;invalid+=q.token.invalid;
+                targets+=q.future_targets;misses+=q.future_misses;
+            }
+            println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"combined_loss\":{}}}",
+                h.transitions,exact,invalid,token_loss,targets,misses,token_loss+misses);
+            Ok(())
         },
         Some("parallel-future-train") if args.len()==14=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
