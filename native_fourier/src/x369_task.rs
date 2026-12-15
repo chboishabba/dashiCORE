@@ -137,7 +137,7 @@ impl TaskModel{
 // learner. Route, F, T and readout coefficients are unknown together.
 // The only supplied labels are external token codewords. Fixed gates
 // below are anchored relations, NOT learned labels or new numeric values.
-use crate::x369_junction_learning::{Atom,Basis,Block,Budget,Equation,Junction,Label,Network,Solution};
+use crate::x369_junction_learning::{Atom,Basis,Block,Budget,CreditBank,Equation,Junction,Label,Network,Solution};
 
 #[derive(Clone)]
 pub struct TokenEpisode{
@@ -153,6 +153,37 @@ pub struct TokenEpisode{
 pub struct FieldEpisode{
     pub initial:Vec<Field>,
     pub steps:Vec<(Field,u32)>,
+}
+/// Predict a fixed, source-owned later input coordinate from a signed
+/// linear consumer of the actual post-step history. The later frame is
+/// a training target only, never an input to the earlier transition.
+#[derive(Clone,Debug)]
+pub struct FutureInputDemand{
+    pub after_step:usize,pub target_step:usize,pub input_site:usize,
+    pub history_terms:Vec<(i8,usize,usize)>,pub penalty:Option<u64>,
+}
+fn validate_future(ep:&FieldEpisode,demands:&[FutureInputDemand],width:usize,experts:usize)
+    ->Result<(),&'static str>{
+    if demands.len()>4096{return Err("future demand budget");}
+    for d in demands{
+        if d.after_step>=d.target_step||d.target_step>=ep.steps.len()||
+            d.input_site>=width||ep.steps[d.target_step].0.width()!=width||
+            d.history_terms.is_empty()||d.history_terms.len()>64||d.penalty==Some(0){
+            return Err("future demand time/chart/weight");
+        }
+        let mut seen=std::collections::BTreeSet::new();
+        for &(c,e,i) in &d.history_terms{
+            if (c!=1&&c!= -1)||e>=experts||i>=width||!seen.insert((e,i)){
+                return Err("future demand signed history coordinate");
+            }
+        }
+    }
+    Ok(())
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct FutureMetrics{
+    pub token:TokenMetrics,pub future_targets:u64,pub future_misses:u64,
+    pub future_loss:u64,pub objective:u64,
 }
 pub struct TaskArchitecture{
     pub network:Network,
@@ -325,7 +356,38 @@ impl TaskArchitecture{
     pub fn unroll_fields_with_penalty(&self,episodes:&[FieldEpisode],penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
         self.unroll_fields_inner(episodes,penalty,true)
     }
+    /// Hybrid fixed-target predictive geometry and original token loss.
+    /// Keep original router/refusal guards and coefficient owner identities.
+    pub fn unroll_future_fields(&self,episodes:&[FieldEpisode],demands:&[Vec<FutureInputDemand>],
+        token_penalty:Option<u64>)->Result<TaskAcquisition,&'static str>{
+        if demands.len()!=episodes.len()||token_penalty==Some(0){
+            return Err("future supervision inventory");
+        }
+        self.unroll_fields_future_inner(episodes,token_penalty,true,Some(demands))
+    }
+    /// One atomic credit update on the original bank. Independently replay
+    /// the lowered actual programs and compare ALL new loss to the retained
+    /// member score. Neither a refusal nor a replay defect publishes credit.
+    pub fn observe_future_fields(&self,bank:&mut CreditBank,episodes:&[FieldEpisode],
+        demands:&[Vec<FutureInputDemand>],token_penalty:Option<u64>,b:Budget)
+        ->Result<Option<(Solution,TaskModel,FutureMetrics)>,&'static str>{
+        let q=self.unroll_future_fields(episodes,demands,token_penalty)?;
+        let mut next=bank.clone();
+        let Some(s)=next.observe_consumers(&q.junction,q.learned_blocks,b)? else{return Ok(None)};
+        let m=self.lower_member(&s.coefficients,s.optimum,s.work)?;
+        let actual=m.evaluate_future_fields(episodes,demands,token_penalty)?;
+        let prior=bank.score_member(&s.coefficients)?.ok_or("old hard evidence lost")?;
+        if next.score_member(&s.coefficients)?!=Some(s.optimum.loss)||
+            prior.checked_add(actual.objective)!=Some(s.optimum.loss){
+            return Err("future transition replay disagrees with persistent credit");
+        }
+        *bank=next;Ok(Some((s,m,actual)))
+    }
     fn unroll_fields_inner(&self,episodes:&[FieldEpisode],penalty:Option<u64>,demand:bool)->Result<TaskAcquisition,&'static str>{
+        self.unroll_fields_future_inner(episodes,penalty,demand,None)
+    }
+    fn unroll_fields_future_inner(&self,episodes:&[FieldEpisode],penalty:Option<u64>,demand:bool,
+        future:Option<&[Vec<FutureInputDemand>]>)->Result<TaskAcquisition,&'static str>{
         let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
         if episodes.is_empty()||episodes.len()>4096{return Err("task acquisition scope");}
         let mut j=self.credit_shape()?;
@@ -337,11 +399,13 @@ impl TaskArchitecture{
         // a OR (r != 0) on Boolean a; no privileged numerical score.
         let any=fixed(&mut j,2,vec![vec![0],vec![1,1],vec![0,1,1]],&[1,1,-1]);
         let support=fixed(&mut j,1,vec![vec![0,0]],&[1]);
-        for ep in episodes{
+        for (ep_index,ep) in episodes.iter().enumerate(){
+            let demands=match future{Some(f)=>f.get(ep_index).ok_or("future episode inventory")?.as_slice(),None=>&[]};
+            validate_future(ep,demands,w,n)?;
             if ep.initial.len()!=n||ep.initial.iter().any(|f|f.width()!=w)||
                 ep.steps.is_empty()||ep.steps.len()>4096{return Err("task episode scope");}
             let mut h=ep.initial.iter().map(|f|f.trits().into_iter().map(Atom::Const).collect::<Vec<_>>()).collect::<Vec<_>>();
-            for (input,target) in &ep.steps{
+            for (step_index,(input,target)) in ep.steps.iter().enumerate(){
                 if input.width()!=w{return Err("task explicit frame width");}
                 let x=input.trits().into_iter().map(Atom::Const).collect::<Vec<_>>();
                 let features=sym_features(&self.route_features,&x,&h,None,&[],&mut j,support)?;
@@ -365,6 +429,15 @@ impl TaskArchitecture{
                 let target=self.output_codes.encode(*target)?.trits();
                 for (a,y) in out.into_iter().zip(target){
                     label(&mut j,a,y)?;j.labels.last_mut().unwrap().penalty=penalty;
+                }
+                // Add the future consumer to the same causal producer graph.
+                // Backward cone acquisition below now includes its original
+                // transition, route and earlier history requirements.
+                for d in demands.iter().filter(|d|d.after_step==step_index){
+                    if j.labels.len()>=4096{return Err("task future label budget");}
+                    let terms=d.history_terms.iter().map(|&(c,e,i)|(c,next[e][i])).collect();
+                    let target=coordinate(&ep.steps[d.target_step].0,d.input_site)?;
+                    j.labels.push(Label{terms,target,penalty:d.penalty});
                 }
                 h=next;
             }
@@ -616,6 +689,45 @@ impl TaskModel{
                 h=p.next_history;
             }
         }
+        Ok(m)
+    }
+    /// Independent actual forward replay, not the symbolic unroll. Later
+    /// observations are consulted only after the causal prediction exists.
+    pub fn evaluate_future_fields(&self,episodes:&[FieldEpisode],demands:&[Vec<FutureInputDemand>],
+        token_penalty:Option<u64>)->Result<FutureMetrics,&'static str>{
+        if episodes.len()!=demands.len()||episodes.is_empty()||token_penalty==Some(0){
+            return Err("future replay inventory");
+        }
+        let mut m=FutureMetrics::default();
+        for (ep,ds) in episodes.iter().zip(demands){
+            validate_future(ep,ds,self.input_codes.width,self.ports.len())?;
+            if ep.steps.is_empty(){return Err("empty future replay");}
+            let mut h=ep.initial.clone();
+            for (t,(input,target)) in ep.steps.iter().enumerate(){
+                let p=self.predict_field(input,&h)?;
+                let y=self.output_codes.encode(*target)?;
+                let misses=p.readout.trits().iter().zip(y.trits()).filter(|(a,b)|**a!=*b).count() as u64;
+                m.token.tokens+=1;m.token.exact+=(p.token==Some(*target)) as u64;
+                m.token.invalid+=p.token.is_none() as u64;m.token.trit_loss+=misses;
+                if misses!=0&&token_penalty.is_none(){return Err("hard token replay mismatch");}
+                for d in ds.iter().filter(|d|d.after_step==t){
+                    let mut value=0i8;
+                    for &(c,e,i) in &d.history_terms{
+                        value=(value+c*coordinate(&p.next_history[e],i)?+1).rem_euclid(3)-1;
+                    }
+                    let target=coordinate(&ep.steps[d.target_step].0,d.input_site)?;
+                    m.future_targets+=1;
+                    if value!=target{
+                        m.future_misses+=1;
+                        let weight=d.penalty.ok_or("hard future replay mismatch")?;
+                        m.future_loss=m.future_loss.checked_add(weight).ok_or("future loss overflow")?;
+                    }
+                }
+                h=p.next_history;
+            }
+        }
+        m.objective=m.token.trit_loss.checked_mul(token_penalty.unwrap_or(0))
+            .and_then(|v|v.checked_add(m.future_loss)).ok_or("future objective overflow")?;
         Ok(m)
     }
     pub fn generate(&self,prompt:&[u32],steps:usize,initial:&[Field])->Result<Vec<u32>,&'static str>{
