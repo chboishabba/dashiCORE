@@ -1,0 +1,77 @@
+"""Frozen factorial PNF structural projection / architecture rollout assay.
+
+No model or policy fitting on development. Structural ordering is an
+untrained ablation, not a learned semantic model. No resident GPU claim.
+"""
+from pathlib import Path
+import argparse,json,subprocess,time
+from x369_context_residual_assay import sha,read,require
+ROOT=Path(__file__).resolve().parents[1]
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    for name in ("handoff","context-receipt","architecture-receipt","rollout-receipt","output"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args()
+    h,c,g,r=map(read,(a.handoff,a.context_receipt,a.architecture_receipt,a.rollout_receipt))
+    require(c["status"]=="PASS_NATIVE_EXPERIMENT" and g["status"]=="PASS_NATIVE_ARCHITECTURE_ASSAY"
+        and r["status"]=="PASS_NATIVE_ROLLOUT_ASSAY","frozen native receipts")
+    require(h["status"] in ("PASS_BOUNDED_HOST_CANDIDATE","PASS_BOUNDED_HOST_AND_DISPLAY_REGISTERED"),"host handoff")
+    prepared=Path(h["prepared"]);base=Path(h["model"])
+    manifest=read(prepared/"manifest.json");identity=manifest["training_identity"]
+    require(all(v["training_identity"]==identity for v in (c,g,r)),"training identity")
+    require(sha(prepared/"manifest.json")==h["prepared_sha256"]==c["prepared_sha256"]==r["prepared_sha256"],"prepared identity")
+    dev=prepared/"development.tokens";train=prepared/"train.tokens"
+    require(sha(dev)==manifest["splits"]["development"]["sha256"] and sha(train)==manifest["splits"]["train"]["sha256"],"source splits")
+    context=a.context_receipt.resolve().parent/"context.x369"
+    arch=a.architecture_receipt.resolve().parent/"architecture.x369"
+    rollout=a.rollout_receipt.resolve().parent/"rollout.x369"
+    require(sha(base)==h["model_sha256"]==c["base_model_sha256"]==g["base_model_sha256"]==r["base_model_sha256"],"weld identity")
+    require(sha(context)==c["context_model_sha256"]==g["context_model_sha256"]==r["context_model_sha256"],"context identity")
+    require(sha(context.with_suffix(".credit"))==c["context_credit_sha256"]==r["context_credit_sha256"],"context credit")
+    require(sha(arch)==g["architecture_sha256"] and sha(arch.with_suffix(".credit"))==g["architecture_credit_sha256"],"architecture identity")
+    require(sha(rollout)==r["policy_sha256"],"rollout identity")
+    frozen={str(x):sha(x) for x in (base,context,arch,rollout,dev,train)}
+    out=a.output.resolve();require(not out.is_relative_to(ROOT),"output outside checkout");out.mkdir(parents=True,exist_ok=False)
+    elapsed={}
+    def run(name,cmd):
+        began=time.monotonic()
+        with (out/(name+".stdout")).open("xb") as f,(out/(name+".stderr")).open("xb") as e:
+            subprocess.run(list(map(str,cmd)),cwd=ROOT,stdout=f,stderr=e,check=True,timeout=90)
+        elapsed[name]=time.monotonic()-began
+    target=out/"rust";binary=target/"release/x369_corpus"
+    cargo=["--offline","--manifest-path",ROOT/"native_fourier/Cargo.toml","--target-dir",target]
+    receipt=dict(schema="x369.pnf-joint-assay.v1",status="INCOMPLETE",training_identity=identity,
+        core_head=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True,timeout=5).strip(),
+        frozen_sha256=frozen,gpu_executed=False,counts_as_new_source_training=False,elapsed_seconds=elapsed)
+    def save():
+        tmp=out/"receipt.tmp";tmp.write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n");tmp.replace(out/"receipt.json")
+    save()
+    run("build",["cargo","build","--release",*cargo,"--bin","x369_corpus"])
+    run("architecture-tests",["cargo","test",*cargo,"--lib","x369_architecture"])
+    run("rollout-tests",["cargo","test",*cargo,"--lib","x369_rollout"])
+    command=[binary,"history-weld-pnf-joint-report",dev,identity,base,context,arch,rollout,"4000000","800000000","16"]
+    run("report",command);run("reopen",command)
+    report=read(out/"report.stdout");receipt["report"]=report;save()
+    require(report==read(out/"reopen.stdout") and all(sha(Path(k))==v for k,v in frozen.items()),"frozen replay")
+    old=g["report"];rr=r["report"]
+    require(report["teacher_tokens"]==old["tokens"] and report["context_exact"]==old["context_exact"] and report["architecture_exact"]==old["exact"],"teacher forced controls")
+    require(report["horizon"]==rr["horizon"] and report["context"]==rr["context"] and report["context_rollout"]==rr["rollout"],"context rollout controls")
+    require(report["architecture"]["repeated_prompts"]==old["repeated_8gram_prompts"] and report["architecture"]["unique_token_sum"]==old["unique_token_sum"],"architecture controls")
+    for arow,brow in zip(old["samples"],report["samples"]):
+        require(arow["prompt_ids"]==brow["prompt_ids"] and arow["tokens"]==brow["architecture"],"architecture sample parity")
+    for arow,brow in zip(rr["samples"],report["samples"]):
+        require(arow["prompt_ids"]==brow["prompt_ids"] and arow["tokens"]==brow["context_rollout"],"rollout sample parity")
+    # Admission separated from execution, no post-hoc policy selection.
+    def quality(x):
+        return (x["repeated_prompts"]<=rr["baseline"]["repeated_prompts"] and
+                x["repeated_8grams"]<=rr["rollout"]["repeated_8grams"] and
+                x["unique_token_sum"]>=rr["baseline"]["unique_token_sum"] and
+                x["supported_pairs"]>=rr["rollout"]["supported_pairs"] and
+                x["prefix_hits"]>=rr["rollout"]["prefix_hits"])
+    receipt.update(status="PASS_NATIVE_PNF_JOINT_ASSAY",joint_quality_pass=quality(report["architecture_rollout"]),
+        structural_quality_pass=quality(report["structural_rollout"]))
+    save()
+    print(json.dumps({k:v for k,v in receipt.items() if k!="report"},sort_keys=True))
+    print(json.dumps({k:v for k,v in report.items() if k!="samples"},sort_keys=True))
+if __name__=="__main__":main()
