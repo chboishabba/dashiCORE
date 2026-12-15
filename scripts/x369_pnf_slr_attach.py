@@ -8,7 +8,7 @@ Fresh output, per-page checkpoints, 90 second subprocess limits.
 from pathlib import Path
 import argparse, hashlib, json, subprocess, os
 
-PIN="807d4f62bde9eeff36108a1491dd886a2e746db9"
+PIN="6e88fc4ccd07044d6d3310b8e13b6cdcc1008bff"
 ROOT=Path(__file__).resolve().parents[1]
 
 def sha(path):
