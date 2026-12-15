@@ -166,6 +166,31 @@ def main(binary,artifact_dir):
         fz=call("parallel-future-credit-commit",src,identity,2,ff,d/"future",*limits)[0]
         assert fz["future_targets"]==7 and fz["combined_loss"]==fz["trit_loss"]+fz["future_misses"]
         fcp=d/"future"/fz["checkpoint"]
+        # Compact checkpoint retains the whole class cost function, not
+        # only one optimum. Parse exact source histogram and GPU loss rows.
+        head,extent,hist,credit=fcp.read_text().splitlines()
+        assert head.startswith("X369MODEL2 ") and extent=="2 3"
+        assert list(map(int,hist.split()))==fp["counts"]
+        assert list(map(int,credit.split()))==future.flatten().tolist()
+        assert fcp.stat().st_size<65536
+        call("parallel-future-generation-plan",src,identity,fcp,16,d/"future-gen",*limits,0,2)
+        corrupt=d/"corrupt-compact.x369"
+        broken=credit.split();broken[0]=str(int(broken[0])^1)
+        corrupt.write_text("\n".join([head,extent,hist," ".join(broken)])+"\n")
+        refusal=subprocess.run([str(binary),"parallel-future-credit-eval",str(src),identity,
+            str(corrupt),*limits],capture_output=True,timeout=45)
+        assert refusal.returncode!=0
+        # Recompute a fully consistent checkpoint on a different prefix.
+        # Generation against the original source must refuse even when
+        # the altered histogram and its complete loss table agree.
+        alt=d/"alt.tokens"
+        alt.write_text("X369PARALLEL2 2048 384 2\n"+row([1,2,0])+"\n"+row([2047,1024])+"\n")
+        ap=call("parallel-future-credit-plan",alt,2)[0]
+        af=d/"alt.u32";af.write_bytes(future_quotient(ap).tobytes())
+        az=call("parallel-future-credit-commit",alt,identity,2,af,d/"alt",*limits)[0]
+        bad_gen=subprocess.run([str(binary),"parallel-future-generation-plan",str(src),identity,
+            str(d/"alt"/az["checkpoint"]),"16",str(d/"bad-gen"),*limits,"0","2"],capture_output=True,timeout=45)
+        assert bad_gen.returncode!=0 and not (d/"bad-gen").exists()
         ev=call("parallel-future-credit-eval",src,identity,fcp,*limits)[0]
         assert ev["combined_loss"]==fz["combined_loss"]
         control=call("parallel-token-future-eval",src,identity,cp,*limits)[0]
