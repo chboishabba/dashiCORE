@@ -79,7 +79,7 @@ impl Trace{
     }
     fn recurrent(&self,s:State)->bool{
         if self.produced<4{return false;}
-        let key=std::array::from_fn(|i|s.long[3-i]);
+        let key:[u32;4]=std::array::from_fn(|i|s.long[3-i]);
         self.short.get(&key).copied().unwrap_or(0)>=2
     }
     fn append(&mut self,s:State,y:u32){
