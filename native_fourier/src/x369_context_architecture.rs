@@ -384,6 +384,50 @@ impl ArchitectureResidual{
         }
         Ok(out)
     }
+    /// Demand-first provenance reopening against the admitted chronological
+    /// source. No second persistent graph: resolve selected existing address
+    /// cells to original group and scan-ordinal witnesses in one source pass.
+    /// The development prompts choose audit demands only, never training.
+    pub fn structural_witness_report(&self,base:&EventModel,context:&ContextResidual,
+        train:&Source,dev:&Source,b:Budget)->Result<String,&'static str>{
+        if train.vocab!=self.vocab||dev.vocab!=self.vocab{return Err("structural witness vocabulary");}
+        type Demand=(Address,u32);
+        let mut demands=BTreeMap::<Demand,(u64,u64,Option<(u32,usize)>)>::new();
+        let mut work=0;
+        for (_,row) in dev.rows.iter().take(64){
+            let n=row.len().saturating_sub(1).min(4);if n==0{return Err("structural witness prompt");}
+            let mut r=Recurrent::empty();for &x in &row[..n]{r.advance(x);}
+            let y=self.read(base,context,r,&mut work,b)?.1;
+            for k in r.addresses(){
+                let expected=self.memory.get(&k).and_then(|c|c.get(&y)).copied().unwrap_or(0);
+                demands.entry((k,y)).or_insert((expected,0,None));
+            }
+        }
+        if demands.len()>b.cells{return Err("structural witness cells");}
+        let mut ordinal=0usize;
+        let mass=scan(train,|group,r,y|{
+            for k in r.addresses(){
+                charge(&mut work,1,b)?;
+                if let Some((_,count,first))=demands.get_mut(&(k,y)){
+                    *count+=1;if first.is_none(){*first=Some((group,ordinal));}
+                }
+            }
+            ordinal+=1;Ok(())
+        })?;
+        if mass!=self.mass{return Err("structural witness source mass");}
+        let mut observed=0;let mut unresolved=0;let mut rows=Vec::new();
+        for ((k,y),(expected,count,first)) in demands{
+            if expected!=count{return Err("structural witness source mismatch");}
+            if let Some((group,ordinal))=first{
+                observed+=1;
+                rows.push(format!("{{\"address\":{:?},\"target\":{y},\"count\":{count},\"first_group\":{group},\"first_scan_ordinal\":{ordinal},\"status\":\"observed\"}}",k));
+            }else{
+                unresolved+=1;
+                rows.push(format!("{{\"address\":{:?},\"target\":{y},\"count\":0,\"status\":\"unresolved\"}}",k));
+            }
+        }
+        Ok(format!("{{\"schema\":\"x369.pnf-structural-witness.v1\",\"observed\":{observed},\"unresolved\":{unresolved},\"source_mass\":{mass},\"work\":{work},\"demands\":[{}]}}",rows.join(",")))
+    }
     pub(super) fn teacher_exact(&self,base:&EventModel,context:&ContextResidual,dev:&Source,
         work:&mut usize,b:Budget)->Result<(usize,u64,u64),&'static str>{
         if dev.vocab!=self.vocab||context.vocab!=self.vocab{return Err("architecture joint vocabulary");}
