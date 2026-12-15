@@ -204,7 +204,7 @@ impl BatchCredit{
         let n:usize=shape.blocks.iter().map(|x|x.basis.len()).sum();
         // Conservative logical work charge: original chart classification,
         // class parity, two root messages, and original witness materialization.
-        let ops=32*MEMBERS+128*self.digits*classes+4*n;
+        let ops=32*MEMBERS+(if classes==CLASSES{64}else{128})*self.digits*classes+4*n;
         let cells=4*classes+self.digits*classes+3*n;
         if ops>b.work||cells>b.cells||b.scope<10||n!=6*self.width+1+2*self.digits{
             return Err("quotient contraction budget/shape");
@@ -319,6 +319,28 @@ impl BatchCredit{
 mod tests{
     use super::*;
     use crate::x369_task::{FieldEpisode,SupportAxis,SUPPORT_AXES};
+    #[test]
+    fn joint_observer_is_exact_image_with_both_orientations(){
+        let mut counts=[[0usize;FUTURE_CLASSES];2];
+        for row in 0..MEMBERS{
+            let q=BatchCredit::future_class(row);
+            counts[row/19683][q]+=1;
+            let [r,a,b,t,u,aa,bb,uu,e,f]=BatchCredit::member(row).map(i32::from);
+            let [ce,cv,cj,ck,ch,cg]=BatchCredit::future_decode(q);
+            for x in -1..=1{
+                let h=bal(r*bal(u*bal(a+b*r*x)));
+                let prev=bal(r*bal(uu*bal(aa+bb*r*x)));
+                assert_eq!(h,bal(ch+cg*x));
+                assert_eq!(bal(e+f*h),bal(ce+cv*x));
+                for z in -1..=1{
+                    let h2=bal(r*bal(t*r*prev+u*bal(a+b*r*z)));
+                    assert_eq!(bal(e+f*h2),bal(cj+ck*x+cv*z));
+                }
+            }
+        }
+        assert_eq!(counts[0],counts[1]);
+        assert!(counts[0].iter().all(|&n|n>0));
+    }
     #[test]
     fn disjoint_gpu_class_credit_is_additive(){
         let rows=vec![vec![0,2047,1],vec![17,19],vec![33,2,7],vec![2047,0],vec![1,4,81]];
