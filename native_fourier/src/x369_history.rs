@@ -153,6 +153,19 @@ fn histogram_refs(dst:&mut Vec<[u32;6]>,start:usize,b:&Bins,ordinal:usize,tag:u3
 fn predict_bin(b:&Bins,k:u32,base:u32)->u32{
     b.get(&k).filter(|c|c.values().sum::<u64>()>=2).and_then(mode).map_or(base,|v|v.0)
 }
+// Exact held-out score from sparse sufficient counts. Compute the fitted
+// mode once per feature value instead of rescanning its target histogram
+// for every validation row. Group identities are still retained by the
+// caller for eligibility and the device still consumes original rows.
+fn feature_credit(rows:&[&Obs],feature:Feature,pack:&[u32],base:u32)->(Bins,u64){
+    let mut fit=Bins::new();let mut val=Bins::new();
+    for r in rows{
+        let target=if held(r.g){&mut val}else{&mut fit};
+        add_weight(target.entry(feature.value(r.h,pack)).or_default(),r.y,r.n);
+    }
+    let hits=val.iter().map(|(&k,c)|c.get(&predict_bin(&fit,k,base)).copied().unwrap_or(0)).sum();
+    (fit,hits)
+}
 // Exact empirical split credit. Summing children reconstructs the
 // original parent counts; both direction requirements are checked.
 fn split_gain(b:&Bins,parent:&Counts)->Result<u64,&'static str>{
@@ -302,7 +315,7 @@ impl Model{
             let sorted_order=|feature:Option<Feature>|->Option<Vec<u32>>{
                 if !large{return None;}
                 let mut order=(0..rs.len() as u32).collect::<Vec<_>>();
-                order.sort_unstable_by_key(|&i|{
+                order.sort_by_cached_key(|&i|{
                     let r=rs[i as usize];(feature.map_or(0,|f|f.value(r.h,&m.pack)),r.y,i)
                 });
                 Some(order)
@@ -319,11 +332,9 @@ impl Model{
                 span
             }else{(0,0)};
             for (ordinal,&f) in candidates.iter().enumerate(){
-                let child=bins(&rs,f,&m.pack,true);
+                let (child,hits)=feature_credit(&rs,f,&m.pack,base);
                 let gain=split_gain(&child,&fit)?;
                 if gain==0&&!compact{continue;}
-                let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&child,f.value(r.h,&m.pack),base)==r.y)
-                    .map(|r|r.n).sum::<u64>();
                 if compact{
                     compact_ids.push(device.score_index());
                     device.geometry_summary(compact_span,f.fit_code(),base,sorted_order(Some(f)).as_deref(),
@@ -1069,6 +1080,31 @@ pub use event_memory::{EventModel,EventCredit,StreamCreditAudit};
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn x369_sparse_feature_credit_matches_original_weighted_receiver(){
+        let pack=(0..27).map(|x|packed(x,3)).collect::<Vec<_>>();
+        let features=(2..H).flat_map(|l|std::iter::once(Feature::Token(l))
+            .chain((0..3).map(move |i|Feature::Digit(l,i))))
+            .chain((0..3).flat_map(|i|(0..3).map(move |j|Feature::Pair(i,j)))).collect::<Vec<_>>();
+        let mut state=97u64;
+        for round in 0..64{
+            let mut rows=Vec::new();
+            for i in 0..128{
+                state=state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let mut h=History::empty();
+                for j in 0..(1+i%8){h.advance(((state>>(j*7))%27) as u32);}
+                rows.push(Obs{h,y:((state>>32)%27) as u32,g:(i%13) as u32,n:1+(state%11)});
+            }
+            let rs=rows.iter().collect::<Vec<_>>();
+            for &f in &features{
+                let base=round%27;
+                let original=bins(&rs,f,&pack,true);
+                let hits=rs.iter().filter(|r|held(r.g)&&predict_bin(&original,f.value(r.h,&pack),base)==r.y)
+                    .map(|r|r.n).sum::<u64>();
+                assert_eq!(feature_credit(&rs,f,&pack,base),(original,hits));
+            }
+        }
+    }
     use super::*;
     #[test]
     fn x369_history_cross_site_bidi_and_causal_boundary(){

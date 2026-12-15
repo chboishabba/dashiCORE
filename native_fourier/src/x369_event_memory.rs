@@ -296,6 +296,16 @@ struct StreamLocal{
     stats:[HistoryMarginal;3],asset_counts:[usize;3],
     old:Vec<EventObs>,new:Vec<EventObs>,audit:StreamCreditAudit,
 }
+// Charge the same canonical logical work units as the existing three
+// history, recursive event and fusion owners, for the actual chart.
+// The old 4096 multiplier was a uniform envelope for all vocabularies;
+// it was never a physical operation count. Keep the 1B cap, all cell,
+// per-fibre, packet and dispatch bounds, and the cumulative audit intact.
+fn stream_chart_work(vocab:u32)->u64{
+    let mut d=1u64;while 3u32.pow(d as u32)<vocab{d+=1;}
+    let features=(H as u64-2)*(1+d)+d*d;
+    3*(features*4+12)+BANKS as u64*d*8+24+16
+}
 fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&EventModel,b:Budget)
     ->Result<StreamLocal,&'static str>{
     if reader.vocab!=delta.vocab||prior.model.pack.len()!=reader.vocab as usize||
@@ -358,7 +368,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     let marginal=stats.iter().map(|s|s.cells()).sum::<usize>();
     let active_cells=retained.saturating_mul(2).saturating_add(marginal).saturating_add(delta_cells)
         .saturating_add(fibres.len()+groups.len()).saturating_add((old.len()+new.len()).saturating_mul(12));
-    let active_work=(old_mass+new_mass).saturating_mul(4096)
+    let active_work=(old_mass+new_mass).saturating_mul(stream_chart_work(reader.vocab))
         .saturating_add((retained as u64).saturating_mul(32))
         .saturating_add((reader.distinct as u64+delta.counts.len() as u64).saturating_mul(32));
     if active_cells>b.cells||active_work>b.work as u64{return Err("stream active receiver budget");}
@@ -528,7 +538,7 @@ fn fitted_event_leaves(rows:&[&EventObs],f:ReadFeature,span:(usize,usize),device
     if !device.active(){return Ok(expected);}
     let order=if rows.len()>1024{
         let mut order=(0..rows.len() as u32).collect::<Vec<_>>();
-        order.sort_unstable_by_key(|&i|{
+        order.sort_by_cached_key(|&i|{
             let r=rows[i as usize];(r.state.digit(f.bank,f.digit),r.y,i)
         });Some(order)
     }else{None};
@@ -1371,6 +1381,13 @@ mod weld_device;
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn x369_stream_chart_work_is_original_chart_envelope(){
+        assert_eq!(stream_chart_work(2048),1408);
+        assert_eq!(stream_chart_work(65536),2656);
+        for v in 2..=65536{assert!(stream_chart_work(v)<=4096);}
+    }
+
     use super::*;
     #[test]
     fn x369_device_fitting_histogram_replay(){
