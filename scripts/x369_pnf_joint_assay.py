@@ -31,7 +31,7 @@ def main():
     require(sha(context.with_suffix(".credit"))==c["context_credit_sha256"]==r["context_credit_sha256"],"context credit")
     require(sha(arch)==g["architecture_sha256"] and sha(arch.with_suffix(".credit"))==g["architecture_credit_sha256"],"architecture identity")
     require(sha(rollout)==r["policy_sha256"],"rollout identity")
-    frozen={str(x):sha(x) for x in (base,context,arch,rollout,dev,train)}
+    frozen={str(x):sha(x) for x in (base,context,context.with_suffix(".credit"),arch,arch.with_suffix(".credit"),rollout,dev,train)}
     out=a.output.resolve();require(not out.is_relative_to(ROOT),"output outside checkout");out.mkdir(parents=True,exist_ok=False)
     elapsed={}
     def run(name,cmd):
@@ -50,7 +50,19 @@ def main():
     run("build",["cargo","build","--release",*cargo,"--bin","x369_corpus"])
     run("architecture-tests",["cargo","test",*cargo,"--lib","x369_architecture"])
     run("rollout-tests",["cargo","test",*cargo,"--lib","x369_rollout"])
-    command=[binary,"history-weld-pnf-joint-report",dev,identity,base,context,arch,rollout,"4000000","800000000","16"]
+    limits=["4000000","800000000","16"]
+    policy=out/"pnf-rollout.x369"
+    run("acquire",[binary,"history-weld-pnf-joint-acquire",train,identity,base,context,context.with_suffix(".credit"),arch,arch.with_suffix(".credit"),policy,*limits])
+    acquisition=read(out/"acquire.stdout")
+    receipt.update(acquisition=acquisition,policy_sha256=sha(policy),status="POLICY_FROZEN")
+    save()
+    learned_cmd=[binary,"history-weld-pnf-learned-report",dev,identity,base,context,arch,policy,*limits]
+    run("learned",learned_cmd);run("learned-reopen",learned_cmd)
+    learned=read(out/"learned.stdout")
+    require(learned==read(out/"learned-reopen.stdout") and sha(policy)==receipt["policy_sha256"],"learned replay")
+    require(all(learned[k]==acquisition[k] for k in ("selected","horizon","structural")),"frozen joint selection")
+    receipt["learned"]=learned;save()
+    command=[binary,"history-weld-pnf-joint-report",dev,identity,base,context,arch,rollout,*limits]
     run("report",command);run("reopen",command)
     report=read(out/"report.stdout");receipt["report"]=report;save()
     require(report==read(out/"reopen.stdout") and all(sha(Path(k))==v for k,v in frozen.items()),"frozen replay")
@@ -70,7 +82,7 @@ def main():
                 x["supported_pairs"]>=rr["rollout"]["supported_pairs"] and
                 x["prefix_hits"]>=rr["rollout"]["prefix_hits"])
     receipt.update(status="PASS_NATIVE_PNF_JOINT_ASSAY",joint_quality_pass=quality(report["architecture_rollout"]),
-        structural_quality_pass=quality(report["structural_rollout"]))
+        structural_quality_pass=quality(report["structural_rollout"]),learned_quality_pass=quality(learned["metrics"]))
     save()
     print(json.dumps({k:v for k,v in receipt.items() if k!="report"},sort_keys=True))
     print(json.dumps({k:v for k,v in report.items() if k!="samples"},sort_keys=True))
