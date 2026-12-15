@@ -338,18 +338,30 @@ impl ArchitectureResidual{
     pub(super) fn read(&self,base:&EventModel,context:&ContextResidual,r:Recurrent,work:&mut usize,b:Budget)
         ->Result<(u32,u32,Option<usize>,usize,bool),&'static str>{
         let (original,prior,_)=context.read(base,r.state,work,b)?;
-        // Only the unresolved residual: do not overwrite any measured
-        // original/context intervention or consult future observations.
-        if original!=prior||prior!=base.model.suffix(r.state.event.h)||self.routes.is_empty(){
+        self.read_on(&self.memory,&context.counts,&base.model,r,original,prior,work,b)
+    }
+    fn read_on(&self,memory:&Memory,contexts:&Tables,geometry:&Model,r:Recurrent,original:u32,prior:u32,
+        work:&mut usize,b:Budget)->Result<(u32,u32,Option<usize>,usize,bool),&'static str>{
+        // Same suffix-idle gate and selected readout for fit and refit.
+        if original!=prior||prior!=geometry.suffix(r.state.event.h)||self.routes.is_empty(){
             return Ok((prior,prior,None,0,false));
         }
-        let (_,d,n)=base.model.suffix_evidence(r.state.event.h);let keys=r.addresses();
-        let key=[d as u8,support_bucket(n),support_bucket(mass(self.memory.get(&keys[0]))),
-            support_bucket(mass(self.memory.get(&keys[2])))];
+        let (_,d,n)=geometry.suffix_evidence(r.state.event.h);let keys=r.addresses();
+        let key=[d as u8,support_bucket(n),support_bucket(mass(memory.get(&keys[0]))),
+            support_bucket(mass(memory.get(&keys[2])))];
         let Some(&i)=self.routes.get(&key)else{return Ok((prior,prior,None,0,false));};
-        let p=propose(&self.memory,&context.counts,&base.model,r,prior,Some(i as usize),work,b)?;
+        let p=propose(memory,contexts,geometry,r,prior,Some(i as usize),work,b)?;
         if p.key!=key{return Err("architecture route mismatch");}
         let y=p.ids[i as usize];Ok((prior,y,(y!=prior).then_some(i as usize),p.rounds,p.stable))
+    }
+    pub(super) fn fit_read(&self,credit:&ArchitectureCredit,contexts:&Tables,geometry:&Model,r:Recurrent,prior:u32,
+        work:&mut usize,b:Budget)->Result<u32,&'static str>{
+        Ok(self.read_on(&credit.fit,contexts,geometry,r,geometry.suffix(r.state.event.h),prior,work,b)?.1)
+    }
+    pub(super) fn validate_fit(&self,credit:&ArchitectureCredit,context:&ContextCredit)->Result<(),&'static str>{
+        if self.vocab!=credit.vocab||self.mass!=credit.mass||credit.vocab!=context.vocab||
+            credit.mass!=context.mass||credit.groups!=context.groups{return Err("joint fit lineage");}
+        Ok(())
     }
     // Structural PNF projection of existing typed address stalks. An absent
     // cell is unresolved, NOT negative evidence. Counts share an original
@@ -357,10 +369,18 @@ impl ArchitectureResidual{
     // H9 authority and semantic predicate roles are not supplied by token rows.
     pub(super) fn structural_support(&self,r:Recurrent,y:u32,work:&mut usize,b:Budget)
         ->Result<[Option<u64>;6],&'static str>{
+        Self::support_on(&self.memory,r,y,work,b)
+    }
+    pub(super) fn fit_support(&self,credit:&ArchitectureCredit,r:Recurrent,y:u32,work:&mut usize,b:Budget)
+        ->Result<[Option<u64>;6],&'static str>{
+        Self::support_on(&credit.fit,r,y,work,b)
+    }
+    fn support_on(memory:&Memory,r:Recurrent,y:u32,work:&mut usize,b:Budget)
+        ->Result<[Option<u64>;6],&'static str>{
         let keys=r.addresses();let mut out=[None;6];
         for (i,k) in keys.iter().enumerate(){
             charge(work,1,b)?;
-            out[i]=self.memory.get(k).and_then(|c|c.get(&y)).copied();
+            out[i]=memory.get(k).and_then(|c|c.get(&y)).copied();
         }
         Ok(out)
     }
