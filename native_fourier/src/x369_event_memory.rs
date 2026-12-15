@@ -406,6 +406,23 @@ impl EventCredit{
         stream_local_model(&local,&delta,prior,b,&mut device)?;
         Ok((device.json(delta.vocab)?,local.audit))
     }
+    // Host-only preview seals the packet and predicted next native state.
+    // It is not device evidence. The actual receiver still replays every
+    // GPU row and must produce byte-identical model/credit before advancing.
+    pub fn preview_streamed(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,new:&Path,new_id:&str)
+        ->Result<(String,EventModel,StreamCreditAudit),&'static str>{
+        let local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        let mut device=DiscoveryCredit::record();
+        let model=stream_local_model(&local,&delta,prior,b,&mut device)?;
+        let packet=device.json(delta.vocab)?;
+        let input=open_credit(old,old_id)?;
+        let output=std::fs::OpenOptions::new().write(true).create_new(true).open(new).map_err(|_|"new preview credit")?;
+        let mut writer=BufWriter::new(output);
+        merge_credit(input,&delta,new_id,&mut writer)?;
+        writer.flush().map_err(|_|"preview credit flush")?;
+        writer.get_ref().sync_all().map_err(|_|"preview credit sync")?;
+        Ok((packet,model,local.audit))
+    }
     pub fn learn_device_streamed(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,raw:&[u8],new:&Path,new_id:&str)
         ->Result<(EventModel,StreamCreditAudit),&'static str>{
         if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS+1{return Err("stream device table extent");}

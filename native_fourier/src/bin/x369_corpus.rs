@@ -1209,6 +1209,29 @@ fn run()->R<()>{
             }
             println!("{}",report);Ok(())
         },
+        // Read-only planning for a bounded chained device transaction.
+        // Preview artifacts are NOT accepted device checkpoints.
+        Some("history-local-discovery-preview") if args.len()==12=>{
+            use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
+            let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
+                let mut raw=Vec::new();fs::File::open(p)?.take(cap as u64+1).read_to_end(&mut raw)?;
+                if raw.len()>cap{return fail("stream preview bytes");}Ok(raw)
+            };
+            let old_id=&args[5];let id=&args[6];let path=Path::new(&args[8]);
+            let b=budget(&args[9..12])?;
+            if !identity(id){return fail("stream preview identity");}
+            let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
+            let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
+            let dev=parse(&bytes(&args[4],64<<20)?)?;
+            let (packet,m,_)=EventCredit::preview_streamed(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id)?;
+            let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
+            let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("stream preview reopen parity");}
+            for (p,data) in [(Path::new(&args[7]),packet.as_bytes()),(path,raw.as_bytes())]{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+                f.write_all(data)?;f.sync_all()?;
+            }
+            println!("{}",report);Ok(())
+        },
         // Local device continuation: exact prior inference/shadow
         // checkpoint and prior counted evidence are both required.
         Some("history-local-discovery-plan"|"history-local-discovery-commit") if
