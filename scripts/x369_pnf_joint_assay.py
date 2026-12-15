@@ -51,7 +51,7 @@ def main():
         require(sha(rp)==a.pnf_rank_receipt_sha256,"SLR rank receipt digest")
         rank_receipt=read(rp)
         require(rank_receipt["schema"]=="x369.slr-pnf-rank.v1" and
-                rank_receipt["slr_pin"]=="807d4f62bde9eeff36108a1491dd886a2e746db9" and
+                rank_receipt["slr_pin"]=="6e88fc4ccd07044d6d3310b8e13b6cdcc1008bff" and
                 rank_receipt["training_identity"]==identity and rank_receipt["train_sha256"]==sha(train) and
                 rank_receipt["vocab"]==manifest["vocab"] and rank_receipt["semantic_authority"] is False and
                 rank_receipt["fit_transitions"]==rank_receipt["represented_transitions"]+rank_receipt["unresolved_transitions"],
