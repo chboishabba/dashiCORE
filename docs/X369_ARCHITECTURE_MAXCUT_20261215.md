@@ -28,7 +28,7 @@ audit of all other branches. Existing owner names alone are not acceptance.
 | NTM/DNC, memory network, kNN-LM | Core EventCredit, ContextCredit, EventState bank, x369_constituent.rs addresses; Agda MemoryFibre, MemoryCommandSeparationExact | Addressed target memory/slot reads added; learned writes, nearest-neighbor metric and external memory budget open |
 | Slot/object binding, capsules | EventState banks; Leech x369_binary_hyperfabric.py, x369_fibre_tree.py; Agda DepthWheelMemoryHyperfabric | Fixed slot and cross-slot hyperedges added; learned object binding and capsule routing-by-agreement open |
 | Graph/GNN, hypergraph, sets | Leech x369_connectome_recurrent.py and x369_binary_hyperfabric.py; Core x369_junction_learning.rs and x369_constituent.rs Fabric/Attachment/consumer_mask | Original-target bipartite message passing and higher-arity cells added; actual arbitrary graph/learned incidence and constituent lowering open |
-| MoE, MoD, ACT, early exit | Leech history_orbit_moe.py, x369_fixed_recurrent_executor.py; Core TaskModel route_decision, AdaptiveBank, BlockSection | Signed conditional routing and bounded output-stability exit added; actual adaptive compute on selected routes, per-token depth and learned halting cost open |
+| MoE, MoD, ACT, early exit | Leech history_orbit_moe.py, x369_fixed_recurrent_executor.py; Core TaskModel route_decision, AdaptiveBank, BlockSection | Signed conditional routing and bounded output-stability exit added; dependency-pruned selected-route execution added; learned per-token depth/halting cost open |
 | Neural ODE, DEQ, fixed-point, diffusion/denoising | Core x369_block_section.rs ranked completion/refine; Agda LatentAttractorDenoising, ContinuousOscillatorMemoryRefinementExact; Leech connectome recurrence | Bounded anchored message refinement added; fixed-point certificate, continuous solver, learned denoising/noise schedule and nonautoregressive transport open |
 | Multimodal pooling/cross-attention | Core audio_context.rs resolve/rank_sequence; Leech x369_embodied_lila.py (path donor, not audited here); Agda MultimodalPhaseFutureEquivalenceExact | Actual aligned paired source, modality-labelled distribution ports and measured cross-modal transfer open |
 | Latent/state, emission, intervention/control | Core EventModel, ContextResidual, RolloutPolicy; Agda AttentionValueActuationSeparationExact, X369InputIndexedFutureConsumerExact, X369JointIndexedConsumerClosureExact | Native shared architecture receiver + free-running assay added; joint rollout/architecture composition, resident causal transport open |
@@ -67,8 +67,8 @@ B — signed train-only selection, checkpoint, generation and reference
 report: source implemented. Assay uses old context checkpoint, reports
 incremental gain/loss, recurrence and unique-token controls, refit route
 counts and iteration activity. No development-based route selection.
-C — independent per-node contribution: open, require paired gain/loss by
-node (frequency is not causal benefit), ablations and new-source transfer.
+C — independent per-node contribution: paired gain/loss by selected node now
+reported; controlled ablations and new-source transfer remain open.
 D — exact fitted continuous F/T, donor-specific consumer squares and
 compression residuals: open. Reuse the existing Agda future theorem and
 counterexamples instead of claiming named-architecture equivalence.
@@ -103,3 +103,5 @@ Mamba, arXiv:2312.00752: external architecture comparators, not equivalences.
 Agda MultiResolutionAttentionFutureSufficiencyExact retains its existing
 DeepSeek-V4 source boundary; LatentAttractorDenoising retains its
 CognitiveResearchSources attribution. No new DOI claimed for those modules.
+
+Formal companion: [X369DistributionArchitectureFederationExact.agda](https://github.com/chboishabba/dashi_agda/blob/9a56852626192c48c776b10fb5265c73a04c39c5/DASHI/Cognition/PNF/X369DistributionArchitectureFederationExact.agda), reuses inputIndexedTraceDescent. A gate, both readouts, and next state must descend together. A finite pooled-code collision refutes future sufficiency when addressed memory distinguishes it. Agda kernel execution open.

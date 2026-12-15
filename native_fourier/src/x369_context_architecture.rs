@@ -88,17 +88,73 @@ fn leaf<'a>(m:&'a Model,h:History)->Option<&'a Counts>{
     r.bins.get(&r.feature.value(h,&m.pack))
 }
 struct Proposal{key:GateKey,ids:[u32;N],rounds:usize,stable:bool}
-fn propose(memory:&Memory,contexts:&Tables,geometry:&Model,r:Recurrent,base:u32,
+fn propose(memory:&Memory,contexts:&Tables,geometry:&Model,r:Recurrent,base:u32,wanted:Option<usize>,
     work:&mut usize,b:Budget)->Result<Proposal,&'static str>{
     let keys=r.addresses();
+    let h=r.state.event.h;
+    let (_,d,n)=geometry.suffix_evidence(h);
+    let key=[d as u8,support_bucket(n),support_bucket(mass(memory.get(&keys[0]))),
+        support_bucket(mass(memory.get(&keys[2])))];
+    let mut ids=[base;N];
+    let all=wanted.is_none();
+    if let Some(i)=wanted.filter(|&i|i<3){
+        // One exact selected address; no graph or context materialization.
+        if let Some(c)=memory.get(&keys[i]){ids[i]=top(&normalized(c,work,b)?,base);}
+        return Ok(Proposal{key,ids,rounds:0,stable:false});
+    }
+    let needs_geometry=all||matches!(wanted,Some(4|7));
+    let mut geometry_mix=Distribution::new();
+    if needs_geometry{
+        geometry_mix=geometry_distribution(contexts,geometry,r,work,b)?;
+        ids[4]=top(&geometry_mix,base);
+        if wanted==Some(4){return Ok(Proposal{key,ids,rounds:0,stable:false});}
+    }
     let mut nodes=Vec::with_capacity(6);
     for k in keys{
         nodes.push(match memory.get(&k){Some(c)=>normalized(c,work,b)?,None=>Distribution::new()});
     }
-    let h=r.state.event.h;
-    let (suffix,d,n)=geometry.suffix_evidence(h);
-    let _=suffix;
-    let geom=match leaf(geometry,h){Some(c)=>normalized(c,work,b)?,None=>Distribution::new()};
+    for i in 0..3{ids[i]=top(&nodes[i],base);}
+    let mut attention=Distribution::new();
+    for (i,src) in nodes.iter().enumerate(){add_message(&mut attention,src,[4,3,5,2,4,1][i],work,b)?;}
+    ids[3]=top(&attention,base);
+    if wanted==Some(3){return Ok(Proposal{key,ids,rounds:0,stable:false});}
+    let mut graph=attention;
+    let mut degree=BTreeMap::<u32,u64>::new();
+    for src in &nodes{charge(work,src.len(),b)?;for &y in src.keys(){*degree.entry(y).or_default()+=1;}}
+    charge(work,graph.len()+1,b)?;
+    for (&y,v) in &mut graph{*v*=degree.get(&y).copied().unwrap_or(1);}
+    ids[5]=top(&graph,base);
+    if wanted==Some(5){return Ok(Proposal{key,ids,rounds:0,stable:false});}
+    let mut rounds=0;let mut stable_count=0;
+    if all||wanted==Some(6){
+        let mut last=ids[5];
+        for _ in 0..MAX_ROUNDS{
+            let mut next=graph.clone();charge(work,graph.len(),b)?;
+            for src in &nodes{
+                let weight=if src.contains_key(&last){2}else{1};
+                add_message(&mut next,src,weight,work,b)?;
+            }
+            let y=top(&next,base);rounds+=1;
+            if y==last{stable_count+=1;}else{stable_count=0;}
+            last=y;
+            if stable_count>=2{break;}
+        }
+        ids[6]=last;
+    }
+    if all||wanted==Some(7){
+        let graph_mass=graph.values().sum::<u64>();
+        if graph_mass>0{
+            charge(work,graph.len()+1,b)?;
+            let norm=graph.iter().map(|(&y,&v)|(y,v*SCALE/graph_mass)).collect();
+            add_message(&mut geometry_mix,&norm,4,work,b)?;
+        }
+        ids[7]=top(&geometry_mix,base);
+    }
+    Ok(Proposal{key,ids,rounds,stable:stable_count>=2})
+}
+fn geometry_distribution(contexts:&Tables,geometry:&Model,r:Recurrent,work:&mut usize,b:Budget)
+    ->Result<Distribution,&'static str>{
+    let geom=match leaf(geometry,r.state.event.h){Some(c)=>normalized(c,work,b)?,None=>Distribution::new()};
     let mut local=Distribution::new();
     let available=r.state.depth();
     for depth in DEPTHS.into_iter().filter(|&i|i<=available){
@@ -106,48 +162,8 @@ fn propose(memory:&Memory,contexts:&Tables,geometry:&Model,r:Recurrent,base:u32,
             add_message(&mut local,&normalized(c,work,b)?,depth as u64,work,b)?;
         }
     }
-    // Query-dependent integer attention: addressed higher-arity cells
-    // have a higher specificity weight. Stored counts remain unchanged.
-    let mut attention=Distribution::new();
-    for (i,src) in nodes.iter().enumerate(){add_message(&mut attention,src,[4,3,5,2,4,1][i],work,b)?;}
-    let mut geometry_mix=local.clone();add_message(&mut geometry_mix,&geom,4,work,b)?;
-    // A bipartite graph joins actual active source nodes to original
-    // target IDs. One message round rewards agreement of distinct
-    // addressed sources; absence is not negative evidence.
-    let mut graph=attention.clone();
-    let mut degree=BTreeMap::<u32,u64>::new();
-    for src in &nodes{for &y in src.keys(){*degree.entry(y).or_default()+=1;}}
-    charge(work,graph.len()+1,b)?;
-    for (&y,v) in &mut graph{*v*=degree.get(&y).copied().unwrap_or(1);}
-    // Bounded anchored iterative refinement on this same bipartite
-    // graph. Stop when the selected target is stable for two rounds.
-    // This certifies output stability only, not a DEQ fixed point.
-    let mut iterate=graph.clone();let mut last=top(&iterate,base);let mut stable_count=0;let mut rounds=0;
-    for _ in 0..MAX_ROUNDS{
-        let mut next=graph.clone();
-        for src in &nodes{
-            let weight=if src.contains_key(&last){2}else{1};
-            add_message(&mut next,src,weight,work,b)?;
-        }
-        let y=top(&next,base);rounds+=1;
-        if y==last{stable_count+=1;}else{stable_count=0;}
-        iterate=next;last=y;
-        if stable_count>=2{break;}
-    }
-    let mut combined=geometry_mix.clone();
-    // Normalize graph evidence before combining: do not let node
-    // fanout implicitly set a vocabulary-dependent attention scale.
-    let graph_mass=graph.values().sum::<u64>();
-    if graph_mass>0{
-        charge(work,graph.len()+1,b)?;
-        let norm=graph.iter().map(|(&y,&v)|(y,v*SCALE/graph_mass)).collect();
-        add_message(&mut combined,&norm,4,work,b)?;
-    }
-    Ok(Proposal{key:[d as u8,support_bucket(n),support_bucket(mass(memory.get(&keys[0]))),
-        support_bucket(mass(memory.get(&keys[2])))],
-        ids:[top(&nodes[0],base),top(&nodes[1],base),top(&nodes[2],base),top(&attention,base),
-            top(&geometry_mix,base),top(&graph,base),top(&iterate,base),top(&combined,base)],
-        rounds,stable:stable_count>=2})
+    add_message(&mut local,&geom,4,work,b)?;
+    Ok(local)
 }
 fn best(s:&[Signed;N])->Option<usize>{
     s.iter().enumerate().filter(|(_,x)|x.admits()).max_by_key(|(i,x)|(x.gain-x.loss,std::cmp::Reverse(*i))).map(|(i,_)|i)
@@ -167,7 +183,7 @@ impl ArchitectureResidual{
         scan(train,|g,r,y|{
             if role(g)!=0{return Ok(());}
             let a=shadow.suffix(r.state.event.h);
-            let p=propose(&memory,&credit.fit,shadow,r,a,&mut work,b)?;
+            let p=propose(&memory,&credit.fit,shadow,r,a,None,&mut work,b)?;
             let scores=discovery.entry(p.key).or_default();
             for i in 0..N{scores[i].add(a,p.ids[i],y);}
             Ok(())
@@ -177,7 +193,7 @@ impl ArchitectureResidual{
         scan(train,|g,r,y|{
             if role(g)!=1{return Ok(());}
             let a=shadow.suffix(r.state.event.h);
-            let p=propose(&memory,&credit.fit,shadow,r,a,&mut work,b)?;
+            let p=propose(&memory,&credit.fit,shadow,r,a,None,&mut work,b)?;
             if let Some(&i)=proposed.get(&p.key){confirm.entry(p.key).or_default().entry(g).or_default().add(a,p.ids[i],y);}
             Ok(())
         })?;
@@ -198,7 +214,7 @@ impl ArchitectureResidual{
         let key=[d as u8,support_bucket(n),support_bucket(mass(self.memory.get(&keys[0]))),
             support_bucket(mass(self.memory.get(&keys[2])))];
         let Some(&i)=self.routes.get(&key)else{return Ok((prior,prior,None,0,false));};
-        let p=propose(&self.memory,&context.counts,&base.model,r,prior,work,b)?;
+        let p=propose(&self.memory,&context.counts,&base.model,r,prior,Some(i as usize),work,b)?;
         if p.key!=key{return Err("architecture route mismatch");}
         let y=p.ids[i as usize];Ok((prior,y,(y!=prior).then_some(i as usize),p.rounds,p.stable))
     }
@@ -212,14 +228,19 @@ impl ArchitectureResidual{
     }
     pub fn report(&self,base:&EventModel,context:&ContextResidual,dev:&Source,b:Budget)->Result<String,&'static str>{
         if dev.vocab!=self.vocab{return Err("architecture dev vocabulary");}
-        let mut work=0;let mut original=0u64;let mut exact=0u64;let mut credit=Signed::default();let mut methods=[0u64;N];
+        let mut work=0;let mut original=0u64;let mut exact=0u64;let mut credit=Signed::default();let mut methods=[0u64;N];let mut per_method=[Signed::default();N];
         let mut rounds=0usize;let mut stable=0usize;
         let tokens=scan(dev,|_,r,y|{
             let (a,z,m,k,s)=self.read(base,context,r,&mut work,b)?;
             original+=(a==y) as u64;exact+=(z==y) as u64;credit.add(a,z,y);
-            if let Some(i)=m{methods[i]+=1;}rounds+=k;stable+=s as usize;Ok(())
+            if let Some(i)=m{methods[i]+=1;per_method[i].add(a,z,y);}rounds+=k;stable+=s as usize;Ok(())
         })?;
-        if exact+credit.loss!=original+credit.gain{return Err("architecture signed identity");}
+        if exact+credit.loss!=original+credit.gain||
+            per_method.iter().map(|v|v.gain).sum::<u64>()!=credit.gain||
+            per_method.iter().map(|v|v.loss).sum::<u64>()!=credit.loss||
+            per_method.iter().map(|v|v.disagreements).sum::<u64>()!=credit.disagreements{
+            return Err("architecture signed identity");
+        }
         let mut repeats=[0usize;2];let mut unique=[0usize;2];let mut samples=Vec::new();
         for (_,row) in dev.rows.iter().take(64){
             let prompt=&row[..row.len().saturating_sub(1).min(4)];let mut outputs=[Vec::new(),Vec::new()];
@@ -234,8 +255,8 @@ impl ArchitectureResidual{
             }
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"context\":{:?},\"tokens\":{:?}}}",prompt,outputs[0],outputs[1]));}
         }
-        Ok(format!("{{\"schema\":\"x369.architecture-residual.v1\",\"tokens\":{tokens},\"context_exact\":{original},\"exact\":{exact},\"gain\":{},\"loss\":{},\"disagreements\":{},\"methods\":{:?},\"interventions\":{:?},\"addresses\":{},\"cells\":{},\"training_mass\":{},\"proposed\":{},\"confirmed\":{},\"confirmation_gain\":{},\"confirmation_loss\":{},\"refinement_rounds\":{rounds},\"stable_outputs\":{stable},\"context_repeated_8gram_prompts\":{},\"repeated_8gram_prompts\":{},\"context_unique_token_sum\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
-            credit.gain,credit.loss,credit.disagreements,NAMES,methods,self.memory.len(),self.cells,self.mass,self.proposed,self.routes.len(),self.gain,self.loss,repeats[0],repeats[1],unique[0],unique[1],samples.join(",")))
+        Ok(format!("{{\"schema\":\"x369.architecture-residual.v1\",\"tokens\":{tokens},\"context_exact\":{original},\"exact\":{exact},\"gain\":{},\"loss\":{},\"disagreements\":{},\"methods\":{:?},\"interventions\":{:?},\"method_gain\":{:?},\"method_loss\":{:?},\"addresses\":{},\"cells\":{},\"training_mass\":{},\"proposed\":{},\"confirmed\":{},\"confirmation_gain\":{},\"confirmation_loss\":{},\"refinement_rounds\":{rounds},\"stable_outputs\":{stable},\"context_repeated_8gram_prompts\":{},\"repeated_8gram_prompts\":{},\"context_unique_token_sum\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+            credit.gain,credit.loss,credit.disagreements,NAMES,methods,per_method.map(|v|v.gain),per_method.map(|v|v.loss),self.memory.len(),self.cells,self.mass,self.proposed,self.routes.len(),self.gain,self.loss,repeats[0],repeats[1],unique[0],unique[1],samples.join(",")))
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
         if !snapshot_identity(id){return Err("architecture identity");}
