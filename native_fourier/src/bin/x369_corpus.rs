@@ -481,6 +481,34 @@ fn batch_merge_range(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
         start,end,h.windows,h.transitions,n);
     Ok(())
 }
+// Read back the *device-owned* cumulative bank. Independently verify
+// every class difference against the original source range; do not
+// publish a host-computed replacement table. Terminal prefix replay
+// and checkpoint digest remain independent acceptance boundaries.
+fn batch_verify_resident_future(c:&ParallelCorpus,start:usize,end:usize,previous:&str,
+                               current:&Path)->R<()>{
+    let h=batch_range(c,start,end)?;
+    let n=h.digits*FUTURE_CLASSES;
+    let next=read_credit_table(current,n)?;
+    let prior=if start==0{
+        if previous!="-"{return fail("empty resident prefix has no predecessor");}
+        vec![0;n]
+    }else{
+        if previous=="-"{return fail("resident predecessor required");}
+        read_credit_table(Path::new(previous),n)?
+    };
+    if end>1_000_000{return fail("resident cumulative window bound");}
+    for (&old,&new) in prior.iter().zip(&next){
+        if old>3*start as u32||new>3*end as u32||new<old{
+            return fail("resident cumulative loss bound");
+        }
+    }
+    let delta=next.iter().zip(&prior).map(|(&new,&old)|new-old).collect::<Vec<_>>();
+    h.verify_future(&delta)?;
+    println!("{{\"start\":{},\"end\":{},\"new_windows\":{},\"new_transitions\":{},\"verified_gpu_rows\":{},\"device_cumulative_parity\":true,\"terminal_prefix_parity_pending\":true}}",
+        start,end,h.windows,h.transitions,n);
+    Ok(())
+}
 fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:Budget,future:bool)->R<()>{
     let start=std::time::Instant::now();
     let h=batch_prefix(c,windows)?;
@@ -705,6 +733,10 @@ fn run()->R<()>{
             let c=parallel_corpus(Path::new(&args[1]))?;
             let h=batch_range(&c,args[2].parse()?,args[3].parse()?)?;
             println!("{}",if args[0]=="parallel-future-credit-range-plan"{h.future_json()}else{h.json()});Ok(())
+        },
+        Some("parallel-future-credit-verify-resident-range") if args.len()==6=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            batch_verify_resident_future(&c,args[2].parse()?,args[3].parse()?,&args[4],Path::new(&args[5]))
         },
         Some("parallel-credit-merge-range"|"parallel-future-credit-merge-range") if args.len()==7=>{
             let c=parallel_corpus(Path::new(&args[1]))?;
