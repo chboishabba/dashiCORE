@@ -18,6 +18,11 @@ impl State{
     fn advance(&mut self,x:u32){self.long.rotate_right(1);self.long[0]=x;self.event.advance(x);}
     fn key(&self,d:usize)->Context{let mut k=self.long;k[d..].fill(MISSING);k}
     fn depth(&self)->usize{self.long.iter().take_while(|&&x|x!=MISSING).count()}
+    // Held route acquisition only consumes suffix/geometry in the fit
+    // shadow. The evicted banks are not consulted in this receiver.
+    fn held(long:Context)->Self{
+        Self{long,event:EventState{h:History(std::array::from_fn(|i|long[i])),bank:[MISSING;BANKS]}}
+    }
 }
 fn visit(s:&Source,role_filter:Option<usize>,mut f:impl FnMut(u32,State,u32)->Result<(),&'static str>)->Result<(),&'static str>{
     if !(2..=65536).contains(&s.vocab)||s.rows.is_empty(){return Err("context source");}
@@ -29,13 +34,13 @@ fn visit(s:&Source,role_filter:Option<usize>,mut f:impl FnMut(u32,State,u32)->Re
     }
     Ok(())
 }
-fn insert(t:&mut Tables,state:State,y:u32,cells:&mut usize,b:Budget)->Result<(),&'static str>{
+fn insert(t:&mut Tables,state:State,y:u32,n:u64,cells:&mut usize,b:Budget)->Result<(),&'static str>{
     let depth_available=state.depth();
     for d in DEPTHS.into_iter().filter(|&d|d<=depth_available){
         let c=t.entry(state.key(d)).or_default();
         if !c.contains_key(&y){*cells=cells.checked_add(1).ok_or("context cells overflow")?;}
         if *cells>b.cells{return Err("context distinct target cells budget");}
-        add_weight(c,y,1);
+        add_weight(c,y,n);
     }
     Ok(())
 }
@@ -110,36 +115,76 @@ pub struct ContextResidual{
     vocab:u32,counts:Tables,routes:BTreeMap<Route,u8>,mass:usize,cells:usize,
     proposed:usize,confirm_gain:u64,confirm_loss:u64,
 }
-impl ContextResidual{
-    pub fn learn(base:&EventModel,s:&Source,b:Budget)->Result<Self,&'static str>{
-        let shadow=base.event_shadow.as_ref().ok_or("context needs confirmed weld shadow")?;
-        if base.fusion.is_none()||s.vocab as usize!=base.model.pack.len(){return Err("context base weld identity");}
-        let mass=s.rows.iter().try_fold(0usize,|n,(_,r)|n.checked_add(r.len().saturating_sub(1))).ok_or("context source mass")?;
-        if mass==0||mass>2_000_000||b.scope<L{return Err("context source scope");}
-        let roles:[usize;3]=std::array::from_fn(|k|s.rows.iter().filter(|(g,_)|role(*g)==k).map(|(g,_)|*g).collect::<BTreeSet<_>>().len());
-        if roles.iter().any(|&n|n<2){return Err("context needs three independent source roles");}
-        let mut counts=Tables::new();let mut cells=0;
-        visit(s,Some(2),|_,state,y|insert(&mut counts,state,y,&mut cells,b))?;
-        let mut discovery=BTreeMap::<Route,[Signed;METHODS]>::new();
-        let mut work=mass.checked_mul(DEPTHS.len()).ok_or("context acquisition work")?;
-        if work>b.work{return Err("context acquisition work budget");}
-        visit(s,Some(0),|_,state,y|{
-            let (a,d,n)=shadow.suffix_evidence(state.event.h);
-            let c=candidates(&counts,Some(shadow),state,a,d,n,&mut work,b.work)?;
-            let scores=discovery.entry(c.key).or_default();
-            for i in 0..METHODS{scores[i].add(a,c.ids[i],y);}
+/// Retained original learning evidence: additive fit-role target counts
+/// and weighted discovery/confirmation contexts. No old fit rows need
+/// be replayed after a disjoint-source extension. Route reacquisition
+/// intentionally re-evaluates retained held contexts against the new shadow.
+pub struct ContextCredit{
+    vocab:u32,fit:Tables,fit_cells:usize,fit_mass:usize,mass:usize,
+    groups:BTreeSet<u32>,held:BTreeMap<(u32,Context,u32),u64>,
+}
+impl ContextCredit{
+    pub fn from_source(s:&Source,b:Budget)->Result<Self,&'static str>{
+        if b.scope<L{return Err("context credit scope");}
+        let mut z=Self{vocab:s.vocab,fit:Tables::new(),fit_cells:0,fit_mass:0,mass:0,
+            groups:BTreeSet::new(),held:BTreeMap::new()};
+        visit(s,None,|g,state,y|{
+            z.mass=z.mass.checked_add(1).filter(|&n|n<=2_000_000).ok_or("context credit mass")?;
+            z.groups.insert(g);
+            if role(g)==2{
+                z.fit_mass+=1;insert(&mut z.fit,state,y,1,&mut z.fit_cells,b)?;
+            }else{*z.held.entry((g,state.long,y)).or_default()+=1;}
+            if z.fit_cells+z.held.len()>b.cells{return Err("context retained credit cells");}
             Ok(())
         })?;
+        Ok(z)
+    }
+    pub fn merged(mut self,delta:Self,b:Budget)->Result<Self,&'static str>{
+        if self.vocab!=delta.vocab||delta.groups.iter().any(|g|self.groups.contains(g)){
+            return Err("context credit source overlap");
+        }
+        self.mass=self.mass.checked_add(delta.mass).filter(|&n|n<=2_000_000).ok_or("context credit extension mass")?;
+        self.fit_mass+=delta.fit_mass;
+        for (key,c) in delta.fit{
+            let out=self.fit.entry(key).or_default();
+            for (y,n) in c{
+                if !out.contains_key(&y){self.fit_cells+=1;}
+                add_weight(out,y,n);
+            }
+        }
+        self.held.extend(delta.held);self.groups.extend(delta.groups);
+        if self.fit_cells+self.held.len()>b.cells{return Err("context extension cells");}
+        Ok(self)
+    }
+    pub fn learn(&self,base:&EventModel,b:Budget)->Result<ContextResidual,&'static str>{
+        let shadow=base.event_shadow.as_ref().ok_or("context needs confirmed weld shadow")?;
+        if base.fusion.is_none()||self.vocab as usize!=base.model.pack.len()||b.scope<L{
+            return Err("context base weld identity");
+        }
+        let roles:[usize;3]=std::array::from_fn(|k|self.groups.iter().filter(|&&g|role(g)==k).count());
+        if roles.iter().any(|&n|n<2)||base.confirmed.as_ref().map(|a|a.asset_counts)!=Some(roles){
+            return Err("context needs matching original training roles");
+        }
+        let mut discovery=BTreeMap::<Route,[Signed;METHODS]>::new();
+        let mut work=self.mass.checked_mul(DEPTHS.len()).ok_or("context acquisition work")?;
+        if work>b.work{return Err("context acquisition work budget");}
+        for (&(g,long,y),&weight) in &self.held{
+            if role(g)!=0{continue;}
+            let state=State::held(long);let (a,d,n)=shadow.suffix_evidence(state.event.h);
+            let c=candidates(&self.fit,Some(shadow),state,a,d,n,&mut work,b.work)?;
+            let scores=discovery.entry(c.key).or_default();
+            for i in 0..METHODS{scores[i].add_weight(a,c.ids[i],y,weight);}
+        }
         let proposals=discovery.iter().filter_map(|(&k,s)|choose_route(s).map(|i|(k,i))).collect::<BTreeMap<_,_>>();
         let mut confirmation=BTreeMap::<Route,BTreeMap<u32,Signed>>::new();
-        visit(s,Some(1),|g,state,y|{
-            let (a,d,n)=shadow.suffix_evidence(state.event.h);
-            let c=candidates(&counts,Some(shadow),state,a,d,n,&mut work,b.work)?;
+        for (&(g,long,y),&weight) in &self.held{
+            if role(g)!=1{continue;}
+            let state=State::held(long);let (a,d,n)=shadow.suffix_evidence(state.event.h);
+            let c=candidates(&self.fit,Some(shadow),state,a,d,n,&mut work,b.work)?;
             if let Some(&i)=proposals.get(&c.key){
-                confirmation.entry(c.key).or_default().entry(g).or_default().add(a,c.ids[i],y);
+                confirmation.entry(c.key).or_default().entry(g).or_default().add_weight(a,c.ids[i],y,weight);
             }
-            Ok(())
-        })?;
+        }
         let mut routes=BTreeMap::new();let mut confirm_gain=0;let mut confirm_loss=0;
         for (key,groups) in confirmation{
             let (ok,credit)=confirm_leaf(&groups);
@@ -148,10 +193,84 @@ impl ContextResidual{
                 confirm_gain+=credit.gain;confirm_loss+=credit.loss;
             }
         }
-        // Refit the count carrier on all original training roles only
-        // AFTER the route is frozen. No development evidence is used.
-        for k in [0,1]{visit(s,Some(k),|_,state,y|insert(&mut counts,state,y,&mut cells,b))?;}
-        Ok(Self{vocab:s.vocab,counts,routes,mass,cells,proposed:proposals.len(),confirm_gain,confirm_loss})
+        // No fit-row replay: add the counted held observations only,
+        // after the route has been frozen.
+        let mut counts=self.fit.clone();let mut cells=self.fit_cells;
+        for (&(_,long,y),&weight) in &self.held{
+            insert(&mut counts,State::held(long),y,weight,&mut cells,b)?;
+        }
+        Ok(ContextResidual{vocab:self.vocab,counts,routes,mass:self.mass,cells,
+            proposed:proposals.len(),confirm_gain,confirm_loss})
+    }
+    pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
+        let fit=encode_model(id,self.vocab,&self.fit,&BTreeMap::new(),self.fit_mass,self.fit_cells,0,0,0)?;
+        let mut out=format!("X369CONTEXTCREDIT1 {id} {} {} {} {} {}\n",self.vocab,self.mass,self.groups.len(),self.held.len(),fit.len()).into_bytes();
+        out.extend(fit);
+        for &g in &self.groups{out.extend(g.to_le_bytes());}
+        for (&(g,long,y),&n) in &self.held{
+            let d=long.iter().take_while(|&&x|x!=MISSING).count();
+            out.extend(g.to_le_bytes());out.push(d as u8);
+            for &x in &long[..d]{out.extend((x as u16).to_le_bytes());}
+            out.extend((y as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());
+        }
+        Ok(out)
+    }
+    pub fn restore(raw:&[u8],id:&str,b:Budget)->Result<Self,&'static str>{
+        let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<256).ok_or("context credit header")?;
+        let mut it=std::str::from_utf8(&raw[..nl]).map_err(|_|"context credit header")?.split_whitespace();
+        if !snapshot_identity(id)||it.next()!=Some("X369CONTEXTCREDIT1")||it.next()!=Some(id){
+            return Err("context credit identity");
+        }
+        let vocab:u32=number(&mut it)?;let mass:usize=number(&mut it)?;let ng:usize=number(&mut it)?;
+        let nh:usize=number(&mut it)?;let bytes:usize=number(&mut it)?;
+        let mut body=&raw[nl+1..];
+        if it.next().is_some()||mass==0||mass>2_000_000||ng==0||ng>mass||nh>mass||bytes>body.len(){
+            return Err("context credit extent");
+        }
+        let fit=ContextResidual::restore(&body[..bytes],id,b)?;body=&body[bytes..];
+        if fit.vocab!=vocab||!fit.routes.is_empty()||fit.proposed!=0||fit.confirm_gain!=0||fit.confirm_loss!=0||
+            fit.cells+nh>b.cells||fit.mass>mass{return Err("context credit fit carrier");}
+        let mut groups=BTreeSet::new();
+        for _ in 0..ng{
+            let g=u32::from_le_bytes(take(&mut body)?);
+            if !groups.insert(g){return Err("context duplicate group");}
+        }
+        let mut held=BTreeMap::new();let mut total=fit.mass;
+        for _ in 0..nh{
+            let g=u32::from_le_bytes(take(&mut body)?);let d=take::<1>(&mut body)?[0] as usize;
+            if !groups.contains(&g)||role(g)==2||d==0||d>L{return Err("context credit held domain");}
+            let mut long=[MISSING;L];
+            for x in &mut long[..d]{*x=u16::from_le_bytes(take(&mut body)?) as u32;if *x>=vocab{return Err("context credit held token");}}
+            let y=u16::from_le_bytes(take(&mut body)?) as u32;let n=u32::from_le_bytes(take(&mut body)?) as usize;
+            if y>=vocab||n==0||held.insert((g,long,y),n as u64).is_some(){return Err("context credit held cell");}
+            total=total.checked_add(n).filter(|&x|x<=mass).ok_or("context credit held mass")?;
+        }
+        if total!=mass||!body.is_empty(){return Err("context credit coverage");}
+        Ok(Self{vocab,fit:fit.counts,fit_cells:fit.cells,fit_mass:fit.mass,mass,groups,held})
+    }
+}
+fn take<const N:usize>(body:&mut &[u8])->Result<[u8;N],&'static str>{
+    if body.len()<N{return Err("context checkpoint truncated");}
+    let (a,z)=body.split_at(N);*body=z;Ok(a.try_into().unwrap())
+}
+fn encode_model(id:&str,vocab:u32,counts:&Tables,routes:&BTreeMap<Route,u8>,mass:usize,cells:usize,
+    proposed:usize,confirm_gain:u64,confirm_loss:u64)->Result<Vec<u8>,&'static str>{
+    if !snapshot_identity(id){return Err("context checkpoint identity");}
+    let mut out=format!("X369CONTEXT1 {id} {} {} {} {} {} {} {}\n",vocab,counts.len(),routes.len(),mass,cells,proposed,confirm_gain).into_bytes();
+    out.extend(confirm_loss.to_le_bytes());
+    for (key,c) in counts{
+        let depth=key.iter().take_while(|&&x|x!=MISSING).count();
+        out.push(depth as u8);
+        for &x in &key[..depth]{out.extend((x as u16).to_le_bytes());}
+        out.extend((c.len() as u32).to_le_bytes());
+        for (&y,&n) in c{out.extend((y as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());}
+    }
+    for (key,&method) in routes{out.extend(key);out.push(method);}
+    Ok(out)
+}
+impl ContextResidual{
+    pub fn learn(base:&EventModel,s:&Source,b:Budget)->Result<Self,&'static str>{
+        ContextCredit::from_source(s,b)?.learn(base,b)
     }
     fn read(&self,base:&EventModel,state:State,work:&mut usize,b:Budget)->Result<(u32,u32,Option<usize>),&'static str>{
         let original=base.reference(state.event);
@@ -204,24 +323,9 @@ impl ContextResidual{
     // route identities survive reopen; original base checkpoint remains
     // a separate required source-bound owner.
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
-        if !snapshot_identity(id){return Err("context checkpoint identity");}
-        let mut out=format!("X369CONTEXT1 {id} {} {} {} {} {} {} {}\n",self.vocab,self.counts.len(),self.routes.len(),self.mass,self.cells,self.proposed,self.confirm_gain).into_bytes();
-        out.extend(self.confirm_loss.to_le_bytes());
-        for (key,counts) in &self.counts{
-            let depth=key.iter().take_while(|&&x|x!=MISSING).count();
-            out.push(depth as u8);
-            for &x in &key[..depth]{out.extend((x as u16).to_le_bytes());}
-            out.extend((counts.len() as u32).to_le_bytes());
-            for (&y,&n) in counts{out.extend((y as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());}
-        }
-        for (key,&method) in &self.routes{out.extend(key);out.push(method);}
-        Ok(out)
+        encode_model(id,self.vocab,&self.counts,&self.routes,self.mass,self.cells,self.proposed,self.confirm_gain,self.confirm_loss)
     }
     pub fn restore(raw:&[u8],id:&str,b:Budget)->Result<Self,&'static str>{
-        fn take<const N:usize>(body:&mut &[u8])->Result<[u8;N],&'static str>{
-            if body.len()<N{return Err("context checkpoint truncated");}
-            let (a,z)=body.split_at(N);*body=z;Ok(a.try_into().unwrap())
-        }
         let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<256).ok_or("context header")?;
         let mut it=std::str::from_utf8(&raw[..nl]).map_err(|_|"context header")?.split_whitespace();
         if !snapshot_identity(id)||it.next()!=Some("X369CONTEXT1")||it.next()!=Some(id){return Err("context checkpoint identity");}
@@ -269,8 +373,8 @@ mod tests{
         let b=Budget{cells:10000,work:100000,scope:16};
         let mut t=Tables::new();let mut cells=0;let mut s=State::empty();
         for x in 0..16{s.advance(x%3);}
-        for _ in 0..5{insert(&mut t,s,2,&mut cells,b).unwrap();}
-        insert(&mut t,s,1,&mut cells,b).unwrap();
+        for _ in 0..5{insert(&mut t,s,2,1,&mut cells,b).unwrap();}
+        insert(&mut t,s,1,1,&mut cells,b).unwrap();
         let mut w=0;let c=candidates(&t,None,s,0,0,0,&mut w,b.work).unwrap();
         assert_eq!(c.ids,[2,2,2,2]);assert_eq!(c.key[2],16);assert_eq!(cells,20);
         let model=ContextResidual{vocab:3,counts:t,routes:BTreeMap::from([(c.key,2)]),mass:6,cells,proposed:1,confirm_gain:8,confirm_loss:0};
@@ -278,6 +382,19 @@ mod tests{
         let z=ContextResidual::restore(&raw,&id,b).unwrap();
         assert_eq!(z.snapshot(&id).unwrap(),raw);
         assert!(ContextResidual::restore(&raw[..raw.len()-1],&id,b).is_err());
+    }
+    #[test]
+    fn x369_context_credit_disjoint_merge_is_one_shot(){
+        let b=Budget{cells:10000,work:100000,scope:16};
+        let make=|range:std::ops::Range<u32>|Source{vocab:3,rows:range.map(|g|(g,(0..24).map(|i|(i+g)%3).collect())).collect()};
+        let a=make(0..10);let z=make(10..20);let all=make(0..20);
+        let id="b".repeat(64);
+        let old=ContextCredit::from_source(&a,b).unwrap();
+        let raw=old.snapshot(&id).unwrap();
+        let old=ContextCredit::restore(&raw,&id,b).unwrap();
+        let merged=old.merged(ContextCredit::from_source(&z,b).unwrap(),b).unwrap();
+        assert_eq!(merged.snapshot(&id).unwrap(),ContextCredit::from_source(&all,b).unwrap().snapshot(&id).unwrap());
+        assert!(merged.merged(ContextCredit::from_source(&a,b).unwrap(),b).is_err());
     }
     #[test]
     fn x369_context_discovery_ties_and_independent_refusal(){

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 const BANKS:usize=3;
 #[path="x369_context_residual.rs"]
 mod context_residual;
-pub use context_residual::ContextResidual;
+pub use context_residual::{ContextResidual,ContextCredit};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct EventState{h:History,bank:[u32;BANKS]}

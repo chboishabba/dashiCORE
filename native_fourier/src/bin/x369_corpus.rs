@@ -1105,7 +1105,7 @@ fn run()->R<()>{
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
         Some("history-weld-context-persist"|"history-weld-context-reopen") if args.len()==9=>{
-            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,parse};
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,parse};
             let load=|p:&str|->R<dashi_native_fourier::x369_history::Source>{
                 let mut raw=Vec::new();fs::File::open(p)?.take((64<<20)+1).read_to_end(&mut raw)?;
                 if raw.len()>64<<20{return fail("context history bytes");}Ok(parse(&raw)?)
@@ -1117,12 +1117,15 @@ fn run()->R<()>{
                 // Exact admitted original train, not a different source
                 // supplied with the same training identity.
                 if fs::read(base.with_extension("evidence"))?!=fs::read(&args[1])?{return fail("context base evidence mismatch");}
-                let train=load(&args[1])?;let m=ContextResidual::learn(&weld,&train,b)?;
-                let raw=m.snapshot(id)?;let restored=ContextResidual::restore(&raw,id,b)?;
-                let before=m.report(&weld,&dev,b)?;let after=restored.report(&weld,&dev,b)?;
+                let train=load(&args[1])?;let credit=ContextCredit::from_source(&train,b)?;
+                let m=credit.learn(&weld,b)?;
+                let before=m.report(&weld,&dev,b)?;let raw=m.snapshot(id)?;drop(m);
+                let restored=ContextResidual::restore(&raw,id,b)?;let after=restored.report(&weld,&dev,b)?;
                 if before!=after{return fail("context reopen parity");}
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-                f.write_all(&raw)?;f.sync_all()?;
+                f.write_all(&raw)?;f.sync_all()?;drop(f);
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("credit"))?;
+                f.write_all(&credit.snapshot(id)?)?;f.sync_all()?;
                 println!("{}",after);
             }else{
                 if args[1]!="-"{return fail("context reopen does not consume train");}
@@ -1132,6 +1135,22 @@ fn run()->R<()>{
                 println!("{}",m.report(&weld,&dev,b)?);
             }
             Ok(())
+        },
+        Some("history-weld-context-extend") if args.len()==11=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextCredit,parse};
+            let b=budget(&args[8..11])?;
+            let raw=fs::read(&args[1])?;if raw.len()>256<<20{return fail("context credit bytes");}
+            let old=ContextCredit::restore(&raw,&args[4],b)?;
+            let delta=parse(&fs::read(&args[2])?)?;let dev=parse(&fs::read(&args[3])?)?;
+            let credit=old.merged(ContextCredit::from_source(&delta,b)?,b)?;
+            let id=&args[5];let base=EventModel::restore(&read(Path::new(&args[6]),128<<20)?,id,b)?;
+            let model=credit.learn(&base,b)?;let report=model.report(&base,&dev,b)?;
+            let path=Path::new(&args[7]);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(&model.snapshot(id)?)?;f.sync_all()?;drop(f);
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("credit"))?;
+            f.write_all(&credit.snapshot(id)?)?;f.sync_all()?;
+            println!("{}",report);Ok(())
         },
         Some("history-weld-context-generate") if args.len()>=9=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual};
