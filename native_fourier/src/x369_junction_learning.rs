@@ -823,12 +823,24 @@ impl CreditBank{
     /// optimum share one work/cell budget. A refusal leaves the previous
     /// credit bank (including all nonoptimal rows) unchanged.
     pub fn observe(&mut self,j:&Junction,learned:usize,b:Budget)->Result<Option<Solution>,&'static str>{
-        self.observe_inner(j,learned,b,false)
+        self.observe_inner(j,learned,b,false,|_,_,_|Ok(())).map(|s|s.map(|(s,())|s))
     }
     pub fn observe_consumers(&mut self,j:&Junction,learned:usize,b:Budget)->Result<Option<Solution>,&'static str>{
-        self.observe_inner(j,learned,b,true)
+        self.observe_consumers_checked(j,learned,b,|_,_,_|Ok(())).map(|s|s.map(|(s,())|s))
     }
-    fn observe_inner(&mut self,j:&Junction,learned:usize,b:Budget,consumers:bool)->Result<Option<Solution>,&'static str>{
+    /// Validate the actual lowered consumer against both the old and
+    /// staged bank before publishing. The callback cannot mutate either.
+    /// Reuse the single original transaction; do not clone the whole bank
+    /// again merely to perform independent forward replay. Callback work
+    /// is additional to the existing symbolic projection/solve budget.
+    pub fn observe_consumers_checked<T,F>(&mut self,j:&Junction,learned:usize,b:Budget,check:F)
+        ->Result<Option<(Solution,T)>,&'static str>
+    where F:FnOnce(&Self,&Self,&Solution)->Result<T,&'static str>{
+        self.observe_inner(j,learned,b,true,check)
+    }
+    fn observe_inner<T,F>(&mut self,j:&Junction,learned:usize,b:Budget,consumers:bool,check:F)
+        ->Result<Option<(Solution,T)>,&'static str>
+    where F:FnOnce(&Self,&Self,&Solution)->Result<T,&'static str>{
         let mut work=Work::default();
         work.store(self.rows(),b)?;work.pay(self.rows(),b)?;
         let projected=if consumers{self.project_consumers(j,learned,&mut work,b)?}
@@ -838,7 +850,8 @@ impl CreditBank{
         for f in fs{if !next.accumulate(f,&mut work,b)?{return Ok(None);}}
         let Some(s)=next.optimum_inner(&mut work,b)? else{return Ok(None);};
         next.windows=next.windows.checked_add(1).ok_or("credit window counter overflow")?;
-        *self=next;Ok(Some(s))
+        let verified=check(self,&next,&s)?;
+        *self=next;Ok(Some((s,verified)))
     }
     /// Text interchange of exact coefficient factors, not latent traces
     /// or one chosen optimum. All learned coordinates remain trits.
