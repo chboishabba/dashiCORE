@@ -46,6 +46,7 @@ def main():
               ROOT/"scripts/check_x369_resident_decision_reference.py",
               ROOT/"scripts/check_x369_local_fibre_reference.py",
               ROOT/"scripts/check_x369_event_locality_reference.py",
+              ROOT/"scripts/check_x369_event_fabric_reference.py",
               ROOT/"scripts/check_x369_fusion_locality_reference.py",
               ROOT/"scripts/check_x369_generation_packet.py",
               ROOT/"scripts/check_x369_block_section.py",
@@ -117,6 +118,7 @@ def main():
     step("resident-decision-reference",[sys.executable,ROOT/"scripts/check_x369_resident_decision_reference.py","--validator",ROOT/"gpu_dashi_x369_packet.py"])
     step("local-fibre-reference",[sys.executable,ROOT/"scripts/check_x369_local_fibre_reference.py"])
     step("event-locality-reference",[sys.executable,ROOT/"scripts/check_x369_event_locality_reference.py"])
+    step("event-fabric-reference",[sys.executable,ROOT/"scripts/check_x369_event_fabric_reference.py","--validator",ROOT/"gpu_dashi_x369_packet.py"])
     step("fusion-locality-reference",[sys.executable,ROOT/"scripts/check_x369_fusion_locality_reference.py"])
     step("credit-batch-functional",[sys.executable,ROOT/"scripts/check_x369_credit_batch.py",binary,out/"generation-control"])
     step("generation-packet-functional",[sys.executable,ROOT/"scripts/check_x369_generation_packet.py",out/"generation-control"])

@@ -452,6 +452,7 @@ impl EventCredit{
             let a=store.audit;
             local.audit.active_cells=local.audit.active_cells.checked_add(reserved).ok_or("feature cache active cells")?;
             eprintln!("{{\"schema\":\"x369.feature-cache-audit.v1\",\"hits\":{},\"misses\":{},\"reused_rows\":{},\"delta_rows\":{},\"rebuilt_rows\":{},\"retained_cells\":{},\"dropped\":{},\"capacity\":{}}}",a.hits,a.misses,a.reused_rows,a.delta_rows,a.rebuilt_rows,a.retained_cells,a.dropped,cap);
+            eprintln!("{{\"schema\":\"x369.event-cache-audit.v1\",\"fit_hits\":{},\"discovery_hits\":{},\"confirmation_hits\":{},\"fit_misses\":{},\"discovery_misses\":{},\"confirmation_misses\":{},\"suffix_rebases\":{},\"reused_rows\":{}}}",a.event_hits[0],a.event_hits[1],a.event_hits[2],a.event_misses[0],a.event_misses[1],a.event_misses[2],a.event_rebases,a.event_reused_rows);
         }
         let packet=device.json(delta.vocab)?;
         let transcript=if seal{Some(device.sealed_table()?)}else{None};
@@ -1624,6 +1625,52 @@ mod tests{
         assert!(check(&bad).is_err());
         let dup=EventCredit::from_source(&old).unwrap();
         assert!(scan_local(CreditReader::open(Cursor::new(&before),&id).unwrap(),&dup,&prior,b).is_err());
+    }
+    #[test]
+    fn x369_recursive_event_cache_rebase_and_fused_proposal(){
+        let key=(8,9);let affected=BTreeSet::from([key]);
+        let f=ReadFeature{bank:0,digit:0};let root=ReadFeature{bank:1,digit:0};
+        let gate=root.branch(1);
+        let rows=|a:u32,z:u32|{
+            let mut out=Vec::new();
+            for g in a..z{for i in 0..64u32{
+                let mut h=History::empty();h.advance(8);h.advance(9);
+                out.push(EventObs{state:EventState{h,bank:[3*(i%7),1+3*(g%7),MISSING]},y:(i+g)%7,g,n:1+(i%3) as u64});
+            }}out
+        };
+        let mut evidence=Vec::new();let mut store=FeatureCache::empty(81,250_000);
+        for (a,z,id,rebase) in [(0,20,"a",false),(20,40,"b",false),(40,60,"c",true)]{
+            evidence.extend(rows(a,z));
+            let groups=(a..z).collect::<BTreeSet<_>>();
+            let fit=evidence.iter().filter(|r|role(r.g)==2).collect::<Vec<_>>();
+            let signed=evidence.iter().filter(|r|role(r.g)==0)
+                .map(|r|(r,(r.g+rebase as u32)%7)).collect::<Vec<_>>();
+            let confirmation=evidence.iter().filter(|r|role(r.g)==1)
+                .map(|r|(r,(r.g+rebase as u32)%7)).collect::<Vec<_>>();
+            let mut ctx=Some(EventCache{store:&mut store,new_groups:&groups,key,stable:!rebase});
+            let mut native=DiscoveryCredit::native();
+            let expected=leaves(&table(&fit,f,false));
+            assert_eq!(fitted_event_leaves(&fit,f,(0,0),&mut native,&mut ctx,gate).unwrap(),expected);
+            let mut record=DiscoveryCredit::record_sealed();
+            let span=record.proposal_rows(&fit,&signed,Some(2)).unwrap();
+            let expected_score=event_signed(&signed,f,&expected,Some(2),&mut None,gate).unwrap();
+            let cached_score=event_signed(&signed,f,&expected,Some(2),&mut ctx,gate).unwrap();
+            assert_eq!(cached_score,expected_score);
+            record.proposal(span,f,&fit,&signed,cached_score).unwrap();
+            assert_eq!(record.sealed_table().unwrap(),record.reference_table());
+            assert!(record.json(81).is_ok());
+            for parent in [None,Some(2)]{
+                let cold=confirmation_credit(&confirmation,f,0,3,parent,&mut native,&mut None,gate).unwrap();
+                let warm=confirmation_credit(&confirmation,f,0,3,parent,&mut native,&mut ctx,gate).unwrap();
+                assert_eq!(cold,warm);
+            }
+            drop(ctx);
+            if a==20{assert!(store.audit.event_hits.iter().all(|&x|x>0));}
+            if rebase{assert!(store.audit.event_hits[0]>0&&store.audit.event_rebases>=2);}
+            store.finish(&affected);
+            let id=id.repeat(64);let mut bytes=Vec::new();store.encode(&mut bytes,&id).unwrap();
+            store=FeatureCache::read(bytes.as_slice(),&id,81,250_000).unwrap();
+        }
     }
     #[test]
     fn x369_persistent_hot_credit_preserves_complete_second_packet(){

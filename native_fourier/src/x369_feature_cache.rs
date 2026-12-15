@@ -37,6 +37,7 @@ impl FeatureHist{
 pub(super) struct FeatureCacheAudit{
     pub hits:usize,pub misses:usize,pub reused_rows:usize,pub delta_rows:usize,
     pub rebuilt_rows:usize,pub retained_cells:usize,pub dropped:usize,
+    pub event_hits:[usize;3],pub event_misses:[usize;3],pub event_rebases:usize,pub event_reused_rows:usize,
 }
 pub(super) struct FeatureCache{
     vocab:u32,cap:usize,old:BTreeMap<CacheKey,FeatureHist>,next:BTreeMap<CacheKey,FeatureHist>,
@@ -188,6 +189,7 @@ impl FeatureCache{
         if let Some(h)=self.next.get(&k){return evaluate(h);}
         let old=self.old.remove(&k);
         if let Some(h)=&old{self.old_cells-=h.cells();}
+        if !stable&&old.is_some(){self.audit.event_rebases+=1;}
         let prior=if stable{old}else{None};
         let reuse=prior.is_some();
         let mut h=prior.unwrap_or_default();
@@ -197,11 +199,14 @@ impl FeatureCache{
         };
         if reuse{
             for (bin,y,n) in delta{add(bin,y,n)?;}
-            self.audit.hits+=1;self.audit.reused_rows+=rows.checked_sub(delta_rows).ok_or("event cache delta extent")?;
+            let reused=rows.checked_sub(delta_rows).ok_or("event cache delta extent")?;
+            self.audit.hits+=1;self.audit.reused_rows+=reused;
+            self.audit.event_hits[family as usize]+=1;self.audit.event_reused_rows+=reused;
             self.audit.delta_rows+=delta_rows;
         }else{
             for (bin,y,n) in all{add(bin,y,n)?;}
             self.audit.misses+=1;self.audit.rebuilt_rows+=rows;
+            self.audit.event_misses[family as usize]+=1;
         }
         let result=evaluate(&h)?;
         let cells=h.cells();

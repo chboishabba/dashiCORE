@@ -203,6 +203,16 @@ def evaluate_program(plan,mod):
                 if kind in (11,13,14,15):
                     local.append(compact_reference(rows,digit,leaves[0],kind in (14,15)))
                     continue
+                if kind in (16,17):
+                    fitted=compact_reference(rows,digit,NIL,event=True)
+                    g=l=m=0
+                    for r in rows:
+                        if not r[3]&64:continue
+                        addresses=decode_raw(r);base=addresses[3];k=feature(addresses,digit)
+                        pred=fitted[k] if k<3 else NIL
+                        if pred==NIL or pred==base:continue
+                        g+=r[5]*(pred==r[4]);l+=r[5]*(base==r[4]);m+=r[5]
+                    local.append((g,l,m));continue
                 g=l=m=0
                 for r in rows:
                     if kind==7 and r[3]==0x40000001:
