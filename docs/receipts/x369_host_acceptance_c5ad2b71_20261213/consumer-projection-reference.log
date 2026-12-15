@@ -1,0 +1,4 @@
+all-missing lexical triples 27 full coefficient endpoint comparisons 118098
+max endpoint coefficient scopes [6, 10] one-step rows 729 two-step rows 59049
+seven digits raw endpoint row upper bound 418446 plus hard guards (4 rows)
+two-step polynomial {(8,): 1, (0, 3, 5, 7, 9): 1, (0, 0, 3, 6, 7, 9): -1, (0, 1, 4, 9): 1, (0, 0, 2, 4, 9): 1}

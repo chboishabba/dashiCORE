@@ -1,0 +1,8 @@
+generic junction loss/count exact: 450
+shared contexts 6 peak scope 3 assignment checks 174
+shared contexts 12 peak scope 3 assignment checks 336
+shared contexts 24 peak scope 3 assignment checks 660
+shared contexts 48 peak scope 3 assignment checks 1308
+shared contexts 96 peak scope 3 assignment checks 2604
+orientation and inactive history exact: 6561
+joint endpoint family: 216 of 2187 models; route patterns 6

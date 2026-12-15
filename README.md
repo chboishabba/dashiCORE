@@ -408,3 +408,8 @@ Latest GPU-only, device-local sanity run (RX 580, `alu_dense_burn`, size=1,048,5
 - Wall timing: 38–42 ms — about 34 ms overhead from staging/readback/hash/host bookkeeping.
 - Outcome: GPU compute already beats prior CPU reference (~53 ms) for this config; remaining wall-time gap is host I/O, not dispatch or compute.
 - Conclusion: GPU path is correct and compute-isolated; to drop wall time further you’d need GPU-side reduction or reduced readback scope, not Vulkan dispatch changes.
+
+
+## X369 packed source receiver
+
+See [native source receiver and acceptance](docs/X369_PACKED_SOURCE_RECEIVER_20261213.md). No resident GPU acceptance yet.

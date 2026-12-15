@@ -1,0 +1,3 @@
+native train/resume/eval/generate 2 oracle optimum models 900
+parallel field training / resume / intervention / width identity PASS
+wide two-step transported all-missing credit PASS {'windows': 1, 'total_windows': 1, 'trit_loss': 0, 'retained_rows': 418448, 'retained_factors': 15, 'work': 21463178, 'charged_cells': 1457892, 'peak_scope': 10, 'demanded_trace': 137, 'computational_width': 384, 'elapsed_ns': 2096724042, 'checkpoint': 'credit_00000001.x369'}

@@ -166,11 +166,13 @@ class ResidentFourier:
             self.h.resident_generation.poison(self._generation_receipt)
             raise
 
-    def _retire(self):
+    def _retire(self, *, timeout_ns=90_000_000_000):
+        if type(timeout_ns) is not int or not 0 < timeout_ns <= 90_000_000_000:
+            raise ValueError("bounded resident fence timeout")
         if not self._pending or self._poisoned or self._closed:
             raise RuntimeError("no admissible in-flight submission")
         try:
-            result=vk.vkWaitForFences(self.d,1,[self.fence],vk.VK_TRUE,90_000_000_000)
+            result=vk.vkWaitForFences(self.d,1,[self.fence],vk.VK_TRUE,timeout_ns)
             if result is not None and result!=vk.VK_SUCCESS:raise RuntimeError("fence wait unsuccessful")
             if any(o._device_user is not self for o in self._leased_owners):
                 raise RuntimeError("borrowed device lease changed before retirement")
@@ -187,9 +189,11 @@ class ResidentFourier:
         self._pending=False
         return (time.perf_counter()-self._submit_start)*1000
 
-    def _submit(self,cmd):
+    def _submit(self,cmd,*,timeout_ns=90_000_000_000):
+        if type(timeout_ns) is not int or not 0 < timeout_ns <= 90_000_000_000:
+            raise ValueError("bounded resident fence timeout")
         self._enqueue([cmd])
-        return self._retire()
+        return self._retire(timeout_ns=timeout_ns)
 
     def _build(self):
         p=self.p;d=self.d

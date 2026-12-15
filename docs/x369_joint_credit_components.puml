@@ -1,0 +1,77 @@
+@startuml
+title X369 joint task acquisition and resident execution boundary
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+actor "Corpus / task owner" as Source
+actor "SLR native context owner" as SLR
+rectangle "Leech orchestration (no model arithmetic)" {
+  component "Reviewed prefix alignment\nExisting support readback" as Align
+  component "Cumulative campaign\nBounded checkpoints" as Campaign
+}
+rectangle "dashiCORE native Rust" {
+  component "Token-code boundary\nOriginal token addresses" as Codes
+  component "Parallel packed frame\nLexical address + support residual" as Frame
+  component "Task acquisition\nUnknown route, F, T, readout" as Task
+  component "Causal demand restriction\nKeep original free owners" as Demand
+  component "Canonical constituent fabric\nSeparate contextual histories" as Fabric
+  component "Junction contraction\nTrace / coefficient / anchored charts" as Solver
+  component "Retained credit bank\nCoefficient loss factors; no old traces" as Credit
+  component "Native corpus runner\nTrain / checkpoint / resume" as Run
+  component "TaskModel\nChecked packed trit programs" as Model
+  component "Bounded corpus histogram\n36 bins per lexical coordinate" as Histogram
+  component "Verified table import\nOriginal CreditBank addresses" as Import
+  component "Ranked block receiver\nOriginal roots, vocabulary tight masks" as Ranked
+}
+rectangle "Existing GPU ownership" {
+  component "Host preflight\nCompiler, shader, source identity" as Preflight
+  component "Leech gfx803 supervision\nPCI identity, passive observation" as Lease
+  component "Resident selected F/T\nExplicit schedule" as Resident
+  component "GPU batch credit\nInteger member losses" as GPUCredit
+  component "GPU resident generation\nF/T/readout/feedback" as GPUGenerate
+  component "GPU block anchor pull\nShared inverse masks per 64-block tile" as GPUBlock
+}
+Source --> Codes : admitted original token windows
+SLR --> Align : native context bytes
+Source --> Align : reviewed causal prefix
+Align --> Frame : 13 addressed axes
+Codes --> Frame : independent lexical address
+Frame --> Task
+Task --> Demand : framed consumer labels
+Demand --> Solver : retained causal predecessors
+Campaign --> Run : train / dev milestones
+Task ..> Fabric : existing candidate API; loop not yet active
+Fabric --> Solver : compatible relations
+Task --> Solver : original independent family
+Solver --> Credit : project each reset window
+Credit --> Solver : exact retained relation
+Credit --> Run : exclusive checkpoints
+Run --> Credit : restore without replay
+Solver --> Model : witnessed representative
+Run --> Model : evaluate / lexical generate
+Frame --> Model : explicit inference input
+Model --> Resident : explicit schedule
+Model --> GPUGenerate : actual checkpoint, constant route
+Run --> Histogram : original all-missing V2 prefix
+Histogram --> GPUCredit : exact counts
+GPUCredit --> Import : 81-class loss table
+Import --> Credit : verify all rows then publish
+Lease --> GPUCredit : same owner
+Lease --> GPUGenerate : same owner
+GPUGenerate --> Run : observed token prefix and final history
+Model --> GPUBlock : actual reset-window law and anchors
+Lease --> GPUBlock : existing owner, admission required
+GPUBlock --> Ranked : complete original root masks
+Ranked --> Run : exact counts, selected section, original replay
+Preflight --> Lease : accepted host receipt required
+Lease --> Resident : bounded diagnostic
+note bottom of Solver
+All primitive learned values are trits.
+Counts, costs and addresses are metadata.
+Loss/count equality is not semantic transfer authority.
+Batched credit: all-missing, one/two-transition V2 only.
+Generation: single constant nonzero route, <=64 transitions.
+Block gluing is bounded by actual continuation states.
+Live semantic generation and autonomous sharing remain open.
+end note
+@enduml

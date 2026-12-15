@@ -1,0 +1,5 @@
+random cases 600 ambient roots 1161576 admitted rank/unrank 70076
+large [40, 40, 40, 40, 40, 40, 40] count 4194304 states incl terminal 29
+large [49, 49, 49, 49, 49, 49, 49] count 0 states incl terminal 9
+large [65, 40, 55, 32, 66, 17, 23] count 2841733 states incl terminal 562
+tile groups 511 exact masks 31808

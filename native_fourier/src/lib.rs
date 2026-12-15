@@ -286,3 +286,16 @@ pub mod heisenberg;
 pub mod heisenberg_sparse;
 
 pub mod heisenberg_real;
+
+// Original X369 packed source receiver and finite operator ports.
+pub mod x369;
+pub mod x369_learning;
+pub mod x369_endpoint_learning;
+pub mod x369_float_address;
+pub mod x369_conditional_learning;
+pub mod x369_junction_learning;
+pub mod x369_resident_plan;
+pub mod x369_constituent;
+pub mod x369_task;
+pub mod x369_credit_batch;
+pub mod x369_block_section;

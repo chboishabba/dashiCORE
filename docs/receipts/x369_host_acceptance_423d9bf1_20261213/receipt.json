@@ -1,0 +1,204 @@
+{
+  "schema": "x369.host-preflight.v1",
+  "status": "PASS_HOST_PREFLIGHT_ONLY",
+  "gpu_executed": false,
+  "device_created": false,
+  "steps": [
+    {
+      "name": "rust-tests",
+      "argv": [
+        "cargo",
+        "test",
+        "--offline",
+        "--manifest-path",
+        "/home/c/Documents/code/dashiCORE_56c61e13/native_fourier/Cargo.toml",
+        "--target-dir",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/rust",
+        "--lib",
+        "x369"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "rust-release",
+      "argv": [
+        "cargo",
+        "build",
+        "--release",
+        "--offline",
+        "--manifest-path",
+        "/home/c/Documents/code/dashiCORE_56c61e13/native_fourier/Cargo.toml",
+        "--target-dir",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/rust"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "native-sign-zero-boundary",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_sign_zero_native.py",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/rust/release/x369_sign_zero"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "conditional-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_conditional_learning_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "junction-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_junction_learning_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "constituent-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_constituent_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "bidi-credit-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_bidi_credit_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "reconciliation-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_reconciliation_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "persistent-credit-reference",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_persistent_credit_reference.py"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "native-corpus-functional",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_corpus_native.py",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/rust/release/x369_corpus"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "learned-dispatch-packet",
+      "argv": [
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/rust/release/x369_constituent_packet",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "host-packet-admission",
+      "argv": [
+        "/usr/bin/python",
+        "/home/c/Documents/code/dashiCORE_56c61e13/scripts/check_x369_packet_host.py",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/dispatch.json"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "shader-build",
+      "argv": [
+        "/usr/bin/python",
+        "-c",
+        "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[2]);from gpu_dashi_shader_build import build;d=Path(sys.argv[1]);code,receipt=build('x369_ternary_selected_ports','u32',cache=d/'shader-cache');(d/'x369_selected_ports.spv').write_bytes(code);(d/'shader-receipt.json').write_text(json.dumps(receipt,sort_keys=True))",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1",
+        "/home/c/Documents/code/dashiCORE_56c61e13"
+      ],
+      "status": "PASS"
+    },
+    {
+      "name": "shader-validation",
+      "argv": [
+        "spirv-val",
+        "--target-env",
+        "vulkan1.0",
+        "/var/tmp/dashiCORE_host_acceptance_423d9bf1/x369_selected_ports.spv"
+      ],
+      "status": "PASS"
+    }
+  ],
+  "owners": {
+    "native_fourier/src/audio.rs": "f8a036ecd4f921ab26a0ae328b69d7808d45ead402c31b541f6f83706d5f978b",
+    "native_fourier/src/audio_bounds.rs": "78e95e25288ce6d63c8b5cd7085d7e0aaa3b0d4d06f4845cb43b62efdd73337b",
+    "native_fourier/src/audio_chord_rank.rs": "99e453393ca9f88df36812305bebe65f81d5189df36a4ab37ff00785fd97de91",
+    "native_fourier/src/audio_context.rs": "bddde319430cc0f0a996a9312374bd9518199823531dcd2b2301b34e0e4cb92b",
+    "native_fourier/src/audio_phase369.rs": "97f56c302602d1f99dc5dd4da8ad33c9c28160c1c9383ac490ab6fff91a13585",
+    "native_fourier/src/audio_real_fft.rs": "d540f2659fde4c19ead2f20337043bad4f76b65e56f82cd722c6bd2c78268900",
+    "native_fourier/src/audio_reference.rs": "8825f6da8c6d1b74b8db67365c69deb45d887f132e326f3d80b21def5b63f10d",
+    "native_fourier/src/audio_stream.rs": "4f0018667948323aa857707ec6635b55359d6e2a163b630627dbea076341fa78",
+    "native_fourier/src/bin/audio_chords.rs": "559d277252ba31a2c850ea71e575f419ac9617c06731ade5b4cefa6f28ba0b2a",
+    "native_fourier/src/bin/audio_projected.rs": "0d8c860f0c663e294c1f7ba5e65e58d789ee020d7aafb124dced5b772da6eaef",
+    "native_fourier/src/bin/heisenberg_plan.rs": "55e22c952c1873286bba275d05b8480877f7bb2a7247df52e23975db4e0a09bf",
+    "native_fourier/src/bin/x369_constituent_packet.rs": "10918907c5d0ea8e47dae41231068b99555a76a38a8db4e8c21ce0c00ff62fa3",
+    "native_fourier/src/bin/x369_corpus.rs": "8cf1ccb4cb5d1e82f97fabf6258c14986ef284c66b4583bbfdb14c68241abd0f",
+    "native_fourier/src/bin/x369_sign_zero.rs": "f528ea2d05979482d9d045744697a721dbeef0698a518a84081fab7797e8c219",
+    "native_fourier/src/cyclotomic.rs": "b7d65c8ffcea72ce20c3321176481354429f1c668b1614e7007de6f38fb82dc5",
+    "native_fourier/src/e8_smith.rs": "b80d3b34b7996d049b08d41a354b7ab82e372c180ae5c6fa2381c33f5be378ee",
+    "native_fourier/src/heisenberg.rs": "60203719820597e7e6075c911beaedc56413b9f3dc3ecae54ae3273f53077c2d",
+    "native_fourier/src/heisenberg_real.rs": "3ccc1eeea38509d09ef4a40ab4ab3304b4c4ef1b5bda8b256e17b83d5520b12b",
+    "native_fourier/src/heisenberg_sparse.rs": "308563d70b84ff2e6eb697163bb7e19a71f5842d8b53711f5d0742100d36d4c9",
+    "native_fourier/src/lib.rs": "9c0018a940808b8db7fd94b49982b2b1cc407afe919d9cee89eb62d61ad7e8bc",
+    "native_fourier/src/main.rs": "24291c0d86c954090f64d0305dda7a02cabde40a42caf541d79a9142e62603cd",
+    "native_fourier/src/packed.rs": "df71e39d7701ab768b20195fdae5bd7d1bbd4662bc9078ec2692720b07ffa31f",
+    "native_fourier/src/reference.rs": "1ee62e2deee0af1c4124997e90b0c45d02342117ed03880559b9ebd13152ff26",
+    "native_fourier/src/selected_bounds.rs": "1569491a75a6bf2f682bdcbd48eb1f00c17c4e38bc951915a5af32658be1e029",
+    "native_fourier/src/x369.rs": "7e42d33fbb57eda3e80960f3aba8088e239c5d0483b6ffba5ae642b4a5918e36",
+    "native_fourier/src/x369_conditional_learning.rs": "b821becfa3fca42a1c257d8eaa6c7fbc07d69653a67f10e4de545b3fcd6f1e4f",
+    "native_fourier/src/x369_constituent.rs": "ebbdbf1594e0473d42422f244b9b6efddaff1b88fc6d24a9a85040728f8c0270",
+    "native_fourier/src/x369_endpoint_learning.rs": "8756e75baeb16cf5505d5597fcf55e3df132c04ccf5a7fea3586e910fe79b0ad",
+    "native_fourier/src/x369_float_address.rs": "497b9a8771b4741021e66b574e0acd1471bef0317ac1b30c8f43035b5dd7cff9",
+    "native_fourier/src/x369_junction_learning.rs": "769d24346a9ad9a7b4c6d37bc0a821079c4fb2ef61a10a999fe3e5be5680a2ea",
+    "native_fourier/src/x369_learning.rs": "15a2a0181a0d2f2286c35e7170b4a55f4845c1e38b9284d667211e31255043ef",
+    "native_fourier/src/x369_resident_plan.rs": "e2cf3a664864a832719f28753125138caffecb4de18007ffd318d257bb992392",
+    "native_fourier/src/x369_task.rs": "d543ee7263ce48c00dc40fb8451c4bd765a3c70e44bdb8f089c730d1e93e0728",
+    "native_fourier/Cargo.toml": "d2ad1005d916e429467c1b734b3fc6d102ae993bb33729f610cb9fe6b6e8b73c",
+    "scripts/check_x369_junction_learning_reference.py": "d091c7c24ee9c08ab995aa6d84bc5a9dab1f469bfb01befbaaba2f135c96d263",
+    "scripts/check_x369_conditional_learning_reference.py": "47f6e75736ace745344ea7a97e0622e249864660062734a9b48c7931b5cb061e",
+    "scripts/check_x369_constituent_reference.py": "c7d52818abd717e6499d72ae76c1cea25ee33ab28c6dae786001f97306f7eaa3",
+    "scripts/check_x369_packet_host.py": "7ed07599c77dcbbecef71037a1c9e656badd3c35dd2cccb677fb5b1dd6f42df2",
+    "scripts/check_x369_sign_zero_native.py": "90dd0d05892194d6fc32f4ace49fb7a771edb6c2896b0dfe11e49b16762a60b3",
+    "scripts/check_x369_bidi_credit_reference.py": "6d36322b8f85cdc0592d4aa14b14ae6a668320b0d677821f7a4285b64a199273",
+    "scripts/check_x369_reconciliation_reference.py": "b7f327f010f7fc750aa3aca7d75616781f96afd1b627ede3c0077234b4b7bdc8",
+    "scripts/check_x369_persistent_credit_reference.py": "f4cc7a9476b248657a638b55eb560e564b480afbe960ee309b6230f3feba22b0",
+    "scripts/check_x369_corpus_native.py": "1689b6de99d306fb0831ac8cc2ada9995fe5b2256927b989736bd1951b089ba6",
+    "gpu_dashi_x369_packet.py": "96bc6342017ca78da715e881ec3fe437f740d143567508462f2aea7625393d66",
+    "gpu_dashi_x369_resident.py": "b2eca95944ee792117eb445de388f24817a9138182756b8d01c09dd835a36772",
+    "gpu_dashi_fourier_resident.py": "28c29d9dea0e00e37548aaa21ccbe9e855324856be737821e119b0be066d8c8e",
+    "gpu_dashi_shader_build.py": "7c0d61681466f05a4172cbd1a3be771a0ca23d620748cd1595b23f56579a1d89",
+    "gpu_dashi_prefix_receipts.py": "0aac3f3281fd2d58254f0b74b6832b1572a8831bbf43ee0d7b8d0006f31721cf",
+    "gpu_dashi_resident_generation.py": "247deda48c95abfb6a3d6609f0142141d2018272ba6d4683238d17c2944f5c5f",
+    "gpu_vulkan_dispatcher.py": "93dbbfb830a2ce6931c6f3b5a89213f2a90b1ea26e730c4bff9767b41a627ac0",
+    "gpu_shaders/x369_ternary_selected_ports.comp": "e9c79e5d0602be7739660f9577893d45ed9be47c2277dad9000130de5f0f1019",
+    "check_dashi_native_build.py": "b2664223bca6692a7c252c622d428d8cb6c86926a9a0318fb75b9f40a68ea5fd",
+    "scripts/check_x369_forward_run_gate.py": "592bdd12179e4886398e17b0f3e511525d76c5505060a0102a4466512d49c67a"
+  },
+  "missing_tools": [],
+  "physical_retirement_certified": false,
+  "gpu_run_admitted": false,
+  "corpus_binary_sha256": "80a3b3e1412f5565d0660d83c1b5d0289872c9194b8fe238e1f0385447f48fed",
+  "dispatch_sha256": "5c80d1762979338b877cef0076e73280778781403ba758b4b751362537e91143",
+  "oracle_sha256": "cc9d53207fcc052b8f563961093ae841462503badb9793a5e3e67b95d130053a",
+  "shader_receipt_sha256": "1af01ff51a46a3440048319e96a7fda558f699653b24d2d1698cb0177eec4f9e",
+  "spv_sha256": "b6cb5eb6bf57ca72a20759f7ecefcb9089d5be70f7451ff978990e2828481835"
+}

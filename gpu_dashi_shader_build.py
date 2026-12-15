@@ -4,7 +4,7 @@ Never accept an mtime-only cached module or an alternate source shadow.
 Compilation/validation are host-only. Receipt proves build identity, not
 differential acceptance or physical execution.
 """
-import hashlib,json,os,shutil,subprocess,tempfile
+import hashlib,json,os,shutil,struct,subprocess,tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,7 +20,7 @@ INTEGER=frozenset((
     "fibre_edit","fibre_edit_both","fibre_join","fibre_project","geometric_eisenstein",
     "ntt_dual","ntt_fold","ntt_spectral_cut","ntt_tiled","ntt_two_forward","packed_eisenstein",
     "packed_tensor_first","rank20_eisenstein","refine_field_project","refine_finish",
-    "refine_tensor_project","spectral_delta","spectral_successor","swar_phase","swar_phase_reduce"))
+    "refine_tensor_project","spectral_delta","spectral_successor","swar_phase","swar_phase_reduce","x369_ternary_selected_ports","x369_ternary_credit_batch","x369_ternary_generation","x369_ternary_block_section","x369_ternary_block_repair"))
 TARGET="vulkan1.0"
 
 def sha(b):return hashlib.sha256(b).hexdigest()
@@ -43,7 +43,9 @@ def tool(name):
 
 def source(kind):
     if kind not in FP|INTEGER:raise ValueError("unknown native shader")
-    path=ROOT/"gpu_shaders"/("dashi_fft_"+kind+".comp")
+    name=kind+".comp" if kind.startswith("x369_ternary_") else "dashi_fft_"+kind+".comp"
+    if kind=="x369_ternary_generation":name="x369_ternary_selected_ports.comp"
+    path=ROOT/"gpu_shaders"/name
     raw=path.read_bytes()
     alternate=ROOT/"spv"/"comp"/path.name
     if alternate.exists() and alternate.read_bytes()!=raw:
@@ -51,13 +53,34 @@ def source(kind):
     if b"#include" in raw:raise RuntimeError("untracked shader dependency")
     return raw
 
+def require_x369_integer_spirv(code):
+    """Check the exact binary, not shader naming or the precision flag.
+
+    All valid SPIR-V floating arithmetic requires a floating-point type,
+    directly or as a component type. Reject OpTypeFloat anywhere,
+    including dead or unused declarations. spirv-val is still required.
+    This does not prove the algorithm's balanced-ternary semantics.
+    """
+    if len(code)<20 or len(code)%4 or code[:4]!=b"\x03\x02\x23\x07":
+        raise ValueError("invalid SPIR-V header")
+    words=struct.unpack("<"+"I"*(len(code)//4),code)
+    i=5
+    while i<len(words):
+        count=words[i]>>16;opcode=words[i]&65535
+        if not count or i+count>len(words):
+            raise ValueError("invalid SPIR-V instruction extent")
+        if opcode==22:  # OpTypeFloat
+            raise ValueError("floating-point type in X369 native module")
+        i+=count
+    return True
+
 def build(kind,precision,cache=None):
     if precision not in (("f32","f64") if kind in FP else ("u32",)):
         raise ValueError("shader precision contract")
     raw=source(kind);compiler=tool("glslc");validator=tool("spirv-val")
     request={"schema":1,"kind":kind,"precision":precision,"source_sha256":sha(raw),
              "compiler":compiler,"validator":validator,"target":TARGET,
-             "defines":["DASHI_FP64"] if precision=="f64" else []}
+             "defines":["DASHI_FP64"] if precision=="f64" else ["X369_GENERATION"] if kind=="x369_ternary_generation" else []}
     key=sha(canonical(request))
     cache=Path(cache) if cache is not None else ROOT/"spv"/"dashi-content"
     cache.mkdir(parents=True,exist_ok=True)
@@ -67,6 +90,7 @@ def build(kind,precision,cache=None):
             raise RuntimeError("shader build receipt mismatch")
         if len(code)<20 or len(code)%4 or code[:4]!=b"\x03\x02\x23\x07":
             raise RuntimeError("invalid SPIR-V header")
+        if kind.startswith("x369_ternary_"):require_x369_integer_spirv(code)
     if receipt.exists():
         code=binary.read_bytes();rec=json.loads(receipt.read_text());check(code,rec)
         # Validate the exact byte snapshot, not a mutable cache path.

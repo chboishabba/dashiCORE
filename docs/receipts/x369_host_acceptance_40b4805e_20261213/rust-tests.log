@@ -1,0 +1,97 @@
+   Compiling dashi-native-fourier v0.1.0 (/home/c/Documents/code/dashiCORE_297b6f32/native_fourier)
+warning: variable `E` should have a snake case name
+  --> src/x369_credit_batch.rs:74:13
+   |
+74 |         let E=bal(e+f*r*u*a);let V=bal(f*u*b);
+   |             ^ help: convert the identifier to snake case: `e`
+   |
+   = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: variable `V` should have a snake case name
+  --> src/x369_credit_batch.rs:74:34
+   |
+74 |         let E=bal(e+f*r*u*a);let V=bal(f*u*b);
+   |                                  ^ help: convert the identifier to snake case (notice the capitalization): `v`
+
+warning: variable `J` should have a snake case name
+  --> src/x369_credit_batch.rs:75:13
+   |
+75 |         let J=bal(E+f*t*r*uu*aa);let K=bal(f*t*uu*bb);
+   |             ^ help: convert the identifier to snake case: `j`
+
+warning: variable `K` should have a snake case name
+  --> src/x369_credit_batch.rs:75:38
+   |
+75 |         let J=bal(E+f*t*r*uu*aa);let K=bal(f*t*uu*bb);
+   |                                      ^ help: convert the identifier to snake case (notice the capitalization): `k`
+
+warning: `dashi-native-fourier` (lib test) generated 4 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.20s
+     Running unittests src/lib.rs (/var/tmp/dashiCORE_host_acceptance_40b4805e/rust/debug/build/dashi-native-fourier/b955c36237359aee/out/dashi_native_fourier-b955c36237359aee)
+
+running 62 tests
+test x369::source_table_tests::conflict_is_atomic_and_missing_is_not_zero ... ok
+test x369::static_and_device_tests::checked_device_program_bank ... ok
+test x369::static_and_device_tests::canonical_program_bank_independent_histories ... ok
+test x369::tests::actual_selected_port_order_and_history ... ok
+test x369::source_table_tests::many_instructions_bounded_live_registers ... ok
+test x369::tests::carry_and_original_source_chart ... ok
+test x369::tests::exact_fields_and_tail ... ok
+test x369::tests::route_packet_and_ties ... ok
+test x369_block_section::tests::x369_block_section_neutral_missing_noninjective_and_vocabulary ... ok
+test x369::static_and_device_tests::static_rotation_and_route ... ok
+test x369_conditional_learning::tests::large_declared_basis_starts_as_one_fibre ... ok
+test x369_constituent::tests::anchored_operators_excluded_from_learned_ownership_discovery ... ok
+test x369::source_table_tests::learned_site_specific_table_and_source_chart ... ok
+test x369_constituent::tests::recursive_address_and_higher_universe_demand ... ok
+test x369_constituent::tests::persistent_sharing_candidate_reopens_after_new_credit ... ok
+test x369_constituent::tests::contextual_modular_difference_transfer_and_native_descriptor_sharing ... ok
+test x369_constituent::tests::acquire_reuse_and_refuse_destructive_glue ... ok
+test x369_constituent::tests::consumer_intervention_distinguishes_ambiguity_and_wrong_geometry ... ok
+test x369_constituent::tests::role_transport_discovery_without_supplied_permutation ... ok
+test x369_conditional_learning::tests::obstruction_only_lift_replays_train_labels ... ok
+test x369_constituent::tests::swapped_operands_and_nonprefix_reuse ... ok
+test x369_constituent::tests::transport_validates_exact_operand_permutation ... ok
+test x369_constituent::tests::seam_witness_is_not_global_compatibility ... ok
+test x369_endpoint_learning::tests::budget_and_partial_tile ... ok
+test x369_float_address::tests::historical_sign_zero_is_not_exact_inverse ... ok
+test x369_float_address::tests::raw_roundtrip_and_exact_semantics ... ok
+test x369_junction_learning::tests::anchored_relation_uses_same_exact_factor_and_counts_once ... ok
+test x369_constituent::tests::transfer_queries_preserve_the_original_training_family ... ok
+test x369_junction_learning::tests::connectome_selection_with_weighted_endpoint ... ok
+test x369_float_address::tests::primitive_float_square ... ok
+test x369_float_address::tests::mixed_scales_and_tail ... ok
+test x369_junction_learning::tests::count_overflow_does_not_destroy_exact_loss_or_witness ... ok
+test x369::binary_chart_acceptance::all_binary_functions_and_distinct_consumers ... ok
+test x369_junction_learning::tests::multi_site_cross_expert_noisy_endpoint ... ok
+test x369_junction_learning::tests::persistent_credit_retains_nonoptimal_models_and_resumes_without_traces ... ok
+test x369_junction_learning::tests::free_wide_owner_fibres_do_not_allocate_separator_rows ... ok
+test x369_junction_learning::tests::recurrent_gather_and_inactive_retention ... ok
+test x369_junction_learning::tests::shared_prefix_is_lazily_extended_and_reused ... ok
+test x369_junction_learning::tests::consumer_projection_preserves_every_member_including_free_zero_terms ... ok
+test x369_learning::tests::learned_ports_compile_and_recur ... ok
+test x369_junction_learning::tests::width384_independent_components_and_native_lower ... ok
+test x369_learning::tests::partial_predictions_and_atomic_multisite_conflict ... ok
+test x369_junction_learning::tests::registered_original_mod3_endpoint_split ... ok
+test x369_resident_plan::tests::learned_port_plan_ranges_and_inactive_history ... ok
+test x369_resident_plan::tests::production_packet_does_not_need_oracle_results ... ok
+test x369_learning::tests::original_split_and_unidentified_full_basis ... ok
+test x369_task::tests::actual_joint_field_learning_distinguishes_same_lexical_input ... ok
+test x369_learning::tests::site_specific_cross_word_nonlinearity ... ok
+test x369_task::tests::consumer_cone_keeps_original_coefficient_multiplicity ... ok
+test x369_conditional_learning::tests::same_endpoint_bank_without_coefficient_product ... ok
+test x369_task::tests::learned_programs_route_recur_and_readout_on_trit_carrier ... ok
+test x369_junction_learning::tests::coefficient_chart_shared_contexts_without_trace_product ... ok
+test x369_task::tests::joint_endpoint_credit_acquires_route_ports_and_readout_without_latent_labels ... ok
+test x369_task::tests::transported_history_has_longer_actual_native_orbit_than_diagonal_control ... ok
+test x369_junction_learning::tests::constant_route_is_coefficient_boundary_not_shared_trace_product ... ok
+test x369_task::tests::parallel_frame_keeps_missing_neutral_conflicting_and_authentication_distinct ... ok
+test x369_task::tests::indexed_codebook_roundtrips_original_2048_addresses ... ok
+test x369_endpoint_learning::tests::endpoint_credit_no_latent_targets ... ok
+test x369_task::tests::persistent_corpus_credit_matches_batch_loss_and_generation ... ok
+test x369_task::tests::actual_2048_token_address_width_has_local_credit_separators ... ok
+test x369_task::tests::wide_parallel_panel_acquires_only_demanded_credit ... ok
+test x369_credit_batch::tests::x369_batch_matches_original_every_member_scalar ... ok
+
+test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 11.16s
+
