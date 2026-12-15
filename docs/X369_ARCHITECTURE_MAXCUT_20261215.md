@@ -110,3 +110,9 @@ Counted graph credit now retains additive fit-role target tables and original he
 
 ### Linear-attention donor attachment
 Leech [causal_moment_scan](https://github.com/chboishabba/LeechTransformer/blob/17142bce086d39d6224c2d3ef12221000f9cc693/models/x369_fibre_attention.py) accumulates key mass and mixed K⊗V moments, then reads a normalized query contraction. Its finite specialization here takes K=e(previous token mod 3), V=e(current observed token mod 3). M is the 3×3 sum of outer products. LAST uses current token residue as query; MEAN uses the uniform query (column sums, common scale cancels). This updates only after consuming an input; no next-token target leaks. Readouts lift residue evidence onto retained lexical target support using integer factors total+1+3 M[v]. The additive prior and signed route confirmation are DASHI candidate design, not the original floating attention formula. Held credit retains all nine moments; X369ARCH2 / X369ARCHCREDIT2 are explicit new formats. This is bounded-state categorical attention, not equivalence to original QKV, trained Mamba, or sequence classification.
+
+## Independent finite-reference testing performed in author environment
+
+- 16,384 selected-route vs full-graph comparisons (2,048 synthetic count banks × eight original graph methods), 1,024 recurrent split/resume comparisons, explicit finite phase-sketch collision: PASS.
+- 24,636 prefix mixed-moment direct-scan comparisons across 512 original-token sequences, 128 disjoint-group weighted merge controls: PASS.
+- These are independent Python mathematical reference checks, not Rust execution, not the original source corpus and not an empirical quality result. The new Rust tests exercise actual 10-route selected/full proposals, moment direct-prefix equality, persistence, and credit merge/refusal. Native compiler and Agda kernel absent here; workstation assay required. No CI.

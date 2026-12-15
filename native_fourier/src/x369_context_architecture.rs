@@ -374,6 +374,7 @@ impl ArchitectureResidual{
             per_method.iter().map(|v|v.disagreements).sum::<u64>()!=credit.disagreements{
             return Err("architecture signed identity");
         }
+        let evaluation_work=work;
         let mut repeats=[0usize;2];let mut unique=[0usize;2];let mut samples=Vec::new();
         for (_,row) in dev.rows.iter().take(64){
             let prompt=&row[..row.len().saturating_sub(1).min(4)];let mut outputs=[Vec::new(),Vec::new()];
@@ -388,7 +389,7 @@ impl ArchitectureResidual{
             }
             if samples.len()<8{samples.push(format!("{{\"prompt_ids\":{:?},\"context\":{:?},\"tokens\":{:?}}}",prompt,outputs[0],outputs[1]));}
         }
-        Ok(format!("{{\"schema\":\"x369.architecture-residual.v1\",\"tokens\":{tokens},\"context_exact\":{original},\"exact\":{exact},\"gain\":{},\"loss\":{},\"disagreements\":{},\"methods\":{:?},\"interventions\":{:?},\"method_gain\":{:?},\"method_loss\":{:?},\"addresses\":{},\"cells\":{},\"training_mass\":{},\"proposed\":{},\"confirmed\":{},\"confirmation_gain\":{},\"confirmation_loss\":{},\"refinement_rounds\":{rounds},\"stable_outputs\":{stable},\"context_repeated_8gram_prompts\":{},\"repeated_8gram_prompts\":{},\"context_unique_token_sum\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
+        Ok(format!("{{\"schema\":\"x369.architecture-residual.v1\",\"tokens\":{tokens},\"context_exact\":{original},\"exact\":{exact},\"gain\":{},\"loss\":{},\"disagreements\":{},\"methods\":{:?},\"interventions\":{:?},\"method_gain\":{:?},\"method_loss\":{:?},\"addresses\":{},\"cells\":{},\"training_mass\":{},\"proposed\":{},\"confirmed\":{},\"confirmation_gain\":{},\"confirmation_loss\":{},\"refinement_rounds\":{rounds},\"stable_outputs\":{stable},\"evaluation_work\":{evaluation_work},\"total_report_work\":{work},\"context_repeated_8gram_prompts\":{},\"repeated_8gram_prompts\":{},\"context_unique_token_sum\":{},\"unique_token_sum\":{},\"samples\":[{}]}}",
             credit.gain,credit.loss,credit.disagreements,NAMES,methods,per_method.map(|v|v.gain),per_method.map(|v|v.loss),self.memory.len(),self.cells,self.mass,self.proposed,self.routes.len(),self.gain,self.loss,repeats[0],repeats[1],unique[0],unique[1],samples.join(",")))
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
@@ -466,6 +467,23 @@ mod tests{
         let merged=old.merged(ArchitectureCredit::from_source(&z,b).unwrap(),b).unwrap();
         assert_eq!(merged.snapshot(&id).unwrap(),ArchitectureCredit::from_source(&all,b).unwrap().snapshot(&id).unwrap());
         assert!(merged.merged(ArchitectureCredit::from_source(&a,b).unwrap(),b).is_err());
+    }
+    #[test]
+    fn x369_architecture_selected_dependency_matches_full_proposal(){
+        let b=Budget{cells:100000,work:10000000,scope:16};
+        let source=Source{vocab:9,rows:(0..20).map(|g|(g,(0..32).map(|i|(i*i+i*g+g)%9).collect())).collect()};
+        let geometry=Model::learn(&source,b).unwrap();
+        let c=ContextCredit::from_source(&source,b).unwrap();
+        let a=ArchitectureCredit::from_source(&source,b).unwrap();
+        let mut work=0;
+        for (k,_) in a.held.iter().take(64){
+            let r=held_state(k);let base=geometry.suffix(r.state.event.h);
+            let all=propose(&a.fit,&c.fit,&geometry,r,base,None,&mut work,b).unwrap();
+            for i in 0..N{
+                let one=propose(&a.fit,&c.fit,&geometry,r,base,Some(i),&mut work,b).unwrap();
+                assert_eq!(one.key,all.key);assert_eq!(one.ids[i],all.ids[i]);
+            }
+        }
     }
     #[test]
     fn x369_architecture_distribution_preserves_support_and_ties(){
