@@ -76,7 +76,7 @@ def validate_credit_packet(p):
         k=i*36
         if sum(counts[k:k+9])!=windows or sum(counts[k+9:k+36])!=transitions-windows:
             raise ValueError("X369 credit histogram mass")
-    rows=729 if p["schema"]=="x369.credit-future.v1" else 81
+    rows=423 if p["schema"]=="x369.credit-future.v1" else 81
     groups=(digits*rows+63)//64
     # Keep the original eight binding ABI. Only bindings 0 and 6
     # are read/written by the credit kernel. Others are inert dummies.
