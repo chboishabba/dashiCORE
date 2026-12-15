@@ -386,6 +386,7 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget,future:O
     let m=model(&a,&bank,b)?;let now=std::time::Instant::now();let mut all=TokenMetrics::default();
     let mut baseline=0;
     let(mut future_targets,mut future_misses,mut future_loss,mut objective)=(0u64,0u64,0u64,0u64);
+    let(mut full_targets,mut full_misses)=(0u64,0u64);
     for row in &c.rows{
         let ep=parallel_episode(&chart,&a,row)?;
         let z=if let Some(p)=future{
@@ -395,12 +396,26 @@ fn parallel_eval(c:&ParallelCorpus,id:&str,path:&Path,base:u32,b:Budget,future:O
             future_misses=future_misses.checked_add(x.future_misses).ok_or("evaluation miss overflow")?;
             future_loss=future_loss.checked_add(x.future_loss).ok_or("evaluation future loss overflow")?;
             objective=objective.checked_add(x.objective).ok_or("evaluation combined loss overflow")?;
+            if p.fit_prefix!=0{
+                // Evaluate every original authenticated consumer on the
+                // same frozen selected model; do not use this to refit.
+                let original=FuturePolicy{target_mask:(1<<SUPPORT_AXES)-1,fit_prefix:0,..p};
+                let demands=[original.demands(&ep,&chart)?];
+                let y=m.evaluate_future_fields(std::slice::from_ref(&ep),&demands,Some(1))?;
+                if y.token.trit_loss!=x.token.trit_loss{return fail("independent full consumer replay mismatch")}
+                full_targets=full_targets.checked_add(y.future_targets).ok_or("full evaluation target overflow")?;
+                full_misses=full_misses.checked_add(y.future_misses).ok_or("full evaluation miss overflow")?;
+            }
             x.token
         }else{m.evaluate_fields(&[ep])?};
         all.tokens+=z.tokens;all.exact+=z.exact;all.invalid+=z.invalid;all.trit_loss+=z.trit_loss;
         baseline+=row.iter().filter(|s|s.target==base).count() as u64;
     }
-    if future.is_some(){
+    if future.is_some_and(|p|p.fit_prefix!=0){
+        println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"future_loss\":{},\"combined_loss\":{},\"full_original_future_targets\":{},\"full_original_future_misses\":{},\"constant_baseline_exact\":{},\"elapsed_ns\":{}}}",
+            all.tokens,all.exact,all.invalid,all.trit_loss,future_targets,future_misses,future_loss,
+            objective,full_targets,full_misses,baseline,now.elapsed().as_nanos());
+    }else if future.is_some(){
         println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"future_loss\":{},\"combined_loss\":{},\"constant_baseline_exact\":{},\"elapsed_ns\":{}}}",
             all.tokens,all.exact,all.invalid,all.trit_loss,future_targets,future_misses,future_loss,
             objective,baseline,now.elapsed().as_nanos());
@@ -932,6 +947,31 @@ fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1);}}
 #[cfg(test)]
 mod future_source_tests{
     use super::*;
+    #[test]
+    fn learned_panel_rejects_new_original_collision_without_reusing_credit(){
+        let missing=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+        let neutral=SupportAxis{present:true,positive:false,negative:false,authenticated:true};
+        let pos=SupportAxis{positive:true,..neutral};
+        let row=|a,b|{
+            let mut axes=[missing;SUPPORT_AXES];axes[0]=a;axes[1]=b;
+            vec![ParallelStep{token:0,target:1,axes:[missing;SUPPORT_AXES]},
+                ParallelStep{token:1,target:2,axes}]
+        };
+        let c=ParallelCorpus{vocab:3,width:80,transported:true,
+            rows:vec![row(neutral,neutral),row(pos,pos),row(neutral,pos)]};
+        let p=FuturePolicy::parse_semantic(&["1".into(),"1".into(),"1".into(),"2".into()]).unwrap();
+        assert!(p.train_noncollapse(&c,2).is_ok());
+        assert!(p.train_noncollapse(&c,3).is_err());
+        let q=FuturePolicy::parse_semantic(&["1".into(),"1".into(),"3".into(),"3".into()]).unwrap();
+        assert!(q.train_noncollapse(&c,3).is_ok());
+        assert_ne!(p.arch("fixture"),q.arch("fixture"));
+        let chart=ParallelChart::new(3,80).unwrap();
+        let a=chart.transported_architecture(3).unwrap();
+        let ep=parallel_episode(&chart,&a,&c.rows[1]).unwrap();
+        assert_eq!(p.demands(&ep,&chart).unwrap().len(),5);
+        assert_eq!(q.demands(&ep,&chart).unwrap().len(),10);
+    }
+
     #[test]
     fn semantic_demand_reopens_complete_authenticated_support_not_sign_only(){
         let chart=ParallelChart::new(3,80).unwrap();
