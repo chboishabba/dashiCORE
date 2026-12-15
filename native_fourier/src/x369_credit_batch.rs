@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 pub const MEMBERS:usize=2*19683;
 pub const BINS:usize=36;
 pub const CLASSES:usize=81;
+/// Token quotient refined by both coefficients of the first history map.
+pub const FUTURE_CLASSES:usize=729;
 fn bal(x:i32)->i32{(x+1).rem_euclid(3)-1}
 #[derive(Clone,Debug)]
 pub struct BatchCredit{
@@ -91,6 +93,40 @@ impl BatchCredit{
         if values[6*w]==0{return Err("observable root route empty");}
         Ok((0..d).map(|i|Self::observable_class(self.scope(i).map(|j|values[j]))).collect())
     }
+    /// The joint observer refines the old chart by H,G, with h(x)=H+G*x.
+    /// Its image is not all 729 ambient addresses. Never invent members
+    /// for empty fibres; the original orientation and coefficients survive.
+    pub fn future_class(row:usize)->usize{
+        let c=Self::member(row);
+        let [r,a,b,_,u,_,_,_,_,_]=c.map(i32::from);
+        Self::class(row)+81*(bal(r*u*a)+1) as usize+243*(bal(u*b)+1) as usize
+    }
+    /// Unit-weight future demand for each lexical digit: first post-step
+    /// history predicts the actual second input, only on two-step rows.
+    /// The second histogram already carries both the later input and label.
+    pub fn future_class_loss(&self,digit:usize,q:usize)->u32{
+        let h=(q/81%3) as i32-1;let g=(q/243%3) as i32-1;
+        let base=digit*BINS+9;let mut loss=self.class_loss(digit,q%CLASSES);
+        for x in 0..3{for z in 0..3{
+            if bal(h+g*(x as i32-1))!=z as i32-1{
+                for y in 0..3{loss+=self.counts[base+9*x+3*z+y];}
+            }
+        }}
+        loss
+    }
+    pub fn future_reference(&self)->Vec<u32>{
+        (0..self.digits).flat_map(|i|(0..FUTURE_CLASSES).map(move |q|self.future_class_loss(i,q))).collect()
+    }
+    pub fn verify_future(&self,losses:&[u32])->Result<(),&'static str>{
+        if losses.len()!=self.digits*FUTURE_CLASSES{return Err("future quotient extent");}
+        for i in 0..self.digits{for q in 0..FUTURE_CLASSES{
+            if losses[i*FUTURE_CLASSES+q]!=self.future_class_loss(i,q){return Err("future quotient loss parity");}
+        }}
+        Ok(())
+    }
+    pub fn future_json(&self)->String{
+        self.json().replace("x369.credit-batch.v2","x369.credit-future.v1")
+    }
     pub fn class_loss(&self,digit:usize,mut q:usize)->u32{
         let mut c=[0i32;4];
         for x in &mut c{*x=(q%3) as i32-1;q/=3;}
@@ -137,33 +173,41 @@ impl BatchCredit{
     /// This is min-sum transport, not a probabilistic diffusion claim.
     pub fn quotient_optimum(&self,losses:&[u32],b:Budget)->Result<Solution,&'static str>{
         self.verify_classes(losses)?;
+        self.optimum_on_fibres(losses,b,CLASSES,Self::class)
+    }
+    pub fn future_optimum(&self,losses:&[u32],b:Budget)->Result<Solution,&'static str>{
+        self.verify_future(losses)?;
+        self.optimum_on_fibres(losses,b,FUTURE_CLASSES,Self::future_class)
+    }
+    fn optimum_on_fibres(&self,losses:&[u32],b:Budget,classes:usize,class:fn(usize)->usize)
+        ->Result<Solution,&'static str>{
         let chart=ParallelChart::new(self.vocab,self.width)?;
         let shape=chart.transported_architecture(self.vocab)?.credit_shape()?;
         let n:usize=shape.blocks.iter().map(|x|x.basis.len()).sum();
         // Conservative logical work charge: original chart classification,
         // class parity, two root messages, and original witness materialization.
-        let ops=32*MEMBERS+64*self.digits*CLASSES+4*n;
-        let cells=4*CLASSES+self.digits*CLASSES+3*n;
+        let ops=32*MEMBERS+128*self.digits*classes+4*n;
+        let cells=4*classes+self.digits*classes+3*n;
         if ops>b.work||cells>b.cells||b.scope<10||n!=6*self.width+1+2*self.digits{
             return Err("quotient contraction budget/shape");
         }
-        let mut fibres=[[(0u128,0usize);CLASSES];2];
+        let mut fibres=vec![vec![(0u128,0usize);classes];2];
         for row in 0..MEMBERS{
-            let entry=&mut fibres[row/19683][Self::class(row)];
+            let entry=&mut fibres[row/19683][class(row)];
             if entry.0==0{entry.1=row;}
             entry.0+=1;
         }
         let mut best=None::<(u64,Option<u128>,Vec<i8>)>;
-        for (route,classes) in fibres.iter().enumerate(){
+        for (route,fibre) in fibres.iter().enumerate(){
             let mut flat=vec![-1;n];let mut loss=0u64;let mut count=Some(1u128);
             for i in 0..self.digits{
-                let row=&losses[i*CLASSES..(i+1)*CLASSES];
-                let min=(0..CLASSES).filter(|&q|classes[q].0!=0).map(|q|row[q]).min().ok_or("empty route fibre")?;
+                let row=&losses[i*classes..(i+1)*classes];
+                let min=(0..classes).filter(|&q|fibre[q].0!=0).map(|q|row[q]).min().ok_or("empty route fibre")?;
                 let mut chosen=None;let mut mult=0u128;
-                for q in 0..CLASSES{
-                    if row[q]==min&&classes[q].0!=0{
-                        mult+=classes[q].0;
-                        if chosen.is_none(){chosen=Some(classes[q].1);}
+                for q in 0..classes{
+                    if row[q]==min&&fibre[q].0!=0{
+                        mult+=fibre[q].0;
+                        if chosen.is_none(){chosen=Some(fibre[q].1);}
                     }
                 }
                 loss+=u64::from(min);count=count.and_then(|x|x.checked_mul(mult));
@@ -192,6 +236,13 @@ impl BatchCredit{
         if self.digits*MEMBERS>b.cells{return Err("quotient expansion budget");}
         let classes=(0..MEMBERS).map(Self::class).collect::<Vec<_>>();
         let full=(0..self.digits).flat_map(|i|classes.iter().map(move |&q|losses[i*CLASSES+q])).collect::<Vec<_>>();
+        self.bank_from_verified_losses(&full,b)
+    }
+    pub fn future_bank(&self,losses:&[u32],b:Budget)->Result<CreditBank,&'static str>{
+        self.verify_future(losses)?;
+        if self.digits*MEMBERS>b.cells{return Err("future quotient expansion budget");}
+        let classes=(0..MEMBERS).map(Self::future_class).collect::<Vec<_>>();
+        let full=(0..self.digits).flat_map(|i|classes.iter().map(move |&q|losses[i*FUTURE_CLASSES+q])).collect::<Vec<_>>();
         self.bank_from_verified_losses(&full,b)
     }
     pub fn reference(&self)->Vec<u32>{
