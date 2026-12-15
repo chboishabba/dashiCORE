@@ -57,6 +57,29 @@ fn chart(vocab:u32)->Vec<Feature>{
 fn valid_bin(f:Feature,k:u32,vocab:u32)->bool{
     match f{Feature::Token(_)=>k==MISSING||k<vocab,Feature::Digit(..)=>k<4,Feature::Pair(..)=>k<16}
 }
+// Event contexts: root = 0; a recursive branch is 1+3*root_feature+leaf.
+// Three independent namespaces preserve fit, discovery and confirmation.
+// Packed targets in signed projections retain (suffix baseline, target).
+fn event_shape(kind:u32,code:u32,vocab:u32)->Option<u32>{
+    let (family,gate,feature)=match kind{
+        3..=102=>(0,kind-3,code),
+        128..=227=>(1,kind-128,code),
+        256..=355=>(2,kind-256,code/3),
+        _=>return None,
+    };
+    let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
+    let valid=|f:u32|f/11<3&&f%11<d;
+    if !valid(feature)||gate!=0&&!valid((gate-1)/3){return None;}
+    Some(family)
+}
+fn event_cell(family:u32,k:u32,y:u32,vocab:u32)->bool{
+    match family{
+        0=>k<4&&y<vocab,
+        1=>k<4&&(y>>16)<vocab&&(y&65535)<vocab,
+        2=>k%5==1&&(y>>16)<vocab&&(y&65535)<vocab,
+        _=>false,
+    }
+}
 impl FeatureCache{
     pub(super) fn capacity(b:Budget)->usize{MAX_CELLS.min(b.cells/32)}
     pub(super) fn empty(vocab:u32,cap:usize)->Self{
@@ -84,19 +107,23 @@ impl FeatureCache{
         for _ in 0..n{
             let kind=word(&mut r)?;let p=word(&mut r)?;let x=word(&mut r)?;let code=word(&mut r)?;
             let key=(kind,(p,x),code);
-            let feature=features.iter().copied().find(|f|f.fit_code()==code).ok_or("feature cache chart")?;
-            if kind>2||p>=vocab||x>=vocab||last.is_some_and(|z|z>=key){return Err("feature cache key");}
+            let feature=if kind<=2{Some(features.iter().copied().find(|f|f.fit_code()==code).ok_or("feature cache chart")?)}else{None};
+            let event=event_shape(kind,code,vocab);
+            if (feature.is_none()&&event.is_none())||p>=vocab||x>=vocab||last.is_some_and(|z|z>=key){return Err("feature cache key");}
             last=Some(key);
             let mut h=Some(FeatureHist::default());let mut extent=1usize;
             for role in 0..2{
                 let count=word(&mut r)? as usize;
-                if count==0||count>MAX_CELLS||cells.saturating_add(extent).saturating_add(count)>declared{
+                if (event.is_none()&&count==0)||(event.is_some()&&role==1&&count!=0)||
+                    count>MAX_CELLS||cells.saturating_add(extent).saturating_add(count)>declared{
                     return Err("feature cache histogram extent");
                 }
                 let mut prev=None;let mut mass=0u64;
                 for _ in 0..count{
                     let k=word(&mut r)?;let y=word(&mut r)?;let v=word(&mut r)? as u64;
-                    if !valid_bin(feature,k,vocab)||y>=vocab||v==0||prev.is_some_and(|z|z>=(k,y)){
+                    let valid=if let Some(f)=feature{valid_bin(f,k,vocab)&&y<vocab}
+                        else{event_cell(event.unwrap(),k,y,vocab)};
+                    if !valid||v==0||prev.is_some_and(|z|z>=(k,y)){
                         return Err("feature cache histogram order");
                     }
                     mass=mass.checked_add(v).filter(|&m|m<=2_000_000).ok_or("feature cache histogram mass")?;
@@ -140,6 +167,48 @@ impl FeatureCache{
             self.next_cells+=cells;self.next.insert(k,std::mem::take(&mut h));
         }else{self.audit.dropped+=1;}
         Ok(score)
+    }
+    // Exact additive event projection; caller supplies the original role
+    // and root/leaf restriction. Rebase-dependent projections are reusable
+    // only after checking old suffix predictions on the original rows.
+    pub(super) fn event_project<T>(&mut self,kind:u32,key:Key,code:u32,stable:bool,
+        rows:usize,delta_rows:usize,mass:u64,
+        all:impl Iterator<Item=(u32,u32,u64)>,delta:impl Iterator<Item=(u32,u32,u64)>,
+        consume:impl FnOnce(&Bins)->Result<T,&'static str>)->Result<T,&'static str>{
+        let family=event_shape(kind,code,self.vocab).ok_or("event cache chart")?;
+        let k=(kind,key,code);
+        let evaluate=|h:&FeatureHist|{
+            if !h.val.is_empty()||h.fit.values().flat_map(|c|c.values()).sum::<u64>()!=mass{
+                return Err("event cache projected mass");
+            }
+            consume(&h.fit)
+        };
+        // A second confirmation baseline consumes the same underlying
+        // group/suffix/target tensor, without appending the delta again.
+        if let Some(h)=self.next.get(&k){return evaluate(h);}
+        let old=self.old.remove(&k);
+        if let Some(h)=&old{self.old_cells-=h.cells();}
+        let prior=if stable{old}else{None};
+        let reuse=prior.is_some();
+        let mut h=prior.unwrap_or_default();
+        let mut add=|bin:u32,y:u32,n:u64|->Result<(),&'static str>{
+            if !event_cell(family,bin,y,self.vocab)||n==0||n>2_000_000{return Err("event cache projected cell");}
+            add_weight(h.fit.entry(bin).or_default(),y,n);Ok(())
+        };
+        if reuse{
+            for (bin,y,n) in delta{add(bin,y,n)?;}
+            self.audit.hits+=1;self.audit.reused_rows+=rows.checked_sub(delta_rows).ok_or("event cache delta extent")?;
+            self.audit.delta_rows+=delta_rows;
+        }else{
+            for (bin,y,n) in all{add(bin,y,n)?;}
+            self.audit.misses+=1;self.audit.rebuilt_rows+=rows;
+        }
+        let result=evaluate(&h)?;
+        let cells=h.cells();
+        if rows>=MIN_HOT_ROWS&&self.next_cells.saturating_add(self.old_cells).saturating_add(cells)<=self.cap{
+            self.next_cells+=cells;self.next.insert(k,h);
+        }else{self.audit.dropped+=1;}
+        Ok(result)
     }
     // Every old untouched entry is still valid under the disjoint union.
     // Entries in touched fibres that were no longer visited are stale and
