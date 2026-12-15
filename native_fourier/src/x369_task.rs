@@ -980,4 +980,51 @@ mod tests{
         assert!(expanded.junction.variables>18);
     }
 
+    #[test]
+    fn future_credit_uses_actual_nonlinear_route_and_retains_nonoptimal_members(){
+        use crate::x369_junction_learning::Expert;
+        let basis=|i|Basis{variables:vec![Variable::Input(i)],terms:vec![vec![0]]};
+        let constant=||Basis{variables:vec![],terms:vec![vec![]]};
+        let codes=TokenCodebook::new(vec![(0,f(&[0])),(1,f(&[1])),(2,f(&[-1]))]).unwrap();
+        let a=TaskArchitecture{network:Network{width:1,experts:vec![Expert{f:basis(0),t:basis(2)}]},
+            router:constant(),route_features:vec![vec![Binding::Constant(1)]],
+            readout:constant(),readout_features:vec![vec![Binding::Constant(0)]],
+            input_codes:codes.clone(),output_codes:codes};
+        let episode=|x|FieldEpisode{initial:vec![f(&[0])],steps:vec![(f(&[1]),0),(f(&[x]),0)]};
+        let demand=|weight|vec![FutureInputDemand{after_step:0,target_step:1,input_site:0,
+            history_terms:vec![(1,0,0)],penalty:weight}];
+        let eps=[episode(1),episode(-1)];
+        let ds=[demand(Some(2)),demand(Some(5))];
+        let b=Budget{cells:2000000,work:100000000,scope:16};
+        let shape=a.credit_shape().unwrap();
+        let mut bank=CreditBank::new(&shape,shape.blocks.len()).unwrap();
+        let (first,_,m)=a.observe_future_fields(&mut bank,&eps[..1],&ds[..1],None,b).unwrap().unwrap();
+        assert_eq!((first.optimum.loss,m.future_misses),(0,0));
+        bank=CreditBank::restore(&bank.snapshot(),2000000,16).unwrap();
+        let old=bank.snapshot();
+        let (s,model,m)=a.observe_future_fields(&mut bank,&eps[1..],&ds[1..],None,b).unwrap().unwrap();
+        assert_eq!((s.optimum.loss,m.future_misses,bank.windows()),(2,0,2));
+        assert_eq!(model.evaluate_future_fields(&eps,&ds,None).unwrap().objective,2);
+        let full=a.unroll_future_fields(&eps,&ds,None).unwrap();
+        assert_eq!(s.optimum,full.junction.solve(b).unwrap().unwrap().optimum);
+        assert_ne!(old,bank.snapshot());
+        let before=bank.snapshot();
+        assert!(a.observe_future_fields(&mut bank,&eps[..1],&ds[..1],None,
+            Budget{cells:1,work:1,scope:1}).is_err());
+        assert_eq!(bank.snapshot(),before);
+        let hard=[demand(None),demand(None)];
+        let mut empty=CreditBank::new(&shape,shape.blocks.len()).unwrap();
+        a.observe_future_fields(&mut empty,&eps[..1],&hard[..1],None,b).unwrap().unwrap();
+        let before=empty.snapshot();
+        assert!(a.observe_future_fields(&mut empty,&eps[1..],&hard[1..],None,b).unwrap().is_none());
+        assert_eq!(empty.snapshot(),before);
+        let mut invalid=demand(Some(1));invalid[0].target_step=0;
+        assert!(a.unroll_future_fields(&eps[..1],&[invalid],None).is_err());
+        // Fixed trained model sees exactly the same causal prefix for both
+        // future targets, so it cannot leak the later observation.
+        let p=model.predict_field(&eps[0].steps[0].0,&eps[0].initial).unwrap();
+        let q=model.predict_field(&eps[1].steps[0].0,&eps[1].initial).unwrap();
+        assert_eq!(p.next_history,q.next_history);
+    }
+
 }
