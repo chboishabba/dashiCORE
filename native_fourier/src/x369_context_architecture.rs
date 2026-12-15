@@ -13,8 +13,8 @@ const SCALE:u64=1<<16;
 const NAMES:[&str;N]=["recurrent","slot","hyperedge","attention","geometry","graph","refinement","context_graph","last_moment","mean_moment"];
 
 #[derive(Clone,Copy)]
-struct Recurrent{
-    state:State,
+pub(super) struct Recurrent{
+    pub(super) state:State,
     // Fixed-size causal 3-phase mod-9 summary; this is not the
     // continuous moment-attention donor or a sufficient quotient claim.
     phase:[u32;3],
@@ -24,8 +24,8 @@ struct Recurrent{
     moment:[[u32;3];3],
 }
 impl Recurrent{
-    fn empty()->Self{Self{state:State::empty(),phase:[0;3],clock:0,moment:[[0;3];3]}}
-    fn advance(&mut self,x:u32){
+    pub(super) fn empty()->Self{Self{state:State::empty(),phase:[0;3],clock:0,moment:[[0;3];3]}}
+    pub(super) fn advance(&mut self,x:u32){
         let prior=self.state.event.h.0[0];
         if prior!=MISSING{self.moment[(prior%3) as usize][(x%3) as usize]+=1;}
         let j=self.clock;self.phase[j]=(2*self.phase[j]+x%9+1)%9;
@@ -335,7 +335,7 @@ impl ArchitectureResidual{
     pub fn learn(base:&EventModel,context:&ContextResidual,credit:&ContextCredit,train:&Source,b:Budget)->Result<Self,&'static str>{
         ArchitectureCredit::from_source(train,b)?.learn(base,context,credit,b)
     }
-    fn read(&self,base:&EventModel,context:&ContextResidual,r:Recurrent,work:&mut usize,b:Budget)
+    pub(super) fn read(&self,base:&EventModel,context:&ContextResidual,r:Recurrent,work:&mut usize,b:Budget)
         ->Result<(u32,u32,Option<usize>,usize,bool),&'static str>{
         let (original,prior,_)=context.read(base,r.state,work,b)?;
         // Only the unresolved residual: do not overwrite any measured
@@ -350,6 +350,27 @@ impl ArchitectureResidual{
         let p=propose(&self.memory,&context.counts,&base.model,r,prior,Some(i as usize),work,b)?;
         if p.key!=key{return Err("architecture route mismatch");}
         let y=p.ids[i as usize];Ok((prior,y,(y!=prior).then_some(i as usize),p.rounds,p.stable))
+    }
+    // Structural PNF projection of existing typed address stalks. An absent
+    // cell is unresolved, NOT negative evidence. Counts share an original
+    // corpus, so their sum is NOT a count of independent witnesses.
+    // H9 authority and semantic predicate roles are not supplied by token rows.
+    pub(super) fn structural_support(&self,r:Recurrent,y:u32,work:&mut usize,b:Budget)
+        ->Result<[Option<u64>;6],&'static str>{
+        let keys=r.addresses();let mut out=[None;6];
+        for (i,k) in keys.iter().enumerate(){
+            charge(work,1,b)?;
+            out[i]=self.memory.get(k).and_then(|c|c.get(&y)).copied();
+        }
+        Ok(out)
+    }
+    pub(super) fn teacher_exact(&self,base:&EventModel,context:&ContextResidual,dev:&Source,
+        work:&mut usize,b:Budget)->Result<(usize,u64,u64),&'static str>{
+        if dev.vocab!=self.vocab||context.vocab!=self.vocab{return Err("architecture joint vocabulary");}
+        let mut prior=0;let mut exact=0;
+        let n=scan(dev,|_,r,y|{let (a,z,_,_,_)=self.read(base,context,r,work,b)?;
+            prior+=(a==y) as u64;exact+=(z==y) as u64;Ok(())})?;
+        Ok((n,prior,exact))
     }
     pub fn generate(&self,base:&EventModel,context:&ContextResidual,prompt:&[u32],steps:usize,b:Budget)->Result<Vec<u32>,&'static str>{
         if prompt.is_empty()||prompt.len()>4096||steps==0||steps>4096||prompt.iter().any(|&x|x>=self.vocab)||
