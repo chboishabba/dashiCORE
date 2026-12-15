@@ -1459,10 +1459,11 @@ mod tests{
         assert!(local.audit.affected_old_distinct>0);
         assert!(local.audit.unaffected_fibres>0);
         assert!(local.audit.affected_old_distinct<local.audit.retained_distinct);
-        let mut a=DiscoveryCredit::record();let mut z=DiscoveryCredit::record();
+        let mut a=DiscoveryCredit::record();let mut z=DiscoveryCredit::record_sealed();
         let expected=credit.extend_local_with(&delta,&prior,b,&mut a).unwrap().0;
         let actual=stream_local_model(&local,&delta,&prior,b,&mut z).unwrap();
         assert_eq!(a.reference_table(),z.reference_table());
+        assert_eq!(z.sealed_table().unwrap(),z.reference_table());
         assert_eq!(a.json(delta.vocab).unwrap(),z.json(delta.vocab).unwrap());
         assert_eq!(expected.snapshot(&next).unwrap(),actual.snapshot(&next).unwrap());
         let mut merged=Vec::new();
