@@ -372,16 +372,16 @@ impl TaskArchitecture{
         demands:&[Vec<FutureInputDemand>],token_penalty:Option<u64>,b:Budget)
         ->Result<Option<(Solution,TaskModel,FutureMetrics)>,&'static str>{
         let q=self.unroll_future_fields(episodes,demands,token_penalty)?;
-        let mut next=bank.clone();
-        let Some(s)=next.observe_consumers(&q.junction,q.learned_blocks,b)? else{return Ok(None)};
-        let m=self.lower_member(&s.coefficients,s.optimum,s.work)?;
-        let actual=m.evaluate_future_fields(episodes,demands,token_penalty)?;
-        let prior=bank.score_member(&s.coefficients)?.ok_or("old hard evidence lost")?;
-        if next.score_member(&s.coefficients)?!=Some(s.optimum.loss)||
-            prior.checked_add(actual.objective)!=Some(s.optimum.loss){
-            return Err("future transition replay disagrees with persistent credit");
-        }
-        *bank=next;Ok(Some((s,m,actual)))
+        bank.observe_consumers_checked(&q.junction,q.learned_blocks,b,|prior,next,s|{
+            let m=self.lower_member(&s.coefficients,s.optimum,s.work)?;
+            let actual=m.evaluate_future_fields(episodes,demands,token_penalty)?;
+            let old=prior.score_member(&s.coefficients)?.ok_or("old hard evidence lost")?;
+            if next.score_member(&s.coefficients)?!=Some(s.optimum.loss)||
+                old.checked_add(actual.objective)!=Some(s.optimum.loss){
+                return Err("future transition replay disagrees with persistent credit");
+            }
+            Ok((m,actual))
+        }).map(|v|v.map(|(s,(m,actual))|(s,m,actual)))
     }
     fn unroll_fields_inner(&self,episodes:&[FieldEpisode],penalty:Option<u64>,demand:bool)->Result<TaskAcquisition,&'static str>{
         self.unroll_fields_future_inner(episodes,penalty,demand,None)
