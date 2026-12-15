@@ -12,7 +12,43 @@ const PROMPTS:usize=64;
 const STEPS:usize=128;
 const PREFIX:usize=16;
 
+
+/// Frozen, fit-only prior from source-aligned SLR candidate occurrences.
+/// This orders existing supported alternatives; missing rows are unresolved,
+/// not refutations. It cannot introduce a token or claim semantic authority.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct PnfRank {
+    vocab:u32,
+    counts:BTreeMap<(u32,u32,u32),u64>,
+}
+impl PnfRank {
+    pub fn restore(raw:&str,id:&str)->Result<Self,&'static str>{
+        let mut lines=raw.lines();
+        let mut h=lines.next().ok_or("PNF rank header")?.split_whitespace();
+        if !snapshot_identity(id)||h.next()!=Some("X369PNFRANK1")||h.next()!=Some(id){
+            return Err("PNF rank identity");
+        }
+        let vocab:u32=number(&mut h)?;let n:usize=number(&mut h)?;
+        if h.next().is_some()||!(2..=65536).contains(&vocab)||n>2_000_000{return Err("PNF rank extent");}
+        let mut counts=BTreeMap::new();let mut total=0u64;
+        for l in lines{
+            let mut it=l.split_whitespace();
+            let a:u32=number(&mut it)?;let b:u32=number(&mut it)?;let y:u32=number(&mut it)?;let w:u64=number(&mut it)?;
+            total=total.checked_add(w).filter(|&t|t<=2_000_000).ok_or("PNF rank mass")?;
+            if it.next().is_some()||[a,b,y].iter().any(|&t|t>=vocab)||w==0||
+                counts.insert((a,b,y),w).is_some()||counts.len()>n{return Err("PNF rank row");}
+        }
+        if counts.len()!=n{return Err("PNF rank coverage");}
+        Ok(Self{vocab,counts})
+    }
+    fn score(&self,s:State,y:u32)->u64{
+        if s.depth()<2{return 0;}
+        self.counts.get(&(s.long[1],s.long[0],y)).copied().unwrap_or(0)
+    }
+}
+
 struct View<'a>{
+    semantic:Option<&'a PnfRank>,
     counts:&'a Tables,
     model:&'a Model,
     routes:&'a BTreeMap<Route,u8>,
@@ -141,9 +177,10 @@ fn choose(view:&View<'_>,trace:&Trace,r:Recurrent,raw:u32,policy:usize,
                 else if let Some((a,credit))=view.fit_architecture{a.fit_support(credit,r,y,work,b)?}
                 else{return Err("structural rollout architecture");};
             let coverage=evidence.iter().filter(|v|v.is_some()).count();
-            ranked.push((std::cmp::Reverse(coverage),i,y));
+            let semantic=view.semantic.map_or(0,|p|p.score(r.state,y));
+            ranked.push((std::cmp::Reverse(semantic),std::cmp::Reverse(coverage),i,y));
         }
-        ranked.sort_unstable();alternatives=ranked.into_iter().map(|(_,_,y)|y).collect();
+        ranked.sort_unstable();alternatives=ranked.into_iter().map(|(_,_,_,y)|y).collect();
     }
     for y in alternatives{
         let n=viable(view,trace,r,y,horizon,work,b)?;
@@ -284,7 +321,7 @@ impl RolloutPolicy{
         // route identities were previously acquired using the same
         // two held training roles; this is policy confirmation
         // conditional on those frozen routes, not a new test split.
-        let view=View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,architecture:None,structural:false,fit_architecture:None};
+        let view=View{semantic:None,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,architecture:None,structural:false,fit_architecture:None};
         let discovery=assay_groups(&view,train,0,b)?;
         let d=sum_groups(&discovery);
         let proposed=(1..POLICIES).filter(|&i|admissible(&discovery,i))
@@ -311,17 +348,28 @@ impl RolloutPolicy{
         ->Result<Vec<u32>,&'static str>{
         if prompt.is_empty()||prompt.len()>4096||steps==0||steps>4096||prompt.iter().any(|&x|x>=model.vocab)||
             base.model.pack.len()!=model.vocab as usize{return Err("rollout generation scope");}
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
+        let view=View{semantic:None,counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
         Ok(run(&view,prompt,&[],steps,self.selected,&mut 0,b)?.0)
     }
     pub fn acquire_joint(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
         a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str,b:Budget)
         ->Result<(String,String),&'static str>{
+        Self::acquire_joint_inner(base,model,credit,a,ac,train,id,b,None)
+    }
+    pub fn acquire_semantic(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
+        a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str,b:Budget,rank:&PnfRank)
+        ->Result<(String,String),&'static str>{
+        if rank.vocab!=train.vocab{return Err("PNF rank vocabulary");}
+        Self::acquire_joint_inner(base,model,credit,a,ac,train,id,b,Some(rank))
+    }
+    fn acquire_joint_inner(base:&EventModel,model:&ContextResidual,credit:&ContextCredit,
+        a:&ArchitectureResidual,ac:&ArchitectureCredit,train:&Source,id:&str,b:Budget,rank:Option<&PnfRank>)
+        ->Result<(String,String),&'static str>{
         if !snapshot_identity(id)||train.vocab!=model.vocab||credit.vocab!=model.vocab||credit.mass!=model.mass||
             train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{return Err("joint rollout lineage");}
         a.validate_fit(ac,credit)?;
         let shadow=base.event_shadow.as_ref().ok_or("joint rollout fit shadow")?;
-        let view=||View{counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
+        let view=||View{semantic:rank,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
             architecture:None,structural:false,fit_architecture:Some((a,ac))};
         let (d,dwork)=joint_groups(view(),train,0,b)?;
         let totals=joint_totals(&d);
@@ -331,19 +379,30 @@ impl RolloutPolicy{
         let (c,cwork)=joint_groups(view(),train,1,b)?;
         let selected=proposed.filter(|&i|joint_admissible(&c,i)).unwrap_or(0);
         let (mode,structural)=joint_mode(selected);
-        let policy=format!("X369PNFROLLOUT1 {id} {selected}\n");
+        let tag=if rank.is_some(){"X369PNFSEMANTIC1"}else{"X369PNFROLLOUT1"};
+        let policy=format!("{tag} {id} {selected}\n");
         let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"discovery_work\":{dwork},\"confirmation_work\":{cwork},\"discovery\":{},\"confirmation\":{}}}",
             proposed.unwrap_or(0),HORIZONS[mode],joint_group_json(&d),joint_group_json(&c));
         Ok((policy,report))
     }
     pub fn report_acquired_joint(base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,
         raw:&str,id:&str,b:Budget)->Result<String,&'static str>{
+        Self::report_joint_inner(base,model,a,dev,raw,id,b,None)
+    }
+    pub fn report_acquired_semantic(base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,
+        raw:&str,id:&str,b:Budget,rank:&PnfRank)->Result<String,&'static str>{
+        if rank.vocab!=dev.vocab{return Err("PNF rank vocabulary");}
+        Self::report_joint_inner(base,model,a,dev,raw,id,b,Some(rank))
+    }
+    fn report_joint_inner(base:&EventModel,model:&ContextResidual,a:&ArchitectureResidual,dev:&Source,
+        raw:&str,id:&str,b:Budget,rank:Option<&PnfRank>)->Result<String,&'static str>{
         let mut it=raw.split_whitespace();
-        if !snapshot_identity(id)||it.next()!=Some("X369PNFROLLOUT1")||it.next()!=Some(id){return Err("joint rollout identity");}
+        let tag=if rank.is_some(){"X369PNFSEMANTIC1"}else{"X369PNFROLLOUT1"};
+        if !snapshot_identity(id)||it.next()!=Some(tag)||it.next()!=Some(id){return Err("joint rollout identity");}
         let selected:usize=number(&mut it)?;
         if selected>=JOINT_MODES||it.next().is_some()||dev.vocab!=model.vocab{return Err("joint rollout policy");}
         let (mode,structural)=joint_mode(selected);
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
+        let view=View{semantic:rank,counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
             architecture:Some((a,model)),structural,fit_architecture:None};
         let mut work=0;let mut total=Metrics::default();let mut samples=Vec::new();
         for (_,row) in dev.rows.iter().take(PROMPTS){
@@ -365,7 +424,7 @@ impl RolloutPolicy{
             let n=row.len().saturating_sub(1).min(4);if n==0{return Err("joint rollout prompt");}
             let mut outputs=Vec::new();
             for i in 0..5{
-                let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
+                let view=View{semantic:None,counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),
                     architecture:if i>=2{Some((a,model))}else{None},structural:i==4,fit_architecture:None};
                 let policy=if i==0||i==2{0}else{self.selected};let before=work;
                 let (y,m)=run(&view,&row[..n],&row[n..],STEPS,policy,&mut work,b)?;
@@ -378,8 +437,8 @@ impl RolloutPolicy{
     pub fn report(&self,base:&EventModel,model:&ContextResidual,dev:&Source,b:Budget)->Result<String,&'static str>{
         if dev.vocab!=model.vocab{return Err("rollout development vocabulary");}
         let empty=BTreeMap::new();
-        let baseline=View{counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
-        let view=View{counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
+        let baseline=View{semantic:None,counts:&model.counts,model:&base.model,routes:&empty,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
+        let view=View{semantic:None,counts:&model.counts,model:&base.model,routes:&model.routes,weld:Some(base),architecture:None,structural:false,fit_architecture:None};
         let mut work=0;let mut totals=[Metrics::default();3];let mut samples=Vec::new();
         for (_,row) in dev.rows.iter().take(PROMPTS){
             let n=row.len().saturating_sub(1).min(4);
@@ -440,6 +499,16 @@ mod tests{
         assert!(joint_admissible(&g,5));assert_eq!(joint_mode(5),(2,true));
         g.get_mut(&4).unwrap()[5].unique=0;assert!(!joint_admissible(&g,5));
         g.remove(&4);assert!(!joint_admissible(&g,5));
+    }
+    #[test]
+    fn x369_rollout_pnf_rank_scope_and_missing(){
+        let id="a".repeat(64);
+        let raw=format!("X369PNFRANK1 {id} 8 1\n2 3 4 5\n");
+        let rank=PnfRank::restore(&raw,&id).unwrap();
+        let mut s=State::empty();s.advance(2);s.advance(3);
+        assert_eq!(rank.score(s,4),5);assert_eq!(rank.score(s,5),0);
+        assert!(PnfRank::restore(&raw,&"b".repeat(64)).is_err());
+        assert!(PnfRank::restore(&format!("{raw}2 3 4 5\n"),&id).is_err());
     }
     #[test]
     fn x369_rollout_policy_persistence(){
