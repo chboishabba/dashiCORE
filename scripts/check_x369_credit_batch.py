@@ -205,6 +205,20 @@ def main(binary,artifact_dir):
             call("parallel-future-credit-merge-range",src,i,i+1,
                  "-" if i==0 else d/"future-range0.u32",table_path,dest)
         assert (d/"future-range1.u32").read_bytes()==ff.read_bytes()
+        # Resident future table is independently verified, not rewritten
+        # by the native host merger. Test each boundary with the exact
+        # cumulative table from the independent reference.
+        for i in range(2):
+            current=d/f"future-range{i}.u32"
+            prior="-" if i==0 else d/"future-range0.u32"
+            z=call("parallel-future-credit-verify-resident-range",src,i,i+1,prior,current)[0]
+            assert z["device_cumulative_parity"] is True and z["verified_gpu_rows"]==7*423
+        changed=d/"resident-corrupt.u32"
+        bad=future.copy();bad[0,0]^=np.uint32(1);changed.write_bytes(bad.tobytes())
+        refused=subprocess.run([str(binary),"parallel-future-credit-verify-resident-range",str(src),"1","2",
+            str(d/"future-range0.u32"),str(changed)],capture_output=True,timeout=45)
+        assert refused.returncode!=0
+
         bad_future=future.copy();bad_future[0,0]^=np.uint32(1)
         bad_file=d/"bad-future.u32";bad_file.write_bytes(bad_future.tobytes())
         bad=subprocess.run([str(binary),"parallel-future-credit-commit",str(src),identity,"2",
