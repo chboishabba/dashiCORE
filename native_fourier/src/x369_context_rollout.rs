@@ -288,6 +288,28 @@ fn joint_admissible(g:&JointGroups,i:usize)->bool{
         z.unique>=a.unique&&z.supported_pairs+a.tokens/100>=a.supported_pairs&&
         z.prefix_hits+a.prefix_tokens/100>=a.prefix_hits
 }
+// A semantic candidate must improve the SAME structural horizon on
+// independent discovery/confirmation groups, not merely beat greedy.
+fn no_quality_loss(a:Metrics,z:Metrics)->bool{
+    a.prompts==z.prompts&&a.tokens==z.tokens&&a.prefix_tokens==z.prefix_tokens&&
+    z.repeated_prompts<=a.repeated_prompts&&z.repeated_grams<=a.repeated_grams&&
+    z.unique>=a.unique&&z.supported_pairs>=a.supported_pairs&&z.prefix_hits>=a.prefix_hits
+}
+fn strict_quality_gain(a:Metrics,z:Metrics)->bool{
+    no_quality_loss(a,z)&&(z.repeated_prompts<a.repeated_prompts||z.repeated_grams<a.repeated_grams||
+        z.unique>a.unique||z.supported_pairs>a.supported_pairs||z.prefix_hits>a.prefix_hits)
+}
+fn semantic_improves(control:&JointGroups,semantic:&JointGroups,i:usize)->bool{
+    if i<4||i>=JOINT_MODES||!control.keys().eq(semantic.keys()){return false;}
+    let (a,z)=(joint_totals(control)[i],joint_totals(semantic)[i]);
+    let mut positive=0;let mut negative=0;
+    for (g,rows) in control{
+        let before=rows[i];let after=semantic[g][i];
+        positive+=strict_quality_gain(before,after) as usize;
+        negative+=(!no_quality_loss(before,after)) as usize;
+    }
+    strict_quality_gain(a,z)&&positive>=2&&positive>negative
+}
 fn joint_group_json(g:&JointGroups)->String{
     let rows=g.iter().map(|(k,ms)|format!("{{\"group\":{k},\"metrics\":[{}]}}",
         ms.iter().map(|m|m.json()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>();
@@ -369,19 +391,28 @@ impl RolloutPolicy{
             train.rows.iter().map(|(g,_)|*g).collect::<BTreeSet<_>>()!=credit.groups{return Err("joint rollout lineage");}
         a.validate_fit(ac,credit)?;
         let shadow=base.event_shadow.as_ref().ok_or("joint rollout fit shadow")?;
-        let view=||View{semantic:rank,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
+        let view=|semantic|View{semantic,counts:&credit.fit,model:shadow,routes:&model.routes,weld:None,
             architecture:None,structural:false,fit_architecture:Some((a,ac))};
-        let (d,dwork)=joint_groups(view(),train,0,b)?;
+        let (d,dwork)=joint_groups(view(rank),train,0,b)?;
+        let control_d=if rank.is_some(){Some(joint_groups(view(None),train,0,b)?)}else{None};
         let totals=joint_totals(&d);
-        let proposed=(1..JOINT_MODES).filter(|&i|joint_admissible(&d,i))
+        let proposed=(1..JOINT_MODES).filter(|&i|joint_admissible(&d,i)&&
+            control_d.as_ref().map_or(true,|(g,_)|i>=4&&semantic_improves(g,&d,i)))
             .min_by_key(|&i|(totals[i].repeated_prompts,totals[i].repeated_grams,
                 std::cmp::Reverse(totals[i].supported_pairs),std::cmp::Reverse(totals[i].unique),i));
-        let (c,cwork)=joint_groups(view(),train,1,b)?;
-        let selected=proposed.filter(|&i|joint_admissible(&c,i)).unwrap_or(0);
+        let (c,cwork)=joint_groups(view(rank),train,1,b)?;
+        let control_c=if rank.is_some(){Some(joint_groups(view(None),train,1,b)?)}else{None};
+        let selected=proposed.filter(|&i|joint_admissible(&c,i)&&
+            control_c.as_ref().map_or(true,|(g,_)|semantic_improves(g,&c,i))).unwrap_or(0);
         let (mode,structural)=joint_mode(selected);
         let tag=if rank.is_some(){"X369PNFSEMANTIC1"}else{"X369PNFROLLOUT1"};
         let policy=format!("{tag} {id} {selected}\n");
-        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"discovery_work\":{dwork},\"confirmation_work\":{cwork},\"discovery\":{},\"confirmation\":{}}}",
+        let controls=match (&control_d,&control_c){
+            (Some((d,dw)),Some((c,cw)))=>format!("{{\"discovery_work\":{dw},\"confirmation_work\":{cw},\"discovery\":{},\"confirmation\":{}}}",joint_group_json(d),joint_group_json(c)),
+            _=>"null".to_owned(),
+        };
+        let report=format!("{{\"schema\":\"x369.pnf-joint-acquisition.v1\",\"proposed\":{},\"selected\":{selected},\"horizon\":{},\"structural\":{structural},\"semantic_candidate\":{},\"semantic_admitted\":{},\"same_horizon_controls\":{controls},\"discovery_work\":{dwork},\"confirmation_work\":{cwork},\"discovery\":{},\"confirmation\":{}}}",
+            proposed.unwrap_or(0),HORIZONS[mode],rank.is_some(),rank.is_some()&&selected>=4,joint_group_json(&d),joint_group_json(&c));
             proposed.unwrap_or(0),HORIZONS[mode],joint_group_json(&d),joint_group_json(&c));
         Ok((policy,report))
     }
@@ -499,6 +530,16 @@ mod tests{
         assert!(joint_admissible(&g,5));assert_eq!(joint_mode(5),(2,true));
         g.get_mut(&4).unwrap()[5].unique=0;assert!(!joint_admissible(&g,5));
         g.remove(&4);assert!(!joint_admissible(&g,5));
+    }
+    #[test]
+    fn x369_rollout_semantic_requires_paired_gain(){
+        let raw=Metrics{prompts:1,tokens:128,repeated_prompts:1,repeated_grams:8,unique:20,supported_pairs:100,prefix_tokens:16,prefix_hits:3,..Metrics::default()};
+        let improved=Metrics{repeated_prompts:0,repeated_grams:0,..raw};
+        let a=BTreeMap::from([(0,[raw;JOINT_MODES]),(5,[raw;JOINT_MODES])]);
+        let mut z=a.clone();z.get_mut(&0).unwrap()[4]=improved;z.get_mut(&5).unwrap()[4]=improved;
+        assert!(semantic_improves(&a,&z,4));
+        assert!(!semantic_improves(&a,&a,4));assert!(!semantic_improves(&a,&z,1));
+        z.get_mut(&5).unwrap()[4].unique=0;assert!(!semantic_improves(&a,&z,4));
     }
     #[test]
     fn x369_rollout_pnf_rank_scope_and_missing(){
