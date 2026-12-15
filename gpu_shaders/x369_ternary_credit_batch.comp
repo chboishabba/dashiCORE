@@ -11,13 +11,29 @@ void main(){
  uint i=gl_GlobalInvocationID.x;
  if(i>=p.digits*p.rows)return;
  uint site=i/p.rows,q=i%p.rows;
- int e=int(q%3u)-1;q/=3u;
- int v=int(q%3u)-1;q/=3u;
- int j=int(q%3u)-1;q/=3u;
- int k=int(q%3u)-1;q/=3u;
- int h=int(q%3u)-1;q/=3u;
- int g=int(q%3u)-1;
+ int e,v,j,k,h=0,g=0;
  uint future_misses=0u;
+ if(p.rows==423u){
+  if(q>=405u){
+   q-=405u;e=int(q%3u)-1;h=int(q/3u%3u)-1;g=2*int(q/9u)-1;
+   v=0;j=e;k=0;
+  }else{
+   v=0;
+   if(q>=81u){
+    q-=81u;uint block=q/81u;q%=81u;
+    v=2*int(block%2u)-1;g=2*int(block/2u)-1;
+   }
+   e=int(q%3u)-1;q/=3u;
+   j=int(q%3u)-1;q/=3u;
+   k=int(q%3u)-1;q/=3u;
+   h=int(q%3u)-1;
+  }
+ }else{
+  e=int(q%3u)-1;q/=3u;
+  v=int(q%3u)-1;q/=3u;
+  j=int(q%3u)-1;q/=3u;
+  k=int(q%3u)-1;
+ }
  uint base=site*36u;uint hits=0u;
  for(int x=0;x<3;x++){
   int y=bal(e+v*(x-1))+1;
@@ -25,7 +41,7 @@ void main(){
   for(int z=0;z<3;z++){
    int y2=bal(j+k*(x-1)+v*(z-1))+1;
    hits+=counts[base+9u+uint(9*x+3*z+y2)];
-   if(p.rows==729u && bal(h+g*(x-1))!=z-1){
+   if(p.rows==423u && bal(h+g*(x-1))!=z-1){
     for(int target=0;target<3;target++)future_misses+=counts[base+9u+uint(9*x+3*z+target)];
    }
   }
