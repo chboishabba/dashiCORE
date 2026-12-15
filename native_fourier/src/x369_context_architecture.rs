@@ -7,10 +7,10 @@ use super::*;
 type Address=[u32;6];
 type Memory=BTreeMap<Address,Counts>;
 type GateKey=[u8;4];
-const N:usize=8;
+const N:usize=10;
 const MAX_ROUNDS:usize=3;
 const SCALE:u64=1<<16;
-const NAMES:[&str;N]=["recurrent","slot","hyperedge","attention","geometry","graph","refinement","context_graph"];
+const NAMES:[&str;N]=["recurrent","slot","hyperedge","attention","geometry","graph","refinement","context_graph","last_moment","mean_moment"];
 
 #[derive(Clone,Copy)]
 struct Recurrent{
@@ -19,12 +19,25 @@ struct Recurrent{
     // continuous moment-attention donor or a sufficient quotient claim.
     phase:[u32;3],
     clock:usize,
+    // Finite one-hot specialization of Leech causal_moment_scan.
+    // M[q,v] is the additive mixed moment; row sums are key mass.
+    moment:[[u32;3];3],
 }
 impl Recurrent{
-    fn empty()->Self{Self{state:State::empty(),phase:[0;3],clock:0}}
+    fn empty()->Self{Self{state:State::empty(),phase:[0;3],clock:0,moment:[[0;3];3]}}
     fn advance(&mut self,x:u32){
+        let prior=self.state.event.h.0[0];
+        if prior!=MISSING{self.moment[(prior%3) as usize][(x%3) as usize]+=1;}
         let j=self.clock;self.phase[j]=(2*self.phase[j]+x%9+1)%9;
         self.clock=(j+1)%3;self.state.advance(x);
+    }
+    fn moment_read(&self,mean:bool)->[u64;3]{
+        if mean{
+            std::array::from_fn(|v|self.moment.iter().map(|row|row[v] as u64).sum())
+        }else{
+            let x=self.state.event.h.0[0];
+            if x==MISSING{[0;3]}else{self.moment[(x%3) as usize].map(|n|n as u64)}
+        }
     }
     fn addresses(&self)->[Address;6]{
         let h=self.state.event.h.0;let slots=self.state.event.bank;
@@ -102,12 +115,24 @@ fn propose(memory:&Memory,contexts:&Tables,geometry:&Model,r:Recurrent,base:u32,
         if let Some(c)=memory.get(&keys[i]){ids[i]=top(&normalized(c,work,b)?,base);}
         return Ok(Proposal{key,ids,rounds:0,stable:false});
     }
-    let needs_geometry=all||matches!(wanted,Some(4|7));
+    let needs_geometry=all||matches!(wanted,Some(4|7|8|9));
     let mut geometry_mix=Distribution::new();
     if needs_geometry{
         geometry_mix=geometry_distribution(contexts,geometry,r,work,b)?;
         ids[4]=top(&geometry_mix,base);
-        if wanted==Some(4){return Ok(Proposal{key,ids,rounds:0,stable:false});}
+        if all||matches!(wanted,Some(8|9)){
+            // LAST and MEAN contract the same retained moments. Lift
+            // residue evidence onto ORIGINAL lexical target support.
+            for i in 8..10{
+                if !all&&wanted!=Some(i){continue;}
+                let m=r.moment_read(i==9);let total=m.iter().sum::<u64>();
+                if total==0{ids[i]=ids[4];continue;}
+                charge(work,geometry_mix.len()+1,b)?;
+                ids[i]=geometry_mix.iter().map(|(&y,&v)|(y,v*(total+1+3*m[(y%3) as usize])))
+                    .max_by_key(|&(y,v)|(v,std::cmp::Reverse(y))).map_or(base,|x|x.0);
+            }
+        }
+        if matches!(wanted,Some(4|8|9)){return Ok(Proposal{key,ids,rounds:0,stable:false});}
     }
     let mut nodes=Vec::with_capacity(6);
     for k in keys{
@@ -174,14 +199,14 @@ pub struct ArchitectureResidual{
 // Counted original held states are sufficient for this particular
 // architecture family: future alternative state updates are not learned
 // from them. New feature families require original chronological evidence.
-type HeldKey=(u32,Context,[u32;3],[u32;3],u8,u32);
+type HeldKey=(u32,Context,[u32;3],[u32;3],u8,u32,[[u32;3];3]);
 pub struct ArchitectureCredit{
     vocab:u32,fit:Memory,fit_cells:usize,fit_mass:usize,mass:usize,
     groups:BTreeSet<u32>,held:BTreeMap<HeldKey,u64>,
 }
 fn held_state(k:&HeldKey)->Recurrent{
     let mut state=State::held(k.1);state.event.bank=k.2;
-    Recurrent{state,phase:k.3,clock:k.4 as usize}
+    Recurrent{state,phase:k.3,clock:k.4 as usize,moment:k.6}
 }
 impl ArchitectureCredit{
     pub fn from_source(train:&Source,b:Budget)->Result<Self,&'static str>{
@@ -192,7 +217,7 @@ impl ArchitectureCredit{
             if role(g)==2{
                 out.fit_mass+=1;insert(&mut out.fit,r,y,1,&mut out.fit_cells,b)?;
             }else{
-                *out.held.entry((g,r.state.long,r.state.event.bank,r.phase,r.clock as u8,y)).or_default()+=1;
+                *out.held.entry((g,r.state.long,r.state.event.bank,r.phase,r.clock as u8,y,r.moment)).or_default()+=1;
             }
             if out.fit_cells+out.held.len()>b.cells{return Err("architecture credit cells");}
             Ok(())
@@ -246,7 +271,7 @@ impl ArchitectureCredit{
     }
     pub fn snapshot(&self,id:&str)->Result<Vec<u8>,&'static str>{
         let fit=encode_architecture(id,self.vocab,&self.fit,&BTreeMap::new(),self.fit_cells,self.fit_mass,0,0,0)?;
-        let mut out=format!("X369ARCHCREDIT1 {id} {} {} {} {} {}\n",self.vocab,self.mass,self.groups.len(),self.held.len(),fit.len()).into_bytes();
+        let mut out=format!("X369ARCHCREDIT2 {id} {} {} {} {} {}\n",self.vocab,self.mass,self.groups.len(),self.held.len(),fit.len()).into_bytes();
         out.extend(fit);
         for &g in &self.groups{out.extend(g.to_le_bytes());}
         for (k,&n) in &self.held{
@@ -256,13 +281,14 @@ impl ArchitectureCredit{
             for x in k.2{out.extend(x.to_le_bytes());}
             for x in k.3{out.push(x as u8);}
             out.push(k.4);out.extend((k.5 as u16).to_le_bytes());out.extend((n as u32).to_le_bytes());
+            for row in k.6{for x in row{out.extend(x.to_le_bytes());}}
         }
         Ok(out)
     }
     pub fn restore(raw:&[u8],id:&str,b:Budget)->Result<Self,&'static str>{
         let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<256).ok_or("architecture credit header")?;
         let mut it=std::str::from_utf8(&raw[..nl]).map_err(|_|"architecture credit header")?.split_whitespace();
-        if !snapshot_identity(id)||it.next()!=Some("X369ARCHCREDIT1")||it.next()!=Some(id){return Err("architecture credit identity");}
+        if !snapshot_identity(id)||it.next()!=Some("X369ARCHCREDIT2")||it.next()!=Some(id){return Err("architecture credit identity");}
         let vocab:u32=number(&mut it)?;let mass:usize=number(&mut it)?;let ng:usize=number(&mut it)?;
         let nh:usize=number(&mut it)?;let bytes:usize=number(&mut it)?;
         let mut body=&raw[nl+1..];
@@ -284,7 +310,9 @@ impl ArchitectureCredit{
             }
             let mut phase=[0;3];for x in &mut phase{*x=take::<1>(&mut body)?[0] as u32;if *x>=9{return Err("architecture held phase");}}
             let clock=take::<1>(&mut body)?[0];let y=u16::from_le_bytes(take(&mut body)?) as u32;let n=u32::from_le_bytes(take(&mut body)?) as usize;
-            if clock>=3||y>=vocab||n==0||held.insert((g,long,banks,phase,clock,y),n as u64).is_some(){return Err("architecture held cell");}
+            let mut moment=[[0u32;3];3];let mut moment_mass=0u64;
+            for row in &mut moment{for x in row{*x=u32::from_le_bytes(take(&mut body)?);moment_mass+=*x as u64;}}
+            if clock>=3||y>=vocab||n==0||moment_mass>4095||held.insert((g,long,banks,phase,clock,y,moment),n as u64).is_some(){return Err("architecture held cell");}
             total=total.checked_add(n).filter(|&x|x<=mass).ok_or("architecture held mass")?;
         }
         if total!=mass||!body.is_empty(){return Err("architecture credit coverage");}
@@ -294,7 +322,7 @@ impl ArchitectureCredit{
 fn encode_architecture(id:&str,vocab:u32,memory:&Memory,routes:&BTreeMap<GateKey,u8>,cells:usize,mass:usize,
     proposed:usize,gain:u64,loss:u64)->Result<Vec<u8>,&'static str>{
     if !snapshot_identity(id){return Err("architecture identity");}
-    let mut out=format!("X369ARCH1 {id} {} {} {} {} {} {} {} {}\n",vocab,memory.len(),cells,mass,routes.len(),proposed,gain,loss).into_bytes();
+    let mut out=format!("X369ARCH2 {id} {} {} {} {} {} {} {} {}\n",vocab,memory.len(),cells,mass,routes.len(),proposed,gain,loss).into_bytes();
     for (k,c) in memory{
         for x in k{out.extend(x.to_le_bytes());}
         out.extend((c.len() as u32).to_le_bytes());
@@ -369,7 +397,7 @@ impl ArchitectureResidual{
     pub fn restore(raw:&[u8],id:&str,b:Budget)->Result<Self,&'static str>{
         let nl=raw.iter().position(|&x|x==b'\n').filter(|&n|n<256).ok_or("architecture header")?;
         let mut it=std::str::from_utf8(&raw[..nl]).map_err(|_|"architecture header")?.split_whitespace();
-        if !snapshot_identity(id)||it.next()!=Some("X369ARCH1")||it.next()!=Some(id){return Err("architecture identity");}
+        if !snapshot_identity(id)||it.next()!=Some("X369ARCH2")||it.next()!=Some(id){return Err("architecture identity");}
         let vocab:u32=number(&mut it)?;let nk:usize=number(&mut it)?;let cells:usize=number(&mut it)?;
         let mass:usize=number(&mut it)?;let nr:usize=number(&mut it)?;let proposed:usize=number(&mut it)?;
         let gain:u64=number(&mut it)?;let loss:u64=number(&mut it)?;
@@ -414,6 +442,19 @@ mod tests{
         assert!(ArchitectureResidual::restore(&raw[..raw.len()-1],&id,b).is_err());
         assert!(a.phase.iter().all(|&x|x<9));
         let mut z=a;z.advance(2);assert_eq!(z.state.event.h.0[0],2);
+    }
+    #[test]
+    fn x369_architecture_categorical_moment_matches_direct_prefix(){
+        let row=(0..120).map(|i|(i*i+2*i)%17).collect::<Vec<u32>>();
+        let mut state=Recurrent::empty();
+        for (i,&x) in row.iter().enumerate(){
+            state.advance(x);
+            let mut direct=[[0u32;3];3];
+            for p in row[..=i].windows(2){direct[(p[0]%3) as usize][(p[1]%3) as usize]+=1;}
+            assert_eq!(state.moment,direct);
+            assert_eq!(state.moment_read(false),direct[(x%3) as usize].map(|v|v as u64));
+            assert_eq!(state.moment_read(true),std::array::from_fn(|v|direct.iter().map(|r|r[v] as u64).sum::<u64>()));
+        }
     }
     #[test]
     fn x369_architecture_counted_disjoint_credit(){

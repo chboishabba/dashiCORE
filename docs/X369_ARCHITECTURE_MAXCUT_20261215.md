@@ -22,9 +22,9 @@ audit of all other branches. Existing owner names alone are not acceptance.
 | Category / node | Existing owner(s) | Actual residual obligation |
 |---|---|---|
 | Token embedding, positions, unembedding, normalization, MLP, QKV attention | Leech models/model.py (LeechGPT/LeechBlock/LeechAttention); Core x369_task.rs TokenCodebook/TaskModel, x369.rs Field | Original fitted continuous operator equivalence not established; reuse codebook/selected geometry and exact integer normalization in categorical graph |
-| LAST/EOS, MEAN, sequence pooling | Leech x369_fibre_attention.py FibreState/MomentState/causal_moment_scan; core context residual | Typed sequence-level endpoint supervision and LAST/MEAN ablations open |
+| LAST/EOS, MEAN, sequence pooling | Leech x369_fibre_attention.py FibreState/MomentState/causal_moment_scan; core context residual | native LAST-query and MEAN moment candidates attached; typed sequence-level endpoint supervision open |
 | Context compression, landmarks, KV, cross-attention | FibreState, MomentState, causal_moment_scan, x369_context_residual.rs; Agda MultiResolutionAttentionFutureSufficiencyExact, X369ConsumerSufficientCompressionNoGoExact | Query-indexed sparse evidence pooling added; actual fixed-size sufficient compression/landmark equivalence open |
-| Recurrent/LSTM/GRU/SSM/S4/Mamba/RWKV/linear attention | Leech x369_fixed_recurrent_executor.py, x369_connectome_recurrent.py, x369_fibre_attention.py; Core EventState, retained session; Agda X369IndexedRecurrentResidualWeldExact | New bounded causal phase state and learned readouts; literal learned gates/state-space/linear moment transport into resident learner open |
+| Recurrent/LSTM/GRU/SSM/S4/Mamba/RWKV/linear attention | Leech x369_fixed_recurrent_executor.py, x369_connectome_recurrent.py, x369_fibre_attention.py; Core EventState, retained session; Agda X369IndexedRecurrentResidualWeldExact | New bounded causal phase and exact categorical mixed-moment state/readouts; literal learned gates/state-space and fitted floating moment transport into resident learner open |
 | NTM/DNC, memory network, kNN-LM | Core EventCredit, ContextCredit, EventState bank, x369_constituent.rs addresses; Agda MemoryFibre, MemoryCommandSeparationExact | Addressed target memory/slot reads added; learned writes, nearest-neighbor metric and external memory budget open |
 | Slot/object binding, capsules | EventState banks; Leech x369_binary_hyperfabric.py, x369_fibre_tree.py; Agda DepthWheelMemoryHyperfabric | Fixed slot and cross-slot hyperedges added; learned object binding and capsule routing-by-agreement open |
 | Graph/GNN, hypergraph, sets | Leech x369_connectome_recurrent.py and x369_binary_hyperfabric.py; Core x369_junction_learning.rs and x369_constituent.rs Fabric/Attachment/consumer_mask | Original-target bipartite message passing and higher-arity cells added; actual arbitrary graph/learned incidence and constituent lowering open |
@@ -42,9 +42,9 @@ addressed target evidence -> candidate readout. Existing non-suffix and
 context interventions are preserved. Shared witness is an original vocabulary
 target, not an abstract neuron label.
 
-Eight candidate readouts: recurrent; slot; hyperedge; addressed attention;
+Ten candidate readouts: recurrent; slot; hyperedge; addressed attention;
 context plus selected geometry; bipartite message passing; bounded refinement;
-normalized context/geometry/graph mixture. All count tables are built on
+normalized context/geometry/graph mixture; LAST-query and MEAN recurrent mixed-moment pooling. All count tables are built on
 role 2; roles 0 and 1 propose and confirm; all original training groups
 refit only after freezing routes. Earlier context routes used these roles;
 this is not an independent test of complete-model selection. At inference
@@ -107,3 +107,6 @@ CognitiveResearchSources attribution. No new DOI claimed for those modules.
 Formal companion: [X369DistributionArchitectureFederationExact.agda](https://github.com/chboishabba/dashi_agda/blob/9a56852626192c48c776b10fb5265c73a04c39c5/DASHI/Cognition/PNF/X369DistributionArchitectureFederationExact.agda), reuses inputIndexedTraceDescent. A gate, both readouts, and next state must descend together. A finite pooled-code collision refutes future sufficiency when addressed memory distinguishes it. Agda kernel execution open.
 
 Counted graph credit now retains additive fit-role target tables and original held tuples (group, 16-token suffix, 3 event banks, 3 phase registers, clock, target). Extend merges disjoint groups without replaying old fit rows, then reacquires routes against the new admitted context/weld shadows. This is specific to the present address families, not a proof of sufficient compression for arbitrary new features. Rust tests assert canonical one-shot/merged credit parity and repeated-group refusal. Native extension command history-weld-architecture-extend takes old credit, delta, old identity, new identity, new admitted base, new context model, new context credit, output, budget; caller owns original source lineage.
+
+### Linear-attention donor attachment
+Leech [causal_moment_scan](https://github.com/chboishabba/LeechTransformer/blob/17142bce086d39d6224c2d3ef12221000f9cc693/models/x369_fibre_attention.py) accumulates key mass and mixed K⊗V moments, then reads a normalized query contraction. Its finite specialization here takes K=e(previous token mod 3), V=e(current observed token mod 3). M is the 3×3 sum of outer products. LAST uses current token residue as query; MEAN uses the uniform query (column sums, common scale cancels). This updates only after consuming an input; no next-token target leaks. Readouts lift residue evidence onto retained lexical target support using integer factors total+1+3 M[v]. The additive prior and signed route confirmation are DASHI candidate design, not the original floating attention formula. Held credit retains all nine moments; X369ARCH2 / X369ARCHCREDIT2 are explicit new formats. This is bounded-state categorical attention, not equivalence to original QKV, trained Mamba, or sequence classification.
