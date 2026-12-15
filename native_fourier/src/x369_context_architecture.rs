@@ -466,6 +466,34 @@ mod tests{
         let mut z=a;z.advance(2);assert_eq!(z.state.event.h.0[0],2);
     }
     #[test]
+    fn x369_architecture_branch_replays_same_full_state_and_structural_support(){
+        let b=Budget{cells:10000,work:100000,scope:16};
+        let prefix=[1,2,0,4,3,2,1,0,3,4,0,1,2,3,4,1,2,0,3,4];
+        let mut root=Recurrent::empty();for x in prefix{root.advance(x);}
+        let mut memory=Memory::new();let mut cells=0;
+        insert(&mut memory,root,1,3,&mut cells,b).unwrap();
+        let m=ArchitectureResidual{vocab:5,memory,routes:BTreeMap::new(),cells,mass:3,proposed:0,gain:0,loss:0};
+        let mut work=0;
+        assert_eq!(m.structural_support(root,1,&mut work,b).unwrap(),[Some(3);6]);
+        assert_eq!(m.structural_support(root,2,&mut work,b).unwrap(),[None;6]);
+        assert_eq!(work,12);
+        assert!(m.structural_support(root,1,&mut 0,Budget{work:5,..b}).is_err());
+        for first in 0..5{
+            let mut branch=root;
+            let suffix=[first,2,3,4,1,0,2,3];
+            for x in suffix{branch.advance(x);}
+            let mut direct=Recurrent::empty();
+            for x in prefix.into_iter().chain(suffix){direct.advance(x);}
+            assert_eq!(branch.state.long,direct.state.long);
+            assert_eq!(branch.state.event.bank,direct.state.event.bank);
+            assert_eq!(branch.phase,direct.phase);
+            assert_eq!(branch.clock,direct.clock);
+            assert_eq!(branch.moment,direct.moment);
+            assert_eq!(branch.addresses(),direct.addresses());
+        }
+        assert_eq!(root.state.long[0],4);
+    }
+    #[test]
     fn x369_architecture_categorical_moment_matches_direct_prefix(){
         let row=(0..120).map(|i|(i*i+2*i)%17).collect::<Vec<u32>>();
         let mut state=Recurrent::empty();
