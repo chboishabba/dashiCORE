@@ -116,3 +116,72 @@ Leech [causal_moment_scan](https://github.com/chboishabba/LeechTransformer/blob/
 - 16,384 selected-route vs full-graph comparisons (2,048 synthetic count banks × eight original graph methods), 1,024 recurrent split/resume comparisons, explicit finite phase-sketch collision: PASS.
 - 24,636 prefix mixed-moment direct-scan comparisons across 512 original-token sequences, 128 disjoint-group weighted merge controls: PASS.
 - These are independent Python mathematical reference checks, not Rust execution, not the original source corpus and not an empirical quality result. The new Rust tests exercise actual 10-route selected/full proposals, moment direct-prefix equality, persistence, and credit merge/refusal. Native compiler and Agda kernel absent here; workstation assay required. No CI.
+
+
+## PNF hyperfabric / joint trajectory tranche — 2026-12-15
+
+Operator-reported frozen controls (not re-executed in author environment):
+context exact 7285/16128, architecture 7332/16128; context rollout
+0 repeated 8-grams, 4974 summed unique tokens, 8187 supported pairs.
+Keep both prior checkpoint families immutable.
+
+The canonical semantic owners remain DASHI.Reasoning.TypedHyperfabricCore,
+DASHI.Cognition.PNF.PNFEvidenceHyperformalism, EvidenceHorizon369,
+NumericHyperfabric, MemoryFibre, LearningAlgebra,
+DASHI.Unified.PNFHyperfabric and PredicateNormalWorldModelCore.
+Source of actual PNF predicates remains SensibLaw's shared reducer, not
+a new language-model-specific parser:
+https://github.com/chboishabba/SensibLaw/blob/f9c4670ef04b40e8153caa7dd00fa1eba7013ef4/docs/pnf_itir_primer.md
+and the existing numeric compiler contract. Preserve source identity,
+roles, temporal revision and authority boundaries. Sheaf-hypergraph
+restriction pattern attribution remains Duta, Cassarà, Silvestri and Liò,
+arXiv:2309.17116. Original Leech-LILA: Anatolii Kornienko,
+DOI 10.5281/zenodo.18784424.
+
+Implemented source-level:
+- One Recurrent transition and architecture readout in speculative and
+  committed rollout. Original context controls remain explicit.
+- Typed six-address structural evidence projection uses existing tables.
+  Unobserved incidence remains unresolved; overlapping support counts are
+  not independent witnesses. This does not create predicate roles or H9.
+- Fit-only architecture/context readout using existing frozen route
+  identities; choose among seven policy modes (greedy, horizons 1/4/8,
+  structural-evidence orderings at 1/4/8). Only discovery winner can be
+  confirmed; no development selection. Prior routes used the same held
+  roles, so confirmation is conditional, not a fresh test split.
+- Persist group-indexed outcome receipts and policy before development;
+  bind original chronological source, architecture credit replay, context
+  and policy hashes. No claim of additive new-source trajectory-credit
+  extension or per-edge semantic learning.
+- Demand-first provenance reopening: selected initial development
+  readout/address queries checked against one pass of original admitted
+  chronological training evidence, with exact count and first original
+  group / scan ordinal. No duplicate persistent graph.
+- Factorial controls, separate structural ordering and separately acquired
+  joint policy. Preserve exact teacher-forced classifier and compare
+  supported pairs, repetition, diversity, prefix hits and charged work.
+  Quality pass separate from execution and never silently inferred.
+- Formal companion on dashi_agda research branch:
+  X369DistributionArchitectureFederationExact now includes autoregressive
+  candidate replay and canonical PNF compatible-section attachment boundary.
+
+Independent author-environment reference check: 6144 full-state branch
+vs direct-prefix comparisons (2048 random prefixes, three horizons);
+four group-admission cases including negative controls passed. These are
+Python finite references, not Rust/Agda kernel executions. Native
+regression tests written; compiler unavailable in author environment.
+No CI, driver qualification, GPU execution or new-source claim.
+
+Open: actual aligned original PNF predicate and role import from SLR
+(source spans and token alignment not present in X369HISTORY1);
+semantic relation learning and section transport; incremental disjoint
+trajectory credit; learned memory writes/object binding, arbitrary graph
+topology and continuous/fitted operator equivalence; semantic and
+multimodal qualification; resident GPU lowering. Do not promote
+structural incidence into semantic truth. Keep existing resident branch.
+
+Consolidated native assay source: scripts/x369_pnf_joint_assay.py.
+It accepts handoff, context-receipt, architecture-receipt, rollout-receipt,
+and output; all frozen files must be available. Native and Agda execution
+remain outstanding. This is one joint host qualification, not completion
+of the semantic/resident architecture.
