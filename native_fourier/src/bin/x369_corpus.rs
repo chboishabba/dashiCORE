@@ -1223,22 +1223,22 @@ fn run()->R<()>{
             let old_id=if planning{&args[4]}else{&args[5]};
             let b=if planning{budget(&args[6..9])?}else{budget(&args[9..12])?};
             let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
-            let mut credit=EventCredit::restore(&bytes(&args[1],128<<20)?,old_id)?;
+            let retained=Path::new(&args[1]);
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             if planning{
-                let packet=credit.discovery_plan_local(delta,&prior,b)?;
+                let (packet,audit)=EventCredit::discovery_plan_streamed(retained,old_id,delta,&prior,b)?;
+                eprintln!("stream retained={} distinct={} affected_old={} affected_new={} delta={} reused_fibres={} affected_fibres={}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres);
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[5])?;
                 f.write_all(packet.as_bytes())?;f.sync_all()?;return Ok(());
             }
             let dev=parse(&bytes(&args[4],64<<20)?)?;let id=&args[6];let path=Path::new(&args[8]);
             if !identity(id){return fail("local device continuation identity");}
-            let m=credit.learn_device_local(delta,&prior,b,&bytes(&args[7],DISCOVERY_TABLE_BYTES)?)?;
+            let (m,audit)=EventCredit::learn_device_streamed(retained,old_id,delta,&prior,b,&bytes(&args[7],DISCOVERY_TABLE_BYTES)?,&path.with_extension("credit"),id)?;
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("local device continuation parity");}
-            for (p,bytes) in [(path.to_path_buf(),raw.into_bytes()),(path.with_extension("credit"),credit.snapshot(id)?)]{
-                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
-                f.write_all(&bytes)?;f.sync_all()?;drop(f);
-            }
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(raw.as_bytes())?;f.sync_all()?;drop(f);
+            eprintln!("stream retained={} distinct={} affected_old={} affected_new={} delta={} reused_fibres={} affected_fibres={}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres);
             println!("{}",report);Ok(())
         },
         Some("history-credit-extend-local") if args.len()==12=>{

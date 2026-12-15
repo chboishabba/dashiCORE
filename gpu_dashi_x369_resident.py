@@ -15,13 +15,32 @@ from gpu_vulkan_dispatcher import vk,_write_buffer,_read_buffer
 
 from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_history_discovery_packet,history_discovery_pages,validate_generation_packet,validate_weld_generation_packet,validate_block_packet,validate_repair_packet
 
+def discovery_workspace_capacity(packets):
+    """One physical working set for sequential independently bound shards.
+
+    Inspect validated pages one shard at a time; never combine decision
+    prefixes or treat the total logical program as one physical allocation.
+    """
+    source=scratch=scores=groups=0;chart=None
+    for packet in packets:
+        pages,extent=history_discovery_pages(packet)
+        here=(pages[0]["vocab"],pages[0]["digits"])
+        if chart is not None and chart!=here:raise ValueError("mixed discovery workspace charts")
+        chart=here
+        scores=max(scores,12*extent["candidate_count"])
+        for page in pages:
+            x,_,push=validate_history_discovery_packet(page)[2][0]
+            source=max(source,x.nbytes);scratch=max(scratch,12*push[0]);groups=max(groups,push[3])
+    if min(source,scratch,scores,groups)<=0:raise ValueError("empty discovery workspace")
+    return (source,scratch,scores,groups)
+
 class ResidentX369(ResidentFourier):
     """One bounded, externally admitted batch; immutable shared programs,
     history retained on device across all steps; optional diagnostic H copies.
     The existing owner performs the ONE submit/retire and poison handling.
     """
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None,
-                 fence_timeout_ns=90_000_000_000):
+                 fence_timeout_ns=90_000_000_000,discovery_capacity=None):
         self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
         self.weld_generation=isinstance(packet,dict) and packet.get('schema')=='x369.weld-generation.v1'
         self.generation=self.weld_generation or (isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1')
@@ -30,12 +49,11 @@ class ResidentX369(ResidentFourier):
         self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3','x369.history-discovery-pages.v1','x369.history-discovery-program.v1')
         self.table=self.credit or self.block or self.repair or self.discovery
         if self.discovery:
-            pages,extent=history_discovery_pages(packet)
-            # Freeze the validated physical inputs before device allocation.
-            # Native scores are never included in these arrays.
-            self._discovery_steps=tuple(validate_history_discovery_packet(p)[2][0] for p in pages)
-            self._discovery_extent=extent
-            self._discovery_prior=tuple(p.get("prior_scores",0) for p in pages)
+            self._discovery_chart=None;self._discovery_runs=0;self._discovery_failed=False
+            self._page_used=False;self._discovery_capacity=discovery_capacity
+            self._load_discovery(packet)
+            if self._discovery_capacity is None:self._discovery_capacity=self._discovery_needed
+        elif discovery_capacity is not None:raise ValueError("discovery-only workspace capacity")
         else:
             bank,h,steps=(validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_weld_generation_packet if self.weld_generation else validate_generation_packet if self.generation else validate_packet)(packet)
         if self.table and diagnostic:raise ValueError('credit uses complete table readback, not history snapshots')
@@ -65,6 +83,23 @@ class ResidentX369(ResidentFourier):
         except BaseException:
             self.close()
             raise
+
+    def _load_discovery(self,packet):
+        pages,extent=history_discovery_pages(packet)
+        chart=(pages[0]["vocab"],pages[0]["digits"])
+        if self._discovery_chart is not None and chart!=self._discovery_chart:
+            raise ValueError("discovery workspace chart changed")
+        steps=tuple(validate_history_discovery_packet(p)[2][0] for p in pages)
+        needed=(max(x.nbytes for x,_,_ in steps),max(12*p[0] for _,_,p in steps),
+            12*extent["candidate_count"],max(p[3] for _,_,p in steps))
+        cap=self._discovery_capacity
+        if cap is not None and (type(cap) is not tuple or len(cap)!=4 or
+            any(type(v) is not int or v<=0 for v in cap) or any(n>c for n,c in zip(needed,cap))):
+            raise ValueError("discovery workspace capacity")
+        # No oracle or previous shard's result becomes a new input.
+        self._discovery_chart=chart;self._discovery_needed=needed
+        self._discovery_steps=steps;self._discovery_extent=extent
+        self._discovery_prior=tuple(p.get("prior_scores",0) for p in pages)
 
     def _alloc(self,n,host=False):
         self._bytes+=n;self._allocation_count+=1
@@ -176,9 +211,8 @@ class ResidentX369(ResidentFourier):
         steps=self._discovery_steps
         props,self._page_layout,self._page_pipeline,sets=self._build_pipeline(code,steps,1)
         self._page_set=sets[0]
-        source_bytes=max(x.nbytes for x,_,_ in steps)
-        scratch_bytes=max(12*push[0] for _,_,push in steps)
-        total_bytes=12*self._discovery_extent["candidate_count"]
+        source_bytes,scratch_bytes,total_bytes,groups=self._discovery_capacity
+        if groups>props.maxComputeWorkGroupCount[0]:raise ValueError("discovery workspace dispatch capacity")
         def alloc(n,host=False):
             if n<=0 or n%4 or n>props.maxStorageBufferRange:
                 raise ValueError("X369 discovery workspace range")
@@ -208,14 +242,16 @@ class ResidentX369(ResidentFourier):
         if offset<0 or offset+size>total or final!=(offset+size==total):
             raise ValueError("discovery score append extent")
         d=self.d;cmd=self._page_cmd
-        if offset:
+        reused=self._page_used
+        if reused:
             result=vk.vkResetCommandPool(d,self.pool,0)
             if result is not None and result!=vk.VK_SUCCESS:
                 raise RuntimeError("discovery command pool reset unsuccessful")
         _write_buffer(d,self._page_upload[1],np.ascontiguousarray(x))
         self._upload_bytes+=n
         self._begin(cmd)
-        if offset:
+        self._page_used=True
+        if reused:
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT|
@@ -250,7 +286,7 @@ class ResidentX369(ResidentFourier):
             (self._page_x_prefix,"read",0,n//4),
             (self._page_y_prefix,"replace",0,size//4),
             (self._page_y_prefix,"read",0,size//4),
-            (self._page_score_prefix,"extend",offset//4,(offset+size)//4)]
+            (self._page_score_prefix,"extend" if offset else "replace",offset//4,(offset+size)//4)]
         if prior:effects.insert(-1,(self._page_score_prefix,"read",0,3*prior))
         if final:
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -265,6 +301,7 @@ class ResidentX369(ResidentFourier):
 
     def _run_discovery_workspace(self):
         start=time.perf_counter();submit_ms=0;offset=0
+        upload_start=self._upload_bytes;readback_start=self._readback_bytes
         steps=self._discovery_steps
         for i,step in enumerate(steps):
             self._record_discovery_page(step,offset,i+1==len(steps),self._discovery_prior[i])
@@ -279,17 +316,38 @@ class ResidentX369(ResidentFourier):
         if offset!=12*count or self._page_score_prefix.words!=3*count:
             raise RuntimeError("incomplete discovery score table")
         values=_read_buffer(self.d,self._page_download[1],(count,3),np.dtype("uint32"))
+        builds=int(self._discovery_runs==0);self._discovery_runs+=1
         return dict(outputs=[values],histories=[],submit_to_fence_ms=submit_ms,
             wall_ms=(time.perf_counter()-start)*1000,submissions=len(steps),fence_waits=len(steps),
             fence_timeout_ns=self._fence_timeout_ns,allocated_payload_bytes=self._bytes,
-            host_upload_copy_bytes=self._upload_bytes,host_readback_copy_bytes=self._readback_bytes,
+            host_upload_copy_bytes=self._upload_bytes-upload_start,host_readback_copy_bytes=self._readback_bytes-readback_start,
             diagnostic=False,physical_retirement_certified=False,
-            discovery_workspace_builds=1,discovery_full_table_readbacks=1)
+            discovery_workspace_builds=builds,discovery_full_table_readbacks=1)
+
+    def run_next_discovery(self,packet):
+        # The prior shard must have completely retired and returned its
+        # independent readback. Reuse only the same generation and lease.
+        if (not self.discovery or not self._ran or not self._discovery_runs or
+            self._discovery_failed or self._pending or self._poisoned or self._closed or
+            self._prefix_transaction is not None or self._prefix_commands or self._leased_owners):
+            raise RuntimeError("discovery workspace not retired")
+        self.h.validate_owner()
+        self.h.resident_generation.validate(self._generation_receipt)
+        try:
+            self._load_discovery(packet)
+            return self._run_discovery_workspace()
+        except BaseException:
+            self._discovery_failed=True
+            raise
 
     def run(self):
         if self._ran or self._closed or self._poisoned:raise RuntimeError("X369 batch unavailable")
         self._ran=True
-        if self.discovery:return self._run_discovery_workspace()
+        if self.discovery:
+            try:return self._run_discovery_workspace()
+            except BaseException:
+                self._discovery_failed=True
+                raise
         start=time.perf_counter()
         try:
             submit_ms=self._submit(self._cmd,timeout_ns=self._fence_timeout_ns)
