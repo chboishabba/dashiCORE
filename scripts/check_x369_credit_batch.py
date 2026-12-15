@@ -211,8 +211,8 @@ def main(binary,artifact_dir):
         for i in range(2):
             current=d/f"future-range{i}.u32"
             prior="-" if i==0 else d/"future-range0.u32"
-            z=call("parallel-future-credit-verify-resident-range",src,i,i+1,prior,current)[0]
-            assert z["device_cumulative_parity"] is True and z["verified_gpu_rows"]==7*423
+            resident_receipt=call("parallel-future-credit-verify-resident-range",src,i,i+1,prior,current)[0]
+            assert resident_receipt["device_cumulative_parity"] is True and resident_receipt["verified_gpu_rows"]==7*423
         changed=d/"resident-corrupt.u32"
         bad=future.copy();bad[0,0]^=np.uint32(1);changed.write_bytes(bad.tobytes())
         refused=subprocess.run([str(binary),"parallel-future-credit-verify-resident-range",str(src),"1","2",
