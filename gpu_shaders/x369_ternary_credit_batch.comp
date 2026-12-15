@@ -4,6 +4,8 @@
 // Metadata is integer; learned coordinates are still trits.
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Counts { uint counts[]; };
+// Only the explicitly admitted future stream uses the persistent bank.
+layout(std430,binding=1) buffer Cumulative { uint cumulative[]; };
 layout(std430,binding=6) writeonly buffer Loss { uint loss[]; };
 layout(push_constant) uniform Params {uint digits;uint rows;uint transitions;uint groups;} p;
 int bal(int x){return (x+13)%3-1;}
@@ -35,6 +37,9 @@ void main(){
   k=int(q%3u)-1;
  }
  uint base=site*36u;uint hits=0u;
+ bool stream=p.rows==423u && p.transitions==0u;
+ uint transitions=p.transitions;
+ if(stream){for(uint bin=0u;bin<36u;bin++)transitions+=counts[base+bin];}
  for(int x=0;x<3;x++){
   int y=bal(e+v*(x-1))+1;
   hits+=counts[base+uint(3*x+y)];
@@ -46,5 +51,11 @@ void main(){
    }
   }
  }
- loss[i]=p.transitions-hits+future_misses;
+ uint delta=transitions-hits+future_misses;
+ if(stream){
+  // Host-admitted total prefix <= 1,000,000 windows => <= 3,000,000
+  // misses per cell, so unsigned addition cannot overflow.
+  uint next=cumulative[i]+delta;
+  cumulative[i]=next;loss[i]=next;
+ }else{loss[i]=delta;}
 }
