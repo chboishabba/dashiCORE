@@ -126,5 +126,23 @@ def transported_two_step(binary):
         e=call("parallel-eval",data,identity,m,0,*limits)[0]
         assert e["tokens"]==2 and e["exact"]==2 and e["invalid"]==0
         print("wide two-step transported all-missing credit PASS",s)
+def sealed_discovery_verification(binary):
+    import struct
+    with tempfile.TemporaryDirectory() as t:
+        d=Path(t);expected=d/"expected.u32";actual=d/"actual.u32"
+        # Cover multiple reader chunks and a nonlinear decision suffix.
+        scores=[(i,i%17,i%29) for i in range(8192)]
+        table=b"".join(struct.pack("<III",*r) for r in [(0x58334450,len(scores),1),*scores,(7,5,2)])
+        expected.write_bytes(table);actual.write_bytes(table)
+        cmd=[str(binary),"history-discovery-verify-seal",str(expected),str(actual)]
+        q=subprocess.run(cmd,capture_output=True,text=True,timeout=10,check=True)
+        assert json.loads(q.stdout)==dict(schema="x369.sealed-device-table.v1",bytes=len(table),full_score_parity=True)
+        for offset in (0,12,65535,len(table)-1):
+            corrupt=bytearray(table);corrupt[offset]^=1;actual.write_bytes(corrupt)
+            assert subprocess.run(cmd,capture_output=True,timeout=10).returncode!=0
+        for corrupt in (b"",table[:-1],table+b"\x00"*12):
+            actual.write_bytes(corrupt)
+            assert subprocess.run(cmd,capture_output=True,timeout=10).returncode!=0
+        print("sealed device transcript: exact table, seven negative controls PASS")
 if __name__=="__main__":
-    binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary);transported_two_step(binary)
+    binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary);transported_two_step(binary);sealed_discovery_verification(binary)
