@@ -42,6 +42,35 @@ impl BatchCredit{
         }
         Ok(Self{vocab,width,digits:d,windows:rows.len(),transitions,counts})
     }
+    /// Restore the exact sufficient histogram of the admitted reset-two
+    /// source. This is not source authentication: the caller must bind the
+    /// checkpoint digest and independently replay the original train prefix.
+    pub fn from_histogram(vocab:u32,width:usize,windows:usize,transitions:usize,counts:Vec<u32>)
+        ->Result<Self,&'static str>{
+        let chart=ParallelChart::new(vocab,width)?;
+        let digits=chart.lexical_width;
+        if windows==0||windows>1_000_000||transitions<windows||transitions>2*windows||
+            digits>11||2*digits>width||counts.len()!=digits*BINS||
+            counts.iter().any(|&x|x as usize>windows){
+            return Err("compact credit histogram extent");
+        }
+        for row in counts.chunks_exact(BINS){
+            let one=row[..9].iter().map(|&x|u64::from(x)).sum::<u64>();
+            let two=row[9..].iter().map(|&x|u64::from(x)).sum::<u64>();
+            if one!=windows as u64||two!=(transitions-windows) as u64{
+                return Err("compact credit histogram mass");
+            }
+            // Every second-step observation belongs to a first-step row
+            // with the same (x,z) seam. Global masses alone are insufficient.
+            for x in 0..3{for z in 0..3{
+                if row[9+9*x+3*z..12+9*x+3*z].iter().map(|&x|u64::from(x)).sum::<u64>()
+                    >u64::from(row[3*x+z]){
+                    return Err("compact credit histogram causal seam");
+                }
+            }}
+        }
+        Ok(Self{vocab,width,digits,windows,transitions,counts})
+    }
     /// Row order: orientation (-1,+1), then nine radix trits least
     /// significant first: a,b,t,u,A,B,U,e,f. No zero-route row.
     pub fn member(row:usize)->[i8;10]{
@@ -319,6 +348,20 @@ impl BatchCredit{
 mod tests{
     use super::*;
     use crate::x369_task::{FieldEpisode,SupportAxis,SUPPORT_AXES};
+    #[test]
+    fn compact_histogram_preserves_future_credit_and_refuses_impossible_seam(){
+        let h=BatchCredit::from_rows(3,80,&[vec![0,1,2],vec![2,2]]).unwrap();
+        let r=BatchCredit::from_histogram(h.vocab,h.width,h.windows,h.transitions,h.counts.clone()).unwrap();
+        assert_eq!(h.future_reference(),r.future_reference());
+        let mut bad=h.counts.clone();bad[9+3+2]=0;bad[9+9*2+3+2]=1;
+        assert!(BatchCredit::from_histogram(h.vocab,h.width,h.windows,h.transitions,bad).is_err());
+        let b=Budget{cells:1000000,work:100000000,scope:16};
+        let loss=h.future_reference();
+        let compact=r.future_optimum(&loss,b).unwrap();
+        let expanded=h.future_bank(&loss,b).unwrap();
+        assert_eq!(expanded.score_member(&compact.coefficients).unwrap(),Some(compact.optimum.loss));
+        assert_eq!(expanded.optimum(b).unwrap().unwrap().optimum,compact.optimum);
+    }
     #[test]
     fn joint_observer_is_exact_image_with_both_orientations(){
         let mut counts=[[0usize;FUTURE_CLASSES];2];
