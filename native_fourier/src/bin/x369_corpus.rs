@@ -1168,6 +1168,16 @@ fn run()->R<()>{
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
             f.write_all(policy.snapshot(id)?.as_bytes())?;f.sync_all()?;println!("{}",report);Ok(())
         },
+        Some("history-weld-pnf-witness-report") if args.len()==10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,parse};
+            let b=budget(&args[7..10])?;let id=&args[3];let basepath=Path::new(&args[4]);
+            let bytes=fs::read(&args[1])?;
+            if bytes!=fs::read(basepath.with_extension("evidence"))?{return fail("structural witness source mismatch");}
+            let base=EventModel::restore(&read(basepath,128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[5])?,id,b)?;
+            let a=ArchitectureResidual::restore(&fs::read(&args[6])?,id,b)?;
+            println!("{}",a.structural_witness_report(&base,&context,&parse(&bytes)?,&parse(&fs::read(&args[2])?)?,b)?);Ok(())
+        },
         Some("history-weld-pnf-joint-acquire") if args.len()==12=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureResidual,ArchitectureCredit,RolloutPolicy,parse};
             let b=budget(&args[9..12])?;let id=&args[2];let basepath=Path::new(&args[3]);
