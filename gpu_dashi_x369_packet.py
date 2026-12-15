@@ -621,3 +621,24 @@ def history_discovery_shards(plan):
     return admitted, dict(candidate_count=score_rows+decision_rows, weighted_rows=rows,
         discovery_pages=page_count, discovery_shards=len(shards),
         score_rows=score_rows, decision_rows=decision_rows)
+
+
+def discovery_workspace_capacity(packets):
+    """One physical working set for sequential independently bound shards.
+
+    Inspect validated pages one shard at a time; never combine decision
+    prefixes or treat the total logical program as one physical allocation.
+    """
+    source=scratch=scores=groups=0;chart=None
+    for packet in packets:
+        pages,extent=history_discovery_pages(packet)
+        here=(pages[0]["vocab"],pages[0]["digits"])
+        if chart is not None and chart!=here:raise ValueError("mixed discovery workspace charts")
+        chart=here
+        scores=max(scores,12*extent["candidate_count"])
+        for page in pages:
+            x,_,push=validate_history_discovery_packet(page)[2][0]
+            source=max(source,x.nbytes);scratch=max(scratch,12*push[0]);groups=max(groups,push[3])
+    if min(source,scratch,scores,groups)<=0:raise ValueError("empty discovery workspace")
+    return (source,scratch,scores,groups)
+

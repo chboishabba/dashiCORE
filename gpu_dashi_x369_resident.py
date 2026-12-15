@@ -13,26 +13,7 @@ from gpu_dashi_prefix_receipts import Prefix
 from gpu_dashi_shader_build import build
 from gpu_vulkan_dispatcher import vk,_write_buffer,_read_buffer
 
-from gpu_dashi_x369_packet import validate_packet,validate_credit_packet,validate_history_discovery_packet,history_discovery_pages,validate_generation_packet,validate_weld_generation_packet,validate_block_packet,validate_repair_packet
-
-def discovery_workspace_capacity(packets):
-    """One physical working set for sequential independently bound shards.
-
-    Inspect validated pages one shard at a time; never combine decision
-    prefixes or treat the total logical program as one physical allocation.
-    """
-    source=scratch=scores=groups=0;chart=None
-    for packet in packets:
-        pages,extent=history_discovery_pages(packet)
-        here=(pages[0]["vocab"],pages[0]["digits"])
-        if chart is not None and chart!=here:raise ValueError("mixed discovery workspace charts")
-        chart=here
-        scores=max(scores,12*extent["candidate_count"])
-        for page in pages:
-            x,_,push=validate_history_discovery_packet(page)[2][0]
-            source=max(source,x.nbytes);scratch=max(scratch,12*push[0]);groups=max(groups,push[3])
-    if min(source,scratch,scores,groups)<=0:raise ValueError("empty discovery workspace")
-    return (source,scratch,scores,groups)
+from gpu_dashi_x369_packet import discovery_workspace_capacity,validate_packet,validate_credit_packet,validate_history_discovery_packet,history_discovery_pages,validate_generation_packet,validate_weld_generation_packet,validate_block_packet,validate_repair_packet
 
 class ResidentX369(ResidentFourier):
     """One bounded, externally admitted batch; immutable shared programs,
