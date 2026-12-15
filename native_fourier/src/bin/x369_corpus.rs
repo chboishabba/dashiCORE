@@ -1104,6 +1104,26 @@ fn run()->R<()>{
             };
             println!("{}",m.report(&dev)?);println!("{}",m.recurrent_report(&dev)?);Ok(())
         },
+        Some("history-weld-architecture-acquire") if args.len()==10=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,ArchitectureResidual,parse};
+            let b=budget(&args[7..10])?;let id=&args[2];let basepath=Path::new(&args[3]);
+            let raw=fs::read(&args[1])?;
+            if raw!=fs::read(basepath.with_extension("evidence"))?{return fail("architecture base evidence mismatch");}
+            let base=EventModel::restore(&read(basepath,128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let credit=ContextCredit::restore(&fs::read(&args[5])?,id,b)?;
+            let model=ArchitectureResidual::learn(&base,&context,&credit,&parse(&raw)?,b)?;
+            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[6])?;
+            f.write_all(&model.snapshot(id)?)?;f.sync_all()?;Ok(())
+        },
+        Some("history-weld-architecture-report") if args.len()==9=>{
+            use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ArchitectureResidual,parse};
+            let b=budget(&args[6..9])?;let id=&args[2];
+            let base=EventModel::restore(&read(Path::new(&args[3]),128<<20)?,id,b)?;
+            let context=ContextResidual::restore(&fs::read(&args[4])?,id,b)?;
+            let m=ArchitectureResidual::restore(&fs::read(&args[5])?,id,b)?;
+            println!("{}",m.report(&base,&context,&parse(&fs::read(&args[1])?)?,b)?);Ok(())
+        },
         Some("history-weld-context-rollout-acquire") if args.len()==10=>{
             use dashi_native_fourier::x369_history::{EventModel,ContextResidual,ContextCredit,RolloutPolicy,parse};
             let b=budget(&args[7..10])?;let id=&args[2];

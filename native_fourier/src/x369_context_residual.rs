@@ -7,6 +7,9 @@ use super::*;
 #[path="x369_context_rollout.rs"]
 mod context_rollout;
 pub use context_rollout::RolloutPolicy;
+#[path="x369_context_architecture.rs"]
+mod context_architecture;
+pub use context_architecture::ArchitectureResidual;
 
 const L:usize=16;
 const DEPTHS:[usize;10]=[1,2,3,4,5,6,7,8,12,16];
