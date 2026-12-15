@@ -361,10 +361,10 @@ def _validate_compact_permutation(data,start,count,code,perm,words):
         raise ValueError("history compact permutation order")
 
 def discovery_request_visits(q):
-    return q[1]+(q[6] if q[2] in (13,15) else 0)
+    return q[1]+(q[6] if q[2] in (13,15,17) else 0)+(q[1] if q[2] in (16,17) else 0)
 
 def discovery_sort_work(q):
-    if q[2] not in (11,14):return 0
+    if q[2] not in (11,14,16):return 0
     log=(q[1]-1).bit_length()
     return (1<<log)*(1+log*(log+1)//2)
 
@@ -432,18 +432,30 @@ def validate_history_discovery_packet(p):
         fusion_count=fusion_prefix[start+count]-fusion_prefix[start]
         compact_count=compact_prefix[start+count]-compact_prefix[start]
         permutation_count=perm_prefix[start+count]-perm_prefix[start]
-        if bank in (11,13,14,15):
+        if bank in (11,13,14,15,16,17):
             kind=digit&3;a=(digit>>2)&15;b=(digit>>6)&15
             valid=(digit==nil and leaves[0]==nil) or (digit<1024 and leaves[0]<vocab and (
                 (kind==0 and a<6 and b==0) or (kind==1 and a<6 and b<d) or (kind==2 and a<d and b<d)))
             v=val_prefix[start+count]-val_prefix[start]
             if bank in (14,15):
                 valid=(raw_count==count and not compact_count and digit<1024 and kind==1 and a<3 and b<d and leaves[0]==nil)
+            elif bank in (16,17):
+                valid=(compact_count==count and 0<v<count and digit<1024 and kind==1 and a<3 and b<d and leaves[0]==nil)
+                if valid:
+                    source=data_rows[start:start+count]
+                    # Addresses 3..5 are reserved for the discovery baseline
+                    # and two missing slots. Fit must not carry a baseline.
+                    baseline=((source[:,1]>>19)|(source[:,2]<<13))&0x1ffff
+                    extra4=(source[:,2]>>4)&0x1ffff
+                    extra5=((source[:,2]>>21)|((source[:,3]&63)<<11))&0x1ffff
+                    validation=(source[:,3]&64)!=0
+                    valid=bool(np.all(np.where(validation,baseline<vocab,baseline==65536)) and
+                        np.all(extra4==65536) and np.all(extra5==65536))
             else:
                 valid=valid and compact_count==count and 0<v<count
             if p["schema"]!="x369.history-discovery.v3" or not valid:
                 raise ValueError("history compact fitting request")
-            if bank in (11,14):
+            if bank in (11,14,16):
                 if count>1024 or leaves[1:]!=[nil,nil]:
                     raise ValueError("history compact workgroup extent")
                 sort_work+=discovery_sort_work(row);sort_requests+=1
@@ -454,7 +466,7 @@ def validate_history_discovery_packet(p):
                 if (count<=1024 or not 0<=perm<len(rows) or not 1<=words<=len(rows)-perm or
                     perm_prefix[perm+words]-perm_prefix[perm]!=words):
                     raise ValueError("history compact permutation span")
-                ordered_work+=count
+                ordered_work+=count*(2 if bank==17 else 1)
                 if ordered_work>8_000_000:raise ValueError("history compact ordered work budget")
                 _validate_compact_permutation(data_rows,start,count,digit,perm,words)
         elif bank==7:
@@ -516,7 +528,7 @@ def history_discovery_pages(plan):
                 i,k,y,ordinal,tag,_=r
                 q=ordinary[i]
                 if tag==0:
-                    if not (q[2]<3 or q[2] in (7,11,13)):raise ValueError("history decision references incompatible score")
+                    if not (q[2]<3 or q[2] in (7,11,13,16,17)):raise ValueError("history decision references incompatible score")
                 elif tag in (10,11):
                     if q[2]!=3 or q[3]!=0 or q[4]!=y:
                         raise ValueError("history geometry parent reference")
@@ -543,7 +555,9 @@ def history_discovery_pages(plan):
                         len({compact_source[i] for i in ids})!=1):
                         raise ValueError("history compact geometry code order")
                 elif kind in (5,6,8):
-                    if any(ordinary[r[0]][2] in (11,13) for r in p["rows"][start:start+count]):
+                    if any(ordinary[r[0]][2] in (11,13) or
+                        (ordinary[r[0]][2] in (16,17) and kind!=5)
+                        for r in p["rows"][start:start+count]):
                         raise ValueError("compact summary in signed decision")
                 if kind==10 and len({ordinary[r[0]][3] for r in p["rows"][start:start+count]})!=1:
                     raise ValueError("mixed event feature mode")

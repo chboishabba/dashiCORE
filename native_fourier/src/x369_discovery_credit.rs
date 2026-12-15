@@ -43,7 +43,7 @@ impl DiscoveryPage {
         // Large compact summaries additionally reference a packed
         // permutation span. Both original source and permutation stay
         // together and are rebased independently inside the same page.
-        let permutation=if matches!(q[2],13|15){
+        let permutation=if matches!(q[2],13|15|17){
             let a=q[5] as usize;let n=q[6] as usize;
             let b=a.checked_add(n).filter(|&n|n<=source.len()).ok_or("discovery permutation span")?;
             if n==0||a<end&&start<b{return Err("overlapping discovery permutation");}
@@ -52,11 +52,11 @@ impl DiscoveryPage {
         let extra=permutation.filter(|k|!self.spans.contains_key(k)).map_or(0,|k|k.1);
         let rows=self.rows.len()+(if old.is_some(){0}else{count})+extra;
         let requests=self.requests.len()+1;
-        let visits=self.visits+count+permutation.map_or(0,|k|k.1);
+        let visits=self.visits+count+permutation.map_or(0,|k|k.1)+if matches!(q[2],16|17){count}else{0};
         let log=count.next_power_of_two().trailing_zeros() as usize;
-        let sort_work=self.sort_work+if matches!(q[2],11|14){count.next_power_of_two()*(1+log*(log+1)/2)}else{0};
-        let sort_requests=self.sort_requests+(matches!(q[2],11|14) as usize);
-        let ordered_work=self.ordered_work+if matches!(q[2],13|15){count}else{0};
+        let sort_work=self.sort_work+if matches!(q[2],11|14|16){count.next_power_of_two()*(1+log*(log+1)/2)}else{0};
+        let sort_requests=self.sort_requests+(matches!(q[2],11|14|16) as usize);
+        let ordered_work=self.ordered_work+if q[2]==17{2*count}else if matches!(q[2],13|15){count}else{0};
         if sort_work>32_000_000||sort_requests>8192||ordered_work>8_000_000||
             rows>caps[0]||requests>caps[1]||visits>caps[2]||
             4*(6*rows+7*requests)>caps[3]{return Ok(false);}
@@ -154,12 +154,12 @@ impl<'a> DiscoveryCredit<'a>{
     pub(super) fn replay(actual:&'a [[u32;3]])->Self{Self{actual:Some(actual),..Self::native()}}
     pub(super) fn active(&self)->bool{self.record||self.actual.is_some()}
     fn log_request_inventory(&self){
-        let mut counts=[0usize;16];let mut decisions=[0usize;16];let mut max_span=[0u32;16];
+        let mut counts=[0usize;18];let mut decisions=[0usize;18];let mut max_span=[0u32;16];
         for q in &self.requests{
             let k=q[2] as usize;if k<counts.len(){counts[k]+=1;max_span[k]=max_span[k].max(q[1]);}
         }
         for q in &self.decision_requests{let k=q[2] as usize;if k<decisions.len(){decisions[k]+=1;}}
-        eprintln!("discovery request inventory (kind index 0..15): scores={counts:?}; decisions={decisions:?}; max_source_span={max_span:?}");
+        eprintln!("discovery request inventory (kind index 0..17): scores={counts:?}; decisions={decisions:?}; max_source_span={max_span:?}");
     }
     fn extent_refusal(&self,reason:&'static str)->&'static str{
         self.log_request_inventory();
@@ -320,7 +320,7 @@ impl<'a> DiscoveryCredit<'a>{
         ->Result<Signed,&'static str>{
         if self.record{
             if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err(self.extent_refusal("discovery request extent"));}
-            self.visits=self.visits.checked_add(span.1+if matches!(tail[0],13|15){tail[4] as usize}else{0}).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
+            self.visits=self.visits.checked_add(span.1+if matches!(tail[0],13|15|17){tail[4] as usize}else{0}+if matches!(tail[0],16|17){span.1}else{0}).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
             if let Some(scores)=&mut self.sealed_scores{
                 let row=[expected.gain,expected.loss,expected.disagreements];
@@ -386,7 +386,7 @@ impl<'a> DiscoveryCredit<'a>{
         for q in &self.requests{
             let mut s=Signed::default();
             for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
-                if matches!(q[2],11|13|14|15){
+                if matches!(q[2],11|13|14|15|16|17){
                     // Independent reference by sparse target/feature counts.
                     // Process the complete span once, below this row loop.
                     continue;
@@ -420,7 +420,7 @@ impl<'a> DiscoveryCredit<'a>{
                 let y=q[4+(a/3u32.pow(q[3])%3) as usize];
                 if y!=MISSING{s.add_weight(r[3],y,r[4],r[5] as u64);}
             }
-            if matches!(q[2],11|13|14|15){
+            if matches!(q[2],11|13|14|15|16|17){
                 let mut fit=Bins::new();let mut val=Bins::new();
                 for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
                     let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
@@ -433,7 +433,19 @@ impl<'a> DiscoveryCredit<'a>{
                     }};
                     add_weight((if r[3]&64!=0{&mut val}else{&mut fit}).entry(k).or_default(),r[4],r[5] as u64);
                 }
-                if matches!(q[2],14|15){
+                if matches!(q[2],16|17){
+                    let l:[Option<u32>;3]=std::array::from_fn(|k|fit.get(&(k as u32))
+                        .filter(|c|c.values().sum::<u64>()>=2).and_then(mode).map(|x|x.0));
+                    for r in &self.rows[q[0] as usize..(q[0]+q[1]) as usize]{
+                        if r[3]&64==0{continue;}
+                        let raw=(r[0] as u128)|((r[1] as u128)<<32)|((r[2] as u128)<<64)|(((r[3]&0x3f) as u128)<<96);
+                        let addr=|i:u32|((raw>>(17*i))&0x1ffff) as u32;
+                        let a=(q[3]>>2)&15;let b=(q[3]>>6)&15;
+                        let x=addr(a);let k=if x==65536{3}else{x/3u32.pow(b)%3};
+                        let base=addr(3);
+                        s.add_weight(base,l.get(k as usize).copied().flatten().unwrap_or(base),r[4],r[5] as u64);
+                    }
+                }else if matches!(q[2],14|15){
                     let v=[0,1,2].map(|k|fit.get(&k).filter(|c|c.values().sum::<u64>()>=2)
                         .and_then(mode).map_or(MISSING,|x|x.0) as u64);
                     s=Signed{gain:v[0],loss:v[1],disagreements:v[2]};
@@ -466,7 +478,7 @@ impl<'a> DiscoveryCredit<'a>{
         let dh=lasts.partition_point(|&end|end<=hi);
         if hi-lo+dh-dl>limit{return Err("resident shard request budget");}
         let visits=self.requests[lo..hi].iter().chain(&self.decision_requests[dl..dh])
-            .map(|q|q[1] as usize+if matches!(q[2],13|15){q[6] as usize}else{0}).sum::<usize>();
+            .map(|q|q[1] as usize+if matches!(q[2],13|15|17){q[6] as usize}else{0}+if matches!(q[2],16|17){q[1] as usize}else{0}).sum::<usize>();
         if visits>MAX_SHARD_VISITS{return Err("resident shard visit budget");}
         let pages=discovery_pages(&self.rows,&self.requests[lo..hi],[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
         let mut page_count=pages.len();let mut bytes=pages.iter().map(|p|p.bytes()).sum::<usize>();

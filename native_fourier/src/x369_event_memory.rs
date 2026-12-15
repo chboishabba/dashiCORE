@@ -539,6 +539,35 @@ impl DiscoveryCredit<'_>{
     fn begin<'b>(&mut self,rs:impl Iterator<Item=(&'b EventObs,u32)>)->Result<(usize,usize),&'static str>{
         self.begin_rows(rs.map(|(r,base)|[r.state.bank[0],r.state.bank[1],r.state.bank[2],base,r.y,r.n as u32]))
     }
+    // Fit and discovery rows share an immutable source span. The fourth
+    // packed address is only the actual suffix/root baseline on discovery.
+    // The GPU derives leaf targets itself; no fitted host leaf is uploaded.
+    fn proposal_rows(&mut self,fit:&[&EventObs],discovery:&[(&EventObs,u32)],parent:Option<u32>)
+        ->Result<(usize,usize),&'static str>{
+        self.geometry_rows(fit.iter().map(|r|
+            ([r.state.bank[0],r.state.bank[1],r.state.bank[2],MISSING,MISSING,MISSING],r.y,r.n,false))
+            .chain(discovery.iter().map(|(r,y)|
+            ([r.state.bank[0],r.state.bank[1],r.state.bank[2],parent.unwrap_or(*y),MISSING,MISSING],r.y,r.n,true))))
+    }
+    fn proposal(&mut self,span:(usize,usize),f:ReadFeature,fit:&[&EventObs],discovery:&[(&EventObs,u32)],expected:Signed)
+        ->Result<Signed,&'static str>{
+        if !self.active(){return Ok(expected);}
+        let n=fit.len()+discovery.len();
+        let code=1|((f.bank as u32)<<2)|((f.digit as u32)<<6);
+        let tail=if n>1024{
+            let mut order=(0..n as u32).collect::<Vec<_>>();
+            order.sort_by_cached_key(|&i|{
+                let r=if (i as usize)<fit.len(){fit[i as usize]}else{discovery[i as usize-fit.len()].0};
+                (r.state.digit(f.bank,f.digit),r.y,i)
+            });
+            let perm=self.begin_rows(order.chunks(4).map(|c|{
+                let mut row=[MISSING,MISSING,MISSING,0x20000000,MISSING,1];
+                for (i,&v) in c.iter().enumerate(){row[[0,1,2,4][i]]=v;}row
+            }))?;
+            [17,code,MISSING,perm.0 as u32,perm.1 as u32]
+        }else{[16,code,MISSING,MISSING,MISSING]};
+        self.request(span,tail,expected)
+    }
     fn score(&mut self,span:(usize,usize),f:ReadFeature,l:&[Option<u32>;3],expected:Signed)->Result<Signed,&'static str>{
         self.request(span,[f.bank as u32,f.digit as u32,l[0].unwrap_or(MISSING),l[1].unwrap_or(MISSING),l[2].unwrap_or(MISSING)],expected)
     }
@@ -570,7 +599,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
         let verify=confirm.iter().copied().filter(|(r,_)|r.state.digit(f.bank,f.digit)==i).collect::<Vec<_>>();
         if fit.iter().map(|r|r.n).sum::<u64>()<16||discover.iter().map(|(r,_)|r.n).sum::<u64>()<8||verify.iter().map(|(r,_)|r.n).sum::<u64>()<8||
             fit.iter().map(|r|r.g).collect::<BTreeSet<_>>().len()<2{continue;}
-        let span=device.begin(discover.iter().map(|&(r,suffix)|(r,root[i as usize].unwrap_or(suffix))))?;
+        let span=device.proposal_rows(&fit,&discover,root[i as usize])?;
         let fit_span=event_fit_span(&fit,device)?;
         let mut candidates=Vec::new();
         for bank in 0..BANKS{for digit in 0..d{
@@ -579,7 +608,7 @@ fn recursive_rule(f:ReadFeature,root:&[Option<u32>;3],fit:&[&EventObs],
             let l=fitted_event_leaves(&fit,z,fit_span,device,cache,gate)?;
             let signed=event_signed(&discover,z,&l,root[i as usize],cache,gate)?;
             let index=device.score_index();
-            let signed=device.score(span,z,&l,signed)?;
+            let signed=device.proposal(span,z,&fit,&discover,signed)?;
             candidates.push((z,l,(index,signed)));
         }}
         let scores=candidates.iter().map(|c|c.2).collect::<Vec<_>>();
@@ -850,14 +879,14 @@ impl EventModel{
             });
             let before=FibreAudit::totals(gate_tokens,gate_gain,gate_loss,&audit,&deep_audit);
             gate_tokens+=discovery.iter().map(|(r,_)|r.n).sum::<u64>();audit.tokens+=confirm.iter().map(|(r,_)|r.n).sum::<u64>();
-            let span=device.begin(discovery.iter().copied())?;
+            let span=device.proposal_rows(&fit,&discovery,None)?;
             let fit_span=event_fit_span(&fit,device)?;
             let mut candidates=Vec::new();
             for bank in 0..BANKS{for digit in 0..d{
                 let f=ReadFeature{bank,digit};let l=fitted_event_leaves(&fit,f,fit_span,device,&mut event_cache,0)?;
                 let signed=event_signed(&discovery,f,&l,None,&mut event_cache,0)?;
                 let index=device.score_index();
-                let signed=device.score(span,f,&l,signed)?;
+                let signed=device.proposal(span,f,&fit,&discovery,signed)?;
                 candidates.push((f,l,(index,signed)));
             }}
             let scores=candidates.iter().map(|c|c.2).collect::<Vec<_>>();
