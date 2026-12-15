@@ -241,3 +241,45 @@ replacement comparisons; 72 candidate/section/axis combinations
 eviction counterexample; 15 synthetic quality and coverage controls.
 These are finite Python references, not native Rust/Agda execution or
 actual source-corpus measurements. No CI or workstation run requested.
+
+
+## Native source attachment and bounded consumer weld
+
+SLR source attachment branch: [6e88fc4c](https://github.com/chboishabba/slr/tree/6e88fc4ccd07044d6d3310b8e13b6cdcc1008bff), based on the original 807d4f62 donor. Its small extension exports existing generic source-role candidates on the original native inverse; it neither substitutes a parser nor promotes semantic authority.
+
+Implemented at source level on the research branch:
+
+- `scripts/x369_pnf_original_alignment.py`: verify immutable original Leech source-coordinate/tokenizer owners, source assets, split/group and exact prepared rows. Recover canonical source text and Unicode token spans without decoding tokens into guessed source.
+- `scripts/x369_pnf_slr_attach.py`: bounded native direct-inspect pages against an explicit, digest-bound map of the actual original SLR source revisions and parser runs. Build/test native bridge offline; retain page artifacts; invoke full and MP-restricted rank construction. Original parser jobs must already exist and be complete; this is not a parser registration/drain implementation.
+- `native_pnf_bridge`: consume native SLR roles, factors, residuals and entity occurrences; admit only whole parser sentences consumed within the original reset window before target. Retain original occurrence addresses, exact SLR shared incidence/moments and reverse dependency declarations. Refuse overlapping represented source positions. No automatic cross-generation indexed replay.
+- `scripts/x369_pnf_mp_propose.py`: use the original DASHI MP numerical owner at e8982e96, exact retained moments and a bounded group-balanced sample of contiguous represented runs. 63 within-run circular-shift replicates nominate columns. This is a diagnostic conditional reference, not an IID or exchangeability theorem or a finite significance claim. Empty/uncalibrated nomination cannot promote a nonempty rank. Native rank restriction consumes retained incidence rows, not rescanned parser text.
+- `history-weld-pnf-semantic-acquire/report`: candidate-only lexical rank prior conditioned on represented SLR source; independently compare full and MP-restricted rank arms to the same structural horizon and held training groups, then report development without tuning. Retain read addresses including misses; reconcile prompt membership and reuse an unchanged adaptive read path within the exact same fixed base/fit/architecture view. Rank probes and cache validation charged against work budget. No cross-model generation cache claim. Separate execution and quality flags; no new GPU claim.
+- Agda [ba87c5a](https://github.com/chboishabba/dashi_agda/commit/ba87c5a15fa7bd2ab6417171fefab86ccb2911e2): bounded adaptive read sufficiency and causal source cutoff in the original federation owner. Kernel checking outstanding.
+
+Local independent controls actually executed this tranche (not native tests):
+81 real SentencePiece piece surface checks and 18 toy source-window checks,
+6 negative controls; 27,648 adaptive program/environment pairs (9,216
+unchanged-read paths preserve result and trace; 18,432 changed-read paths
+not admitted by that test), 512 binary covariance identities, 1,008 circular
+shift marginal/autocorrelation checks. Rust/Cargo/Agda unavailable in author
+environment. Native and original corpus quality unmeasured.
+
+### Remaining controlling implementation and run gate
+
+| Cut | Status |
+|---|---|
+| Original source alignment and native source attachment | Code wired; actual asset/parser binding, original coverage and compilation unpaid |
+| Full and spectral candidate relationship nomination | Code wired; held consumer gain, null adequacy and quality unmeasured; not full semantic compatibility learning |
+| Persistent incremental trajectory credit | Fixed-view read-path reuse implemented; across disjoint source/model generations, persisted trial reopen and signed dependency-indexed invalidation remain open |
+| Consumer-sufficient nonlinear recurrence | Adaptive read theorem for fixed executable consumer; general recurrent projection/transition/write/gate certificate and persistent spectral consumer attachment open |
+| Learned memory writes, generation-time object binding | Open; imported entity evidence alone is not a learned write policy |
+| Fitted original neural and multimodal equivalence | Actual fitted operators, paired source, transport proof and executable attachment open |
+| Resident lowering | New PNF consumers not lowered to existing qualified resident backend; physical qualification unpaid |
+
+Do not request a full workstation run as if all cuts are source complete.
+Keep the qualified resident checkpoints immutable. A consolidated real run
+requires original assets/window provenance/tokenizer, actual SLR parser map
+and completed inventory, pinned local donor checkouts and available offline
+toolchains, fitted and multimodal sources, and the remaining native consumer
+attachments. Host joint assay accepts full rank and MP rank receipts and
+their explicit SHA256s; it is not a full resident training run. No CI.
