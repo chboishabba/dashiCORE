@@ -141,7 +141,7 @@ fn read_sentence(s:DirectNumericSentenceCandidate,source:&[char],b:&Binding,page
 fn load_sentences(root:&Path,doc:&Document,source:&[char],b:&Binding)->R<Vec<Sentence>>{
     ensure(!b.source_revision_ref.is_empty()&&!b.original_parser_run_ref.is_empty()&&!b.slices.is_empty(),
            "unbound SLR original source")?;
-    let mut next=0;let mut scope=None;let mut sentences=Vec::new();let mut refs=BTreeSet::new();
+    let mut next=0usize;let mut scope=None;let mut sentences=Vec::new();let mut refs=BTreeSet::new();
     for input in &b.slices{
         let raw=checked(&local(root,&input.path)?,&input.sha256)?;
         let page:Slice=serde_json::from_slice(&raw)?;
@@ -216,6 +216,7 @@ fn main()->R<()>{
     }
     let mut incidence_rows=Vec::new();let mut provenance=BTreeMap::new();
     let mut total=0usize;let mut cells=0usize;let mut covered=0usize;
+    let mut original_positions=BTreeSet::new();
     for row in rows.iter().filter(|r|r.split=="train"&&fit(r.group)){
         let list=&compiled[row.asset.as_str()];
         let start=row.tokens[0].1;
@@ -238,7 +239,8 @@ fn main()->R<()>{
             cells=cells.checked_add(features.len()+last_refs.len()).ok_or("incidence cell count")?;
             ensure(cells<=8_000_000,"incidence budget")?;
             let owner=Owner{asset:row.asset.clone(),group:row.group,window_start:row.token_start,position:row.token_start.checked_add(j).ok_or("source token position")?};
-            ensure(provenance.insert(owner.clone(),last_refs.clone()).is_none(),"duplicate original occurrence")?;
+            ensure(original_positions.insert((owner.asset.clone(),owner.position))&&
+                   provenance.insert(owner.clone(),last_refs.clone()).is_none(),"duplicate original occurrence")?;
             incidence_rows.push((owner,features));covered+=1;
         }
     }
