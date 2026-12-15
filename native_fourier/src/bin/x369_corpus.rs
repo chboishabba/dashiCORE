@@ -2,8 +2,8 @@
 //! Corpus bytes and tokenizer identity are verified by the existing Leech
 //! orchestration boundary; this binary accepts only its explicit token stream.
 //! No GPU device, float learner, historical checkpoint or expected GPU oracle.
-use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank};
-use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES,FUTURE_CLASSES};
+use dashi_native_fourier::x369_junction_learning::{Budget,CreditBank,Solution};
+use dashi_native_fourier::x369_credit_batch::{BatchCredit,MEMBERS,CLASSES,FUTURE_CLASSES,BINS};
 use dashi_native_fourier::x369_resident_plan::GenerationPlan;
 use dashi_native_fourier::x369_block_section::{BlockSection,RetainedBlock};
 use dashi_native_fourier::x369_task::{corpus_architecture,TaskArchitecture,TokenEpisode,TaskModel,TokenMetrics,ParallelChart,SupportAxis,FieldEpisode,FutureInputDemand,SUPPORT_AXES};
@@ -403,6 +403,41 @@ fn batch_prefix(c:&ParallelCorpus,windows:usize)->R<BatchCredit>{batch_range(c,0
 fn batch_arch(width:usize,future:bool)->String{
     format!("parallel-panel-v2-w{width}{}",if future{"-future-all-lexical-h1-v1"}else{""})
 }
+// Compact future checkpoint: histogram + verified class table. The
+// complete original feasible member cost function is represented by
+// the joint projection, not by an expanded per-member CreditBank.
+// The legacy token checkpoint and generic semantic learner are unchanged.
+fn save_compact_future(dir:&Path,id:&str,h:&BatchCredit,losses:&[u32])->R<PathBuf>{
+    h.verify_future(losses)?;
+    let dst=dir.join(format!("credit_{:08}.x369",h.windows));
+    let tmp=dir.join(format!(".credit_{:08}.pending",h.windows));
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    writeln!(f,"X369MODEL2 {} {} {}",batch_arch(h.width,true),h.vocab,id)?;
+    writeln!(f,"{} {}",h.windows,h.transitions)?;
+    for x in &h.counts{write!(f,"{x} ")?;}writeln!(f)?;
+    for x in losses{write!(f,"{x} ")?;}writeln!(f)?;
+    f.sync_all()?;drop(f);
+    fs::hard_link(&tmp,&dst)?;fs::remove_file(&tmp)?;fs::File::open(dir)?.sync_all()?;
+    Ok(dst)
+}
+fn restore_compact_future(path:&Path,id:&str,vocab:u32,width:usize,b:Budget)
+    ->R<(BatchCredit,Solution)>{
+    let raw=read(path,1<<20)?;
+    let (head,body)=raw.split_once('\n').ok_or("compact checkpoint header")?;
+    if head!=format!("X369MODEL2 {} {vocab} {id}",batch_arch(width,true)){
+        return fail("compact checkpoint source/architecture identity");
+    }
+    let digits=ParallelChart::new(vocab,width)?.lexical_width;
+    let mut it=body.split_whitespace();
+    let windows:usize=num(&mut it)?;let transitions:usize=num(&mut it)?;
+    let counts=(0..digits*BINS).map(|_|num::<u32>(&mut it)).collect::<R<Vec<_>>>()?;
+    let losses=(0..digits*FUTURE_CLASSES).map(|_|num::<u32>(&mut it)).collect::<R<Vec<_>>>()?;
+    if it.next().is_some(){return fail("extra compact future checkpoint data");}
+    let h=BatchCredit::from_histogram(vocab,width,windows,transitions,counts)?;
+    if transitions==windows{return fail("compact checkpoint has no future observations");}
+    let s=h.future_optimum(&losses,b)?;
+    Ok((h,s))
+}
 fn batch_demands(ep:&FieldEpisode,digits:usize)->Vec<FutureInputDemand>{
     (0..ep.steps.len().saturating_sub(1)).flat_map(|t|(0..digits).map(move |i|FutureInputDemand{
         after_step:t,target_step:t+1,input_site:i,history_terms:vec![(1,0,i)],penalty:Some(1)
@@ -451,12 +486,14 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
     let h=batch_prefix(c,windows)?;
     let n=h.digits*if future{FUTURE_CLASSES}else{CLASSES};
     let losses=read_credit_table(table,n)?;
-    let (s,bank)=if future{(h.future_optimum(&losses,b)?,h.future_bank(&losses,b)?)}
-        else{(h.quotient_optimum(&losses,b)?,h.quotient_bank(&losses,b)?)};
+    let (s,bank)=if future{(h.future_optimum(&losses,b)?,None)}
+        else{(h.quotient_optimum(&losses,b)?,Some(h.quotient_bank(&losses,b)?))};
     if future&&h.transitions==h.windows{return fail("no observed future targets in committed prefix");}
     let verified_ns=start.elapsed().as_nanos();
     let chart=ParallelChart::new(c.vocab,c.width)?;let a=chart.transported_architecture(c.vocab)?;
-    if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
+    if let Some(ref bank)=bank{
+        if bank.score_member(&s.coefficients)?!=Some(s.optimum.loss){return fail("GPU table optimum witness");}
+    }
     let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
     let mut total=TokenMetrics::default();
     let(mut future_targets,mut future_misses)=(0u64,0u64);
@@ -475,13 +512,14 @@ fn batch_commit(c:&ParallelCorpus,id:&str,windows:usize,table:&Path,dir:&Path,b:
         return fail("GPU credit original native replay mismatch");
     }
     fs::create_dir_all(dir)?;
-    let arch=batch_arch(c.width,future);
-    let dst=save_arch(dir,id,c.vocab,&arch,&bank)?;
     if future{
+        let dst=save_compact_future(dir,id,&h,&losses)?;
         println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"combined_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"checkpoint\":\"{}\"}}",
-            windows,total.tokens,total.trit_loss,future_targets,future_misses,s.optimum.loss,total.exact,total.invalid,bank.rows(),n,dst.file_name().unwrap().to_string_lossy());
+            windows,total.tokens,total.trit_loss,future_targets,future_misses,s.optimum.loss,total.exact,total.invalid,n,n,dst.file_name().unwrap().to_string_lossy());
         return Ok(())
     }
+    let bank=bank.ok_or("ordinary credit bank missing")?;
+    let dst=save_arch(dir,id,c.vocab,&batch_arch(c.width,false),&bank)?;
     println!("{{\"windows\":{},\"tokens\":{},\"trit_loss\":{},\"exact\":{},\"invalid\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"represented_member_rows\":{},\"peak_scope\":{},\"verification_and_import_ns\":{},\"commit_ns\":{},\"checkpoint\":\"{}\"}}",
         windows,total.tokens,total.trit_loss,total.exact,total.invalid,bank.rows(),n,h.digits*MEMBERS,s.work.peak_scope,
         verified_ns,start.elapsed().as_nanos(),dst.file_name().unwrap().to_string_lossy());
@@ -644,11 +682,18 @@ fn run()->R<()>{
             if steps==0||steps>64{return fail("resident generation step limit");}
             let b=budget(&args[6..9])?;
             let prompt=args[9..].iter().map(|v|v.parse()).collect::<Result<Vec<u32>,_>>()?;
-            let arch=batch_arch(c.width,args[0]=="parallel-future-generation-plan");
-            let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&arch,b)?;
-            batch_prefix(&c,bank.windows())?;
             let a=ParallelChart::new(c.vocab,c.width)?.transported_architecture(c.vocab)?;
-            let m=model(&a,&bank,b)?;
+            let m=if args[0]=="parallel-future-generation-plan"{
+                let (old,s)=restore_compact_future(Path::new(&args[3]),&args[2],c.vocab,c.width,b)?;
+                let fresh=batch_prefix(&c,old.windows)?;
+                if fresh.counts!=old.counts||fresh.transitions!=old.transitions{
+                    return fail("compact checkpoint original prefix mismatch");
+                }
+                a.lower_member(&s.coefficients,s.optimum,s.work)?
+            }else{
+                let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&batch_arch(c.width,false),b)?;
+                batch_prefix(&c,bank.windows())?;model(&a,&bank,b)?
+            };
             let p=GenerationPlan::prepare(&m,c.vocab,&prompt,steps)?;
             let oracle=GenerationPlan::oracle(&m,&prompt,steps)?;
             let dir=Path::new(&args[5]);fs::create_dir(dir)?;
@@ -682,11 +727,17 @@ fn run()->R<()>{
             if !identity(&args[2]){return fail("future evaluation checkpoint identity");}
             let h=batch_prefix(&c,c.rows.len())?;
             let b=budget(&args[4..7])?;
-            let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&batch_arch(c.width,args[0]=="parallel-future-credit-eval"),b)?;
-            if bank.windows()==0{return fail("untrained future checkpoint");}
             let chart=ParallelChart::new(c.vocab,c.width)?;
             let a=chart.transported_architecture(c.vocab)?;
-            let m=model(&a,&bank,b)?;
+            // Heldout stream is not the original train prefix. External
+            // source/checkpoint admission binds its hash; never fit on dev.
+            let m=if args[0]=="parallel-future-credit-eval"{
+                let (_,s)=restore_compact_future(Path::new(&args[3]),&args[2],c.vocab,c.width,b)?;
+                a.lower_member(&s.coefficients,s.optimum,s.work)?
+            }else{
+                let bank=restore_arch(Path::new(&args[3]),&args[2],c.vocab,&batch_arch(c.width,false),b)?;
+                if bank.windows()==0{return fail("untrained token checkpoint");}model(&a,&bank,b)?
+            };
             let(mut token_loss,mut exact,mut invalid,mut targets,mut misses)=(0u64,0u64,0u64,0u64,0u64);
             for row in &c.rows{
                 let ep=parallel_episode(&chart,&a,row)?;
