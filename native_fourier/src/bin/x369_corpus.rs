@@ -41,7 +41,7 @@ fn corpus(path:&Path)->R<Corpus>{
 fn budget(a:&[String])->R<Budget>{
     if a.len()!=3{return fail("budget needs cells work scope");}
     let b=Budget{cells:a[0].parse()?,work:a[1].parse()?,scope:a[2].parse()?};
-    if b.cells==0||b.work==0||b.scope==0||b.cells>10_000_000||b.work>1_000_000_000||b.scope>24{
+    if b.cells==0||b.work==0||b.scope==0||b.cells>64_000_000||b.work>16_000_000_000||b.scope>24{
         return fail("runner resource budget");
     }
     Ok(b)
