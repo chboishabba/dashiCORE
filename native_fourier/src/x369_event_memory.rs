@@ -309,7 +309,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     let retained=prior.retained_cells();
     let delta_cells=delta.counts.len().saturating_mul(12).saturating_add(delta.marginals.iter().map(|s|s.cells()).sum::<usize>());
     let base_cells=retained.saturating_mul(2).saturating_add(delta_cells);
-    if base_cells>b.cells{return Err("stream retained/delta working set");}
+    if base_cells>STREAM_MASS{return Err("stream retained/delta working set");}
     let mut stats=std::array::from_fn(|_|HistoryMarginal::default());
     let mut fibres=BTreeSet::new();let mut groups=BTreeSet::new();
     let mut touched=BTreeMap::<Key,Vec<EventObs>>::new();
@@ -323,7 +323,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
             stats[0].added_cells(obs)+(if role(r.g)==2{stats[1].added_cells(obs)}else{0})+
             (if !gate_held(r.g){stats[2].added_cells(obs)}else{0});
         scan_cells=scan_cells.checked_add(growth).ok_or("stream marginal working set")?;
-        if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24))>b.cells{
+        if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24))>STREAM_MASS{
             return Err("stream marginal working set");
         }
         fibres.insert(key);groups.insert(r.g);
@@ -331,7 +331,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
         marginal_add(&mut stats,row);
         if delta.fibres.contains(&key){
             active=active.checked_add(1).ok_or("stream active rows overflow")?;
-            if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24)).saturating_add(delta.counts.len().saturating_mul(12))>b.cells{
+            if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24)).saturating_add(delta.counts.len().saturating_mul(12))>STREAM_MASS{
                 return Err("stream affected rows budget");
             }
             touched.entry(key).or_default().push(row);
@@ -362,7 +362,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
         .saturating_add((delta.mass as u64).saturating_mul(64))
         .saturating_add((retained as u64).saturating_mul(32))
         .saturating_add((reader.distinct as u64+delta.counts.len() as u64).saturating_mul(32));
-    if active_cells>b.cells||active_work>STREAM_AUDIT_WORK{return Err("stream active receiver budget");}
+    if active_cells>STREAM_MASS||active_work>STREAM_AUDIT_WORK{return Err("stream active receiver budget");}
     let audit=StreamCreditAudit{retained_mass:reader.mass,retained_distinct:reader.distinct,delta_mass:delta.mass,
         affected_old_distinct:old.len(),affected_new_distinct:new.len(),
         unaffected_fibres:fibres.difference(&delta.fibres).count(),affected_fibres:delta.fibres.len(),
@@ -372,7 +372,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
 fn stream_local_model(local:&StreamLocal,delta:&EventCredit,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
     ->Result<EventModel,&'static str>{
     let out=EventModel::extend_weld_fibres(prior,&local.old,&local.new,&delta.fibres,&local.stats,local.asset_counts,b,device,true)?;
-    if out.retained_cells()>b.cells||out.work as u64>STREAM_AUDIT_WORK{return Err("stream retained receiver extent");}
+    if out.retained_cells()>STREAM_MASS||out.work as u64>STREAM_AUDIT_WORK{return Err("stream retained receiver extent");}
     device.finish()?;Ok(out)
 }
 fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mut out:impl Write)->Result<(),&'static str>{
