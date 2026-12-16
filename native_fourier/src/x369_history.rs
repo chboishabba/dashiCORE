@@ -11,10 +11,10 @@ use crate::x369_task::{corpus_architecture,TokenCodebook};
 const H:usize=8;
 // Logical counted mass is distinct from each physical request/span,
 // source delta, and active work budget. 8M is an explicit finite archive
-// policy, not a new per-dispatch arithmetic or allocation allowance.
+// policy, not a new per-dispatch arithmetic or allocation allowance. 16M is the duration-campaign archive quota; per-delta 2M and active 1B work bounds remain unchanged.
 // d<=11 => three history work factors <=2352, event <=288,
 // fusion <=16; 4096 bounds the canonical cumulative audit per target.
-const STREAM_MASS:usize=8_000_000;
+const STREAM_MASS:usize=16_000_000;
 const STREAM_AUDIT_WORK:u64=STREAM_MASS as u64*4096;
 // Complete ordered score table cap; physical dispatch page cap remains 65,535.
 // Whole logical replay bound; each physical shard still has the former 262,140-row cap.
