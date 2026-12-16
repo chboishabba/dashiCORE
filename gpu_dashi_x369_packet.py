@@ -173,8 +173,10 @@ def validate_weld_generation_packet(p):
     """
     keys={"schema","width","digits","vocab","steps","prompt","history","global","live_mask",
           "one","two","long","refined","bins","events","deep","children","fusion"}
-    if type(p) is not dict or set(p)!=keys or p["schema"]!="x369.weld-generation.v1":
+    opt={"cycle_escape"}
+    if type(p) is not dict or not keys.issubset(p) or not set(p).issubset(keys|opt) or p["schema"]!="x369.weld-generation.v1":
         raise ValueError("weld generation schema")
+    cycle_escape=_ints([p.get("cycle_escape",0)],1,0,1)[0]
     width,d,vocab,steps,global_id,live=_ints([p[k] for k in
         ("width","digits","vocab","steps","global","live_mask")],6)
     if width!=384 or not 1<=d<=11 or not 2<=vocab<=65536 or not 3**(d-1)<vocab<=3**d or not 1<=steps<=4096 or global_id>=vocab or live>7:
@@ -254,7 +256,7 @@ def validate_weld_generation_packet(p):
     bank=[flat(one),flat(two),flat(long) if long else np.zeros(1,dtype=np.uint32),extra]
     meta=np.asarray([0,1,d,vocab,len(p["prompt"]),steps,global_id,live,
         len(two),len(long),len(refined),offsets[1],offsets[2],len(events),
-        offsets[3],len(deep),offsets[4],offsets[5]],dtype=np.uint32)
+        offsets[3],len(deep),offsets[4],offsets[5],cycle_escape],dtype=np.uint32)
     return bank,h,[(flat(p["prompt"]),meta,(384,12,1,1))]
 
 def _validate_history_decision_page(p):

@@ -19,6 +19,8 @@ const uint NIL=0xffffffffu;
 uvec2 slots[11];
 uint h[8];
 uint digits;
+uint alt_cands[4];
+uint seen_ctx[256];
 uint getdigit(uint x,uint i){
  if(x==NIL)return 3u;
  for(uint j=0u;j<i;j++)x/=3u;
@@ -47,14 +49,26 @@ void advance(uint x){
  for(uint i=7u;i>0u;i--)slots[i]=slots[i-1u];
  slots[0]=code(x);
 }
-uint findTwo(uint a,uint b){
+uint findTwoLower(uint a,uint b){
  uint lo=0u,hi=m[8];
  while(lo<hi){uint mid=lo+(hi-lo)/2u;uint j=3u*mid;
   uint x=two[j],y=two[j+1u];
   if(x<a||(x==a&&y<b))lo=mid+1u;else hi=mid;
  }
+ return lo;
+}
+uint findTwo(uint a,uint b){
+ uint lo=findTwoLower(a,b);
  if(lo<m[8]&&two[3u*lo]==a&&two[3u*lo+1u]==b)return two[3u*lo+2u];
  return NIL;
+}
+uint mix4(uint a,uint b,uint c,uint d){
+ uint x=(a*2654435761u)^(b*2246822519u)^(c*3266489917u)^(d*668265263u);
+ x^=x>>16u;x*=2246822519u;return x|1u;
+}
+bool isSeen(uint h4){
+ for(uint k=0u;k<256u;k++)if(seen_ctx[k]==h4)return true;
+ return false;
 }
 uint findExtra(uint off,uint count,uint a,uint b){
  uint lo=0u,hi=count;
@@ -128,18 +142,48 @@ uint predict(){
    if(child!=NIL){uint at=m[16]+5u*child;chosen=leaf(at+2u,eventDigit(extra[at],extra[at+1u]),chosen);}
   }
  }
+ alt_cands[0]=suffix;alt_cands[1]=geometry;alt_cands[2]=base;alt_cands[3]=one[cur];
  return chosen;
+}
+uint escapeCycle(uint y,uint step_idx){
+ uint h4=mix4(h[2],h[1],h[0],y);
+ if(!isSeen(h4))return y;
+ for(uint k=0u;k<4u;k++){
+  uint cand=alt_cands[k];
+  if(cand<m[3]&&!isSeen(mix4(h[2],h[1],h[0],cand)))return cand;
+ }
+ uint cur=h[0];
+ if(cur!=NIL){
+  uint lo=findTwoLower(cur,0u);
+  uint hi=findTwoLower(cur+1u,0u);
+  if(hi>lo){
+   uint span=hi-lo;
+   uint tries=span<64u?span:64u;
+   uint start=(step_idx*17u+cur*31u)%span;
+   for(uint t=0u;t<tries;t++){
+    uint idx=lo+((start+t)%span);
+    uint cand=two[3u*idx+1u];
+    if(cand<m[3]&&!isSeen(mix4(h[2],h[1],h[0],cand)))return cand;
+   }
+  }
+ }
+ return y;
 }
 void main(){
  if(gl_GlobalInvocationID.x!=0u||p.width!=384u||p.words!=12u||p.experts!=1u||p.k!=1u||m[0]!=0u)return;
  digits=m[2];
  if(digits==0u||digits>11u||m[3]<2u||m[3]>65536u||m[4]==0u||m[4]>64u||m[5]==0u||m[5]>4096u)return;
  for(uint i=0u;i<11u;i++)slots[i]=uvec2(0u);
+ for(uint i=0u;i<256u;i++)seen_ctx[i]=0u;
  for(uint i=0u;i<m[4];i++)advance(prompt[i]);
  bool stopped=false;
  for(uint i=0u;i<m[5];i++){
   if(stopped){output_words[i]=uvec2(0u);continue;}
   uint y=predict();
+  if(m[18]!=0u&&y<m[3]){
+   y=escapeCycle(y,i);
+   seen_ctx[i&255u]=mix4(h[2],h[1],h[0],y);
+  }
   if(y>=m[3]){output_words[i]=uvec2(0u,2u);stopped=true;continue;}
   output_words[i]=uvec2(y,1u);advance(y);
  }

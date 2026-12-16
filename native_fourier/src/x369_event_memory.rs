@@ -351,17 +351,18 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     for &g in groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
     let mass_of=|rows:&[EventObs]|rows.iter().map(|r|r.n).sum::<u64>();
     let old_mass=mass_of(&old);let new_mass=mass_of(&new);
-    if old_mass>2_000_000||new_mass>2_000_000{return Err("stream active affected mass");}
+    if old_mass>STREAM_MASS as u64||new_mass>STREAM_MASS as u64{return Err("stream active affected mass");}
     // Active cells/work are deliberately conservative accounting units,
     // not a claim of allocator bytes or elapsed time. Charge the complete
-    // retained receiver and all touched weighted rows, plus both scans.
+    // retained receiver and distinct touched weighted rows, plus delta mass.
     let marginal=stats.iter().map(|s|s.cells()).sum::<usize>();
     let active_cells=retained.saturating_mul(2).saturating_add(marginal).saturating_add(delta_cells)
         .saturating_add(fibres.len()+groups.len()).saturating_add((old.len()+new.len()).saturating_mul(12));
-    let active_work=(old_mass+new_mass).saturating_mul(4096)
+    let active_work=(old.len() as u64+new.len() as u64).saturating_mul(4096)
+        .saturating_add((delta.mass as u64).saturating_mul(64))
         .saturating_add((retained as u64).saturating_mul(32))
         .saturating_add((reader.distinct as u64+delta.counts.len() as u64).saturating_mul(32));
-    if active_cells>b.cells||active_work>b.work as u64{return Err("stream active receiver budget");}
+    if active_cells>b.cells||active_work>STREAM_AUDIT_WORK{return Err("stream active receiver budget");}
     let audit=StreamCreditAudit{retained_mass:reader.mass,retained_distinct:reader.distinct,delta_mass:delta.mass,
         affected_old_distinct:old.len(),affected_new_distinct:new.len(),
         unaffected_fibres:fibres.difference(&delta.fibres).count(),affected_fibres:delta.fibres.len(),

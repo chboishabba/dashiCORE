@@ -1140,9 +1140,10 @@ fn run()->R<()>{
             let id=&args[1];let path=Path::new(&args[2]);let out=Path::new(&args[3]);
             let steps:usize=args[4].parse()?;
             let b=budget(&args[5..8])?;
-            let prompt=args[8..].iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            let (cycle_escape,rest)=if args.get(8).map(|s|s.as_str())==Some("--cycle-escape"){(true,&args[9..])}else{(false,&args[8..])};
+            let prompt=rest.iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
             let model=EventModel::restore(&read(path,128<<20)?,id,b)?;
-            let (packet,oracle)=model.device_plan(&prompt,steps)?;
+            let (packet,oracle)=model.device_plan_with_escape(&prompt,steps,cycle_escape)?;
             fs::create_dir(out)?;
             for (name,raw) in [("packet.json",packet),("oracle.json",oracle)]{
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(out.join(name))?;
