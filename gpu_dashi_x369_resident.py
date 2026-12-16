@@ -21,13 +21,16 @@ class ResidentX369(ResidentFourier):
     The existing owner performs the ONE submit/retire and poison handling.
     """
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None,
-                 fence_timeout_ns=90_000_000_000,discovery_capacity=None):
+                 fence_timeout_ns=90_000_000_000,discovery_capacity=None,terminal_decision_readback=False):
         self.credit=packet.get('schema')=='x369.credit-batch.v2' if isinstance(packet,dict) else False
         self.weld_generation=isinstance(packet,dict) and packet.get('schema')=='x369.weld-generation.v1'
         self.generation=self.weld_generation or (isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1')
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
         self.repair=isinstance(packet,dict) and packet.get('schema')=='x369.block-repair.v1'
         self.discovery=isinstance(packet,dict) and packet.get('schema') in ('x369.history-discovery.v1','x369.history-discovery.v2','x369.history-discovery.v3','x369.history-discovery-pages.v1','x369.history-discovery-program.v1')
+        if type(terminal_decision_readback) is not bool:raise ValueError("terminal decision readback policy")
+        self._terminal_decision_readback=terminal_decision_readback
+        if terminal_decision_readback and not self.discovery:raise ValueError("terminal decisions are discovery-only")
         self.table=self.credit or self.block or self.repair or self.discovery
         if self.discovery:
             self._discovery_chart=None;self._discovery_runs=0;self._discovery_failed=False
@@ -84,9 +87,10 @@ class ResidentX369(ResidentFourier):
         # nonlinear decisions cross D2H when present. Legacy score-only
         # fixtures retain their complete readback for compatibility.
         decisions=extent["decision_rows"];scores=extent["score_rows"]
-        self._discovery_readback_rows=decisions if decisions else extent["candidate_count"]
-        self._discovery_readback_offset=12*scores if decisions else 0
-        self._discovery_readback_mode="terminal-decisions" if decisions else "legacy-full-table"
+        compact=self._terminal_decision_readback and decisions>0
+        self._discovery_readback_rows=decisions if compact else extent["candidate_count"]
+        self._discovery_readback_offset=12*scores if compact else 0
+        self._discovery_readback_mode="terminal-decisions" if compact else "full-table"
         self._discovery_prior=tuple(p.get("prior_scores",0) for p in pages)
 
     def _alloc(self,n,host=False):
@@ -318,7 +322,7 @@ class ResidentX369(ResidentFourier):
             host_upload_copy_bytes=self._upload_bytes-upload_start,host_readback_copy_bytes=self._readback_bytes-readback_start,
             diagnostic=False,physical_retirement_certified=False,
             discovery_workspace_builds=builds,
-            discovery_full_table_readbacks=int(self._discovery_readback_mode=="legacy-full-table"),
+            discovery_full_table_readbacks=int(self._discovery_readback_mode=="full-table"),
             discovery_terminal_decision_readbacks=int(self._discovery_readback_mode=="terminal-decisions"),
             discovery_readback_mode=self._discovery_readback_mode,
             discovery_score_rows=self._discovery_extent["score_rows"],
