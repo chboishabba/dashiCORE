@@ -134,7 +134,7 @@ impl CreditIndex{
         for _ in 0..nf{
             let key=(u32r(&mut r)?,u32r(&mut r)?);let start=usize::try_from(u64r(&mut r)?).map_err(|_|"credit index fibre start")?;
             let count=usize32(u32r(&mut r)?);
-            if key.0>=vocab||key.1>=vocab||last.is_some_and(|x|x>=key)||start!=cursor||count==0||cursor+count>distinct{
+            if (key.0!=MISSING&&key.0>=vocab)||key.1>=vocab||last.is_some_and(|x|x>=key)||start!=cursor||count==0||cursor+count>distinct{
                 return Err("credit index fibre row");
             }
             last=Some(key);cursor+=count;fibres.insert(key,(start,count));
