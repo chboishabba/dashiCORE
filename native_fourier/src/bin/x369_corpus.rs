@@ -1244,6 +1244,36 @@ fn run()->R<()>{
         // Verify every actual GPU score and nonlinear decision against
         // the separately sealed native transcript. No score substitution,
         // recomputation, hash-only sample, or preview publication here.
+        // Terminal semantic certificate: compare every nonlinear device
+        // decision that can change the checkpoint, while ordinary candidate
+        // scores remain device-local. Expected file is the independently
+        // sealed full native transcript; actual contains decision suffix only.
+        Some("history-discovery-verify-decisions") if args.len()==3=>{
+            let mut expected=fs::File::open(&args[1])?;
+            let mut header=[0u8;12];expected.read_exact(&mut header)?;
+            let magic=u32::from_le_bytes(header[0..4].try_into().unwrap());
+            let scores=u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let decisions=u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+            let expected_len=12usize.checked_mul(1+scores+decisions).ok_or("decision transcript extent")?;
+            let actual_len=12usize.checked_mul(decisions).ok_or("decision suffix extent")?;
+            if magic!=0x58334450||scores==0||decisions==0||
+                expected.metadata()?.len()!=expected_len as u64||
+                fs::metadata(&args[2])?.len()!=actual_len as u64||
+                expected_len>DISCOVERY_TABLE_BYTES{return fail("sealed terminal decision extent");}
+            expected.seek(std::io::SeekFrom::Start((12*(1+scores)) as u64))?;
+            let mut actual=fs::File::open(&args[2])?;
+            let mut left=actual_len;let mut e=[0u8;65532];let mut a=[0u8;65532];
+            while left!=0{
+                let k=left.min(e.len());expected.read_exact(&mut e[..k])?;
+                actual.read_exact(&mut a[..k])?;
+                if e[..k]!=a[..k]{return fail("sealed terminal device decision mismatch");}
+                left-=k;
+            }
+            let mut extra=[0u8;1];
+            if expected.read(&mut extra)?!=0||actual.read(&mut extra)?!=0{return fail("sealed terminal decision trailing data");}
+            println!("{{\"schema\":\"x369.sealed-device-decisions.v1\",\"decision_rows\":{},\"bytes\":{},\"terminal_decision_parity\":true}}",decisions,actual_len);
+            Ok(())
+        },
         Some("history-discovery-verify-seal") if args.len()==3=>{
             let mut expected=fs::File::open(&args[1])?;
             let mut actual=fs::File::open(&args[2])?;

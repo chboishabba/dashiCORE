@@ -80,6 +80,13 @@ class ResidentX369(ResidentFourier):
         # No oracle or previous shard's result becomes a new input.
         self._discovery_chart=chart;self._discovery_needed=needed
         self._discovery_steps=steps;self._discovery_extent=extent
+        # The complete score carrier stays device-local. Only terminal
+        # nonlinear decisions cross D2H when present. Legacy score-only
+        # fixtures retain their complete readback for compatibility.
+        decisions=extent["decision_rows"];scores=extent["score_rows"]
+        self._discovery_readback_rows=decisions if decisions else extent["candidate_count"]
+        self._discovery_readback_offset=12*scores if decisions else 0
+        self._discovery_readback_mode="terminal-decisions" if decisions else "legacy-full-table"
         self._discovery_prior=tuple(p.get("prior_scores",0) for p in pages)
 
     def _alloc(self,n,host=False):
@@ -273,11 +280,16 @@ class ResidentX369(ResidentFourier):
         if final:
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT)
-            self._copy(cmd,self._page_scores[0],self._page_download[0],total)
-            effects.append((self._page_score_prefix,"read",0,total//4))
+            read_offset=self._discovery_readback_offset
+            read_bytes=12*self._discovery_readback_rows
+            if read_offset<0 or read_bytes<=0 or read_offset+read_bytes>total:
+                raise ValueError("discovery terminal readback extent")
+            vk.vkCmdCopyBuffer(cmd,self._page_scores[0],self._page_download[0],1,
+                [vk.VkBufferCopy(srcOffset=read_offset,dstOffset=0,size=read_bytes)])
+            effects.append((self._page_score_prefix,"read",read_offset//4,(read_offset+read_bytes)//4))
             self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
                 vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
-            self._readback_bytes+=total
+            self._readback_bytes+=read_bytes
         vk.vkEndCommandBuffer(cmd)
         self._record_prefix_effects(cmd,effects)
 
@@ -297,14 +309,20 @@ class ResidentX369(ResidentFourier):
         count=self._discovery_extent["candidate_count"]
         if offset!=12*count or self._page_score_prefix.words!=3*count:
             raise RuntimeError("incomplete discovery score table")
-        values=_read_buffer(self.d,self._page_download[1],(count,3),np.dtype("uint32"))
+        rows=self._discovery_readback_rows
+        values=_read_buffer(self.d,self._page_download[1],(rows,3),np.dtype("uint32"))
         builds=int(self._discovery_runs==0);self._discovery_runs+=1
         return dict(outputs=[values],histories=[],submit_to_fence_ms=submit_ms,
             wall_ms=(time.perf_counter()-start)*1000,submissions=len(steps),fence_waits=len(steps),
             fence_timeout_ns=self._fence_timeout_ns,allocated_payload_bytes=self._bytes,
             host_upload_copy_bytes=self._upload_bytes-upload_start,host_readback_copy_bytes=self._readback_bytes-readback_start,
             diagnostic=False,physical_retirement_certified=False,
-            discovery_workspace_builds=builds,discovery_full_table_readbacks=1)
+            discovery_workspace_builds=builds,
+            discovery_full_table_readbacks=int(self._discovery_readback_mode=="legacy-full-table"),
+            discovery_terminal_decision_readbacks=int(self._discovery_readback_mode=="terminal-decisions"),
+            discovery_readback_mode=self._discovery_readback_mode,
+            discovery_score_rows=self._discovery_extent["score_rows"],
+            discovery_decision_rows=self._discovery_extent["decision_rows"])
 
     def run_next_discovery(self,packet):
         # The prior shard must have completely retired and returned its

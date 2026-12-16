@@ -143,6 +143,19 @@ def sealed_discovery_verification(binary):
         for corrupt in (b"",table[:-1],table+b"\x00"*12):
             actual.write_bytes(corrupt)
             assert subprocess.run(cmd,capture_output=True,timeout=10).returncode!=0
-        print("sealed device transcript: exact table, seven negative controls PASS")
+        # Compact semantic certificate rejects any changed terminal
+        # decision without copying the ordinary score carrier back to host.
+        actual_decisions=d/"actual-decisions.u32"
+        actual_decisions.write_bytes(table[-12:])
+        compact=[str(binary),"history-discovery-verify-decisions",str(expected),str(actual_decisions)]
+        q=subprocess.run(compact,capture_output=True,text=True,timeout=10,check=True)
+        assert json.loads(q.stdout)==dict(schema="x369.sealed-device-decisions.v1",
+            decision_rows=1,bytes=12,terminal_decision_parity=True)
+        corrupt=bytearray(table[-12:]);corrupt[4]^=1;actual_decisions.write_bytes(corrupt)
+        assert subprocess.run(compact,capture_output=True,timeout=10).returncode!=0
+        for bad in (b"",table[-12:]+b"\0"*12):
+            actual_decisions.write_bytes(bad)
+            assert subprocess.run(compact,capture_output=True,timeout=10).returncode!=0
+        print("sealed device transcript: exact table, seven full-table + three terminal-decision controls PASS")
 if __name__=="__main__":
     binary=Path(sys.argv[1]).resolve();run(binary);parallel(binary);transported_two_step(binary);sealed_discovery_verification(binary)
