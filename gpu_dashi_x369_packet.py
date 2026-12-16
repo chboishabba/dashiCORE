@@ -575,9 +575,9 @@ def history_discovery_pages(plan):
 # Whole logical programme limits are separate from the unchanged limits
 # of a resident shard. No physical shard may reference another shard.
 MAX_DISCOVERY_LOGICAL_ROWS = 4_194_240
-MAX_DISCOVERY_LOGICAL_VISITS = 1_600_000_000
-MAX_DISCOVERY_LOGICAL_PAYLOAD = 512 << 20
-MAX_DISCOVERY_LOGICAL_PAGES = 512
+MAX_DISCOVERY_LOGICAL_VISITS = 3_200_000_000
+MAX_DISCOVERY_LOGICAL_PAYLOAD = 1024 << 20
+MAX_DISCOVERY_LOGICAL_PAGES = 1024
 MAX_DISCOVERY_SHARDS = 128
 
 def history_discovery_shards(plan):
