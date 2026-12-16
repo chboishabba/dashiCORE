@@ -4,6 +4,9 @@
 //! Backward selection acquires register/digit dependencies on train only.
 use super::*;
 use std::collections::BTreeMap;
+#[path="x369_credit_index.rs"]
+mod credit_index;
+use credit_index::{CreditIndex,IndexBuilder,affected_rows};
 const BANKS:usize=3;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -378,6 +381,55 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
         active_cells,active_work:active_work as usize,cumulative_mass:mass};
     Ok(StreamLocal{stats,asset_counts,old,new,audit})
 }
+fn scan_local_indexed(path:&Path,id:&str,index:&CreditIndex,delta:&EventCredit,prior:&EventModel,b:Budget)
+    ->Result<StreamLocal,&'static str>{
+    if index.vocab!=delta.vocab||prior.model.pack.len()!=index.vocab as usize||
+        prior.fusion.is_none()||prior.confirmed.is_none()||prior.event_shadow.is_none()||prior.fusion_shadow.is_none(){
+        return Err("indexed stream prior model/vocabulary");
+    }
+    if index.fibres.len()!=prior.model.two.len()||index.fibres.keys().any(|k|!prior.model.two.contains_key(k)){
+        return Err("indexed stream prior fibre domain");
+    }
+    if delta.groups.iter().any(|g|index.stats[0].groups.contains(g)){return Err("indexed stream repeated group");}
+    let mass=index.mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS).ok_or("indexed stream cumulative extent")?;
+    let retained=prior.retained_cells();
+    let delta_cells=delta.counts.len().saturating_mul(12).saturating_add(delta.marginals.iter().map(|s|s.cells()).sum::<usize>());
+    let mut stats=index.stats.clone();
+    let old=affected_rows(path,id,index,&delta.fibres)?;
+    let mut new=old.clone();
+    for &key in &delta.fibres{
+        let (lo,hi)=fibre_bounds(key);
+        for (&r,&n) in delta.counts.range(lo..=hi){new.push(EventObs{n:n as u64,..r});}
+    }
+    for (a,z) in stats.iter_mut().zip(&delta.marginals){a.merge(z);}
+    if stats[0].mass!=mass{return Err("indexed stream marginal mass");}
+    let mut asset_counts=[0usize;3];
+    for &g in index.stats[0].groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
+    let mass_of=|rows:&[EventObs]|rows.iter().map(|r|r.n).sum::<u64>();
+    let old_mass=mass_of(&old);let new_mass=mass_of(&new);
+    if old_mass>2_000_000||new_mass>2_000_000{return Err("indexed stream active affected mass");}
+    let marginal=stats.iter().map(|s|s.cells()).sum::<usize>();
+    let active_cells=retained.saturating_mul(2).saturating_add(marginal).saturating_add(delta_cells)
+        .saturating_add(index.fibres.len()+index.stats[0].groups.len()).saturating_add((old.len()+new.len()).saturating_mul(12));
+    let active_work=(old_mass+new_mass).saturating_mul(stream_chart_work(index.vocab))
+        .saturating_add((retained as u64).saturating_mul(32))
+        .saturating_add((old.len() as u64+delta.counts.len() as u64).saturating_mul(32));
+    if active_cells>b.cells||active_work>b.work as u64{return Err("indexed stream active receiver budget");}
+    let audit=StreamCreditAudit{retained_mass:index.mass,retained_distinct:index.distinct,delta_mass:delta.mass,
+        affected_old_distinct:old.len(),affected_new_distinct:new.len(),
+        unaffected_fibres:index.fibres.len().saturating_sub(delta.fibres.iter().filter(|k|index.fibres.contains_key(k)).count()),
+        affected_fibres:delta.fibres.len(),active_cells,active_work:active_work as usize,cumulative_mass:mass};
+    Ok(StreamLocal{stats,asset_counts,old,new,audit})
+}
+fn indexed_or_scan(old:&Path,id:&str,delta:&EventCredit,prior:&EventModel,b:Budget)
+    ->Result<(StreamLocal,bool),&'static str>{
+    let index=old.with_extension("index");
+    if index.exists(){
+        let i=CreditIndex::open(&index,id)?;
+        Ok((scan_local_indexed(old,id,&i,delta,prior,b)?,true))
+    }else{Ok((scan_local(open_credit(old,id)?,delta,prior,b)?,false))}
+}
+
 fn stream_local_model(local:&StreamLocal,delta:&EventCredit,prior:&EventModel,b:Budget,device:&mut DiscoveryCredit<'_>)
     ->Result<EventModel,&'static str>{
     stream_local_model_cached(local,delta,prior,b,device,None)
@@ -389,7 +441,8 @@ fn stream_local_model_cached(local:&StreamLocal,delta:&EventCredit,prior:&EventM
     if out.retained_cells()>b.cells||out.work as u64>STREAM_AUDIT_WORK{return Err("stream retained receiver extent");}
     device.finish()?;Ok(out)
 }
-fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mut out:impl Write)->Result<(),&'static str>{
+fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mut out:impl Write,
+    mut builder:Option<&mut IndexBuilder>)->Result<(),&'static str>{
     if !snapshot_identity(id)||reader.vocab!=delta.vocab{return Err("stream merge identity");}
     let distinct=reader.distinct.checked_add(delta.counts.len()).ok_or("stream merge distinct")?;
     let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS).ok_or("stream merge mass")?;
@@ -405,18 +458,19 @@ fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mu
         while let Some((&key,&count))=d.peek().copied(){
             if key==r{return Err("stream merge duplicate row");}
             if key>r{break;}
-            credit_row(&mut out,key,count)?;d.next();written+=1;
+            credit_row(&mut out,key,count)?;if let Some(b)=builder.as_mut(){b.push(key,count)?;}d.next();written+=1;
         }
-        credit_row(&mut out,r,n)?;written+=1;
+        credit_row(&mut out,r,n)?;if let Some(b)=builder.as_mut(){b.push(r,n)?;}written+=1;
     }
-    for (&r,&n) in d{credit_row(&mut out,r,n)?;written+=1;}
+    for (&r,&n) in d{credit_row(&mut out,r,n)?;if let Some(b)=builder.as_mut(){b.push(r,n)?;}written+=1;}
     if written!=distinct{return Err("stream merge row coverage");}
     out.flush().map_err(|_|"stream merge flush")
 }
 impl EventCredit{
     pub fn discovery_plan_streamed(old:&Path,id:&str,delta:Self,prior:&EventModel,b:Budget)
         ->Result<(String,StreamCreditAudit),&'static str>{
-        let local=scan_local(open_credit(old,id)?,&delta,prior,b)?;
+        let (local,indexed)=indexed_or_scan(old,id,&delta,prior,b)?;
+        eprintln!("{{\"schema\":\"x369.credit-index-use.v1\",\"indexed\":{},\"retained_distinct\":{},\"affected_old_distinct\":{}}}",indexed,local.audit.retained_distinct,local.audit.affected_old_distinct);
         let mut device=DiscoveryCredit::record();
         stream_local_model(&local,&delta,prior,b,&mut device)?;
         Ok((device.json(delta.vocab)?,local.audit))
@@ -433,7 +487,8 @@ impl EventCredit{
         ->Result<(String,EventModel,StreamCreditAudit,Option<Vec<u8>>),&'static str>{
         // Cache consumes part of the existing working-set budget; never
         // raise the physical or logical caps to make room for it.
-        let mut local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        let (mut local,indexed)=indexed_or_scan(old,old_id,&delta,prior,b)?;
+        eprintln!("{{\"schema\":\"x369.credit-index-use.v1\",\"indexed\":{},\"retained_distinct\":{},\"affected_old_distinct\":{}}}",indexed,local.audit.retained_distinct,local.audit.affected_old_distinct);
         let cap=if cache_paths.is_some(){
             FeatureCache::capacity(b).min(b.cells.saturating_sub(local.audit.active_cells)/8)
         }else{0};
@@ -458,16 +513,18 @@ impl EventCredit{
         let transcript=if seal{Some(device.sealed_table()?)}else{None};
         let input=open_credit(old,old_id)?;
         let output=std::fs::OpenOptions::new().write(true).create_new(true).open(new).map_err(|_|"new preview credit")?;
-        let mut writer=BufWriter::new(output);
-        merge_credit(input,&delta,new_id,&mut writer)?;
+        let mut writer=BufWriter::new(output);let mut builder=IndexBuilder::new(delta.vocab);
+        merge_credit(input,&delta,new_id,&mut writer,Some(&mut builder))?;
         writer.flush().map_err(|_|"preview credit flush")?;
         writer.get_ref().sync_all().map_err(|_|"preview credit sync")?;
+        builder.finish(local.audit.retained_distinct+delta.counts.len(),local.audit.cumulative_mass)?
+            .write(&new.with_extension("index"),new_id)?;
         Ok((packet,model,local.audit,transcript))
     }
     pub fn learn_device_streamed(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,raw:&[u8],new:&Path,new_id:&str)
         ->Result<(EventModel,StreamCreditAudit),&'static str>{
         if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS+1{return Err("stream device table extent");}
-        let local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        let (local,_indexed)=indexed_or_scan(old,old_id,&delta,prior,b)?;
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
         let model=stream_local_model(&local,&delta,prior,b,&mut DiscoveryCredit::replay_program(&rows)?)?;
@@ -476,10 +533,12 @@ impl EventCredit{
         // never an accepted receipt and must not be reused.
         let input=open_credit(old,old_id)?;
         let output=std::fs::OpenOptions::new().write(true).create_new(true).open(new).map_err(|_|"new streamed credit")?;
-        let mut writer=BufWriter::new(output);
-        merge_credit(input,&delta,new_id,&mut writer)?;
+        let mut writer=BufWriter::new(output);let mut builder=IndexBuilder::new(delta.vocab);
+        merge_credit(input,&delta,new_id,&mut writer,Some(&mut builder))?;
         writer.flush().map_err(|_|"stream credit flush")?;
         writer.get_ref().sync_all().map_err(|_|"stream credit sync")?;
+        builder.finish(local.audit.retained_distinct+delta.counts.len(),local.audit.cumulative_mass)?
+            .write(&new.with_extension("index"),new_id)?;
         Ok((model,local.audit))
     }
 }
@@ -1561,7 +1620,7 @@ mod tests{
         let mut delta=Source{vocab:81,rows:Vec::new()};delta.rows.push((3,vec![1,2]));
         let delta=EventCredit::from_source(&delta).unwrap();
         let mut merged=Vec::new();
-        merge_credit(CreditReader::open(Cursor::new(&raw),&id).unwrap(),&delta,&id,&mut merged).unwrap();
+        merge_credit(CreditReader::open(Cursor::new(&raw),&id).unwrap(),&delta,&id,&mut merged,None).unwrap();
         let mut reopened=CreditReader::open(Cursor::new(&merged),&id).unwrap();
         assert_eq!((reopened.distinct,reopened.mass),(4,3_000_001));
         while reopened.next().unwrap().is_some(){}
@@ -1604,7 +1663,7 @@ mod tests{
         assert_eq!(a.json(delta.vocab).unwrap(),z.json(delta.vocab).unwrap());
         assert_eq!(expected.snapshot(&next).unwrap(),actual.snapshot(&next).unwrap());
         let mut merged=Vec::new();
-        merge_credit(CreditReader::open(Cursor::new(&before),&id).unwrap(),&delta,&next,&mut merged).unwrap();
+        merge_credit(CreditReader::open(Cursor::new(&before),&id).unwrap(),&delta,&next,&mut merged,None).unwrap();
         credit.extend(delta).unwrap();
         assert_eq!(merged,credit.snapshot(&next).unwrap());
         let reopened=EventCredit::restore(&merged,&next).unwrap();
