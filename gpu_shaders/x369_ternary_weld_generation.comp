@@ -145,25 +145,32 @@ uint predict(){
  alt_cands[0]=suffix;alt_cands[1]=geometry;alt_cands[2]=base;alt_cands[3]=one[cur];
  return chosen;
 }
+bool domainAllowed(uint tok){
+ if(m[19]==0u)return true;
+ uint w=tok>>5u;
+ if(w>=m[19])return false;
+ return ((m[20u+w]>>(tok&31u))&1u)!=0u;
+}
 uint escapeCycle(uint y,uint step_idx){
  uint h4=mix4(h[2],h[1],h[0],y);
  if(!isSeen(h4))return y;
- for(uint k=0u;k<4u;k++){
-  uint cand=alt_cands[k];
-  if(cand<m[3]&&!isSeen(mix4(h[2],h[1],h[0],cand)))return cand;
- }
  uint cur=h[0];
+ uint lo=0u;uint hi=0u;uint span=0u;uint tries=0u;uint start=0u;
  if(cur!=NIL){
-  uint lo=findTwoLower(cur,0u);
-  uint hi=findTwoLower(cur+1u,0u);
-  if(hi>lo){
-   uint span=hi-lo;
-   uint tries=span<64u?span:64u;
-   uint start=(step_idx*17u+cur*31u)%span;
+  lo=findTwoLower(cur,0u);hi=findTwoLower(cur+1u,0u);
+  if(hi>lo){span=hi-lo;tries=span<64u?span:64u;start=(step_idx*17u+cur*31u)%span;}
+ }
+ uint passes=m[19]!=0u?2u:1u;
+ for(uint pass=0u;pass<passes;pass++){
+  for(uint k=0u;k<4u;k++){
+   uint cand=alt_cands[k];
+   if(cand<m[3]&&(pass!=0u||domainAllowed(cand))&&!isSeen(mix4(h[2],h[1],h[0],cand)))return cand;
+  }
+  if(span>0u){
    for(uint t=0u;t<tries;t++){
     uint idx=lo+((start+t)%span);
     uint cand=two[3u*idx+1u];
-    if(cand<m[3]&&!isSeen(mix4(h[2],h[1],h[0],cand)))return cand;
+    if(cand<m[3]&&(pass!=0u||domainAllowed(cand))&&!isSeen(mix4(h[2],h[1],h[0],cand)))return cand;
    }
   }
  }

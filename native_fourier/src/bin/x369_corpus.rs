@@ -1141,9 +1141,17 @@ fn run()->R<()>{
             let steps:usize=args[4].parse()?;
             let b=budget(&args[5..8])?;
             let (cycle_escape,rest)=if args.get(8).map(|s|s.as_str())==Some("--cycle-escape"){(true,&args[9..])}else{(false,&args[8..])};
+            let (domain_mask,rest)=if rest.get(0).map(|s|s.as_str())==Some("--domain-mask") && rest.len()>=2 {
+                let raw=fs::read_to_string(&rest[1])?;
+                let inner=raw.trim().trim_start_matches('[').trim_end_matches(']');
+                let words:Vec<u32>=if inner.trim().is_empty(){Vec::new()}else{
+                    inner.split(',').map(|x|x.trim().parse::<u32>()).collect::<Result<Vec<_>,_>>()?
+                };
+                (words,&rest[2..])
+            }else{(Vec::new(),rest)};
             let prompt=rest.iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
             let model=EventModel::restore(&read(path,128<<20)?,id,b)?;
-            let (packet,oracle)=model.device_plan_with_escape(&prompt,steps,cycle_escape)?;
+            let (packet,oracle)=model.device_plan_with_escape_mask(&prompt,steps,cycle_escape,&domain_mask)?;
             fs::create_dir(out)?;
             for (name,raw) in [("packet.json",packet),("oracle.json",oracle)]{
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(out.join(name))?;
