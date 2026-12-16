@@ -7,7 +7,7 @@ const MAX_REQUESTS:usize=65_535;
 const MAX_VISITS:usize=100_000_000;
 // Per-dispatch limits stay unchanged. Aggregate limits are a separate,
 // finite planning budget, not permission for unbounded source acquisition.
-const MAX_PLAN_ROWS:usize=12_000_000;
+const MAX_PLAN_ROWS:usize=24_000_000;
 const MAX_PLAN_REQUESTS:usize=MAX_DISCOVERY_SCORE_ROWS;
 const MAX_PLAN_VISITS:usize=1_600_000_000;
 const MAX_PLAN_BYTES:usize=512<<20;
