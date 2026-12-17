@@ -464,10 +464,11 @@ impl<'a> DiscoveryCredit<'a>{
                 for p in &pages{p.packed(&mut out,vocab,d,0);}
                 out
             }else{
-            if pages.len()==1{pages[0].json(vocab,d)}else{
+            let text=if pages.len()==1{pages[0].json(vocab,d)}else{
                 let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
                 format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}")
-            }.into_bytes()}
+            };
+            text.into_bytes()}
         }else{
             let mut rows=Vec::new();let mut requests=Vec::new();
             for &q in &self.decision_requests[dl..dh]{
