@@ -157,6 +157,12 @@ impl EventCredit{
         self.learn_with(b,&mut device)?;
         device.json(self.vocab)
     }
+    // Emit the same recorded shader words directly, without formatting JSON arrays.
+    pub fn discovery_plan_packed(&self,b:Budget)->Result<Vec<u8>,&'static str>{
+        let mut device=DiscoveryCredit::record();
+        self.learn_with(b,&mut device)?;
+        device.wire(self.vocab,true)
+    }
     pub fn learn_device_discovery(&self,b:Budget,raw:&[u8])->Result<EventModel,&'static str>{
         if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS+1{return Err("device discovery table extent");}
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|

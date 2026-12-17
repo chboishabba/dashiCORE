@@ -1164,9 +1164,12 @@ fn run()->R<()>{
             let mut raw=Vec::new();fs::File::open(&args[1])?.take((64<<20)+1).read_to_end(&mut raw)?;
             if raw.len()>64<<20{return fail("history discovery source bytes");}
             let credit=EventCredit::from_source(&parse(&raw)?)?;
-            let packet=credit.discovery_plan(budget(&args[3..6])?)?;
+            let b=budget(&args[3..6])?;
+            let packet=if Path::new(&args[2]).extension().and_then(|x|x.to_str())==Some("bin"){
+                credit.discovery_plan_packed(b)?
+            }else{credit.discovery_plan(b)?.into_bytes()};
             let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[2])?;
-            f.write_all(packet.as_bytes())?;f.sync_all()?;Ok(())
+            f.write_all(&packet)?;f.sync_all()?;Ok(())
         },
         Some("history-discovery-commit") if args.len()==9=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse,encode_source};
