@@ -1232,10 +1232,10 @@ fn run()->R<()>{
             let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             let dev=parse(&bytes(&args[4],64<<20)?)?;
-            let (packet,m,_)=EventCredit::preview_streamed(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id)?;
+            let (packet,m,_)=EventCredit::preview_streamed_wire(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id,Path::new(&args[7]).extension().and_then(|x|x.to_str())==Some("bin"))?;
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("stream preview reopen parity");}
-            for (p,data) in [(Path::new(&args[7]),packet.as_bytes()),(path,raw.as_bytes())]{
+            for (p,data) in [(Path::new(&args[7]),packet.as_slice()),(path,raw.as_bytes())]{
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(p)?;
                 f.write_all(data)?;f.sync_all()?;
             }
@@ -1258,10 +1258,10 @@ fn run()->R<()>{
             let retained=Path::new(&args[1]);
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             if planning{
-                let (packet,audit)=EventCredit::discovery_plan_streamed(retained,old_id,delta,&prior,b)?;
+                let (packet,audit)=EventCredit::discovery_plan_streamed_wire(retained,old_id,delta,&prior,b,Path::new(&args[5]).extension().and_then(|x|x.to_str())==Some("bin"))?;
                 eprintln!("{{\"schema\":\"x369.stream-credit-audit.v1\",\"retained_mass\":{},\"retained_distinct\":{},\"affected_old_distinct\":{},\"affected_new_distinct\":{},\"delta_mass\":{},\"unaffected_fibres\":{},\"affected_fibres\":{},\"active_cells\":{},\"active_work\":{},\"cumulative_mass\":{}}}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres,audit.active_cells,audit.active_work,audit.cumulative_mass);
                 let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[5])?;
-                f.write_all(packet.as_bytes())?;f.sync_all()?;return Ok(());
+                f.write_all(&packet)?;f.sync_all()?;return Ok(());
             }
             let dev=parse(&bytes(&args[4],64<<20)?)?;let id=&args[6];let path=Path::new(&args[8]);
             if !identity(id){return fail("local device continuation identity");}

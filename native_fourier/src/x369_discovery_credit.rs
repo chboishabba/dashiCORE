@@ -75,6 +75,15 @@ impl DiscoveryPage {
         self.sort_work=sort_work;self.sort_requests=sort_requests;self.ordered_work=ordered_work;Ok(true)
     }
     fn bytes(&self)->usize{4*(6*self.rows.len()+7*self.requests.len())}
+    // A page is its five u32 header fields followed by the original
+    // six-word rows and seven-word requests in shader order.
+    fn packed(&self,out:&mut Vec<u8>,vocab:u32,d:u32,prior:u32){
+        for v in [vocab,d,prior,self.rows.len() as u32,self.requests.len() as u32]{
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for row in &self.rows{for v in row{out.extend_from_slice(&v.to_le_bytes());}}
+        for row in &self.requests{for v in row{out.extend_from_slice(&v.to_le_bytes());}}
+    }
     fn json(&self,vocab:u32,d:u32)->String{
         format!("{{\"schema\":\"x369.history-discovery.v3\",\"vocab\":{vocab},\"digits\":{d},\"rows\":{:?},\"requests\":{:?}}}",self.rows,self.requests)
     }
@@ -123,7 +132,7 @@ fn dependency_cuts(rows:&[[u32;6]],requests:&[[u32;7]],scores:usize)
     Ok((cuts,lasts))
 }
 struct EncodedShard{
-    score_start:usize,decision_start:usize,pages:usize,bytes:usize,packet:String,
+    score_start:usize,decision_start:usize,pages:usize,bytes:usize,packet:Vec<u8>,
 }
 pub(super) struct DiscoveryCredit<'a>{
     record:bool,actual:Option<&'a [[u32;3]]>,cursor:usize,visits:usize,
@@ -439,7 +448,7 @@ impl<'a> DiscoveryCredit<'a>{
         if let Some(a)=self.decision_actual{if self.decision_cursor!=a.len(){return Err("extra device decisions");}}
         Ok(())
     }
-    fn encode_shard(&self,lo:usize,hi:usize,lasts:&[usize],vocab:u32,d:u32,limit:usize)
+    fn encode_shard(&self,lo:usize,hi:usize,lasts:&[usize],vocab:u32,d:u32,limit:usize,binary:bool)
         ->Result<EncodedShard,&'static str>{
         let dl=lasts.partition_point(|&end|end<=lo);
         let dh=lasts.partition_point(|&end|end<=hi);
@@ -450,10 +459,15 @@ impl<'a> DiscoveryCredit<'a>{
         let pages=discovery_pages(&self.rows,&self.requests[lo..hi],[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
         let mut page_count=pages.len();let mut bytes=pages.iter().map(|p|p.bytes()).sum::<usize>();
         let packet=if dl==dh{
+            if binary{
+                let mut out=Vec::with_capacity(bytes+20*page_count);
+                for p in &pages{p.packed(&mut out,vocab,d,0);}
+                out
+            }else{
             if pages.len()==1{pages[0].json(vocab,d)}else{
                 let payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>().join(",");
                 format!("{{\"schema\":\"x369.history-discovery-pages.v1\",\"pages\":[{payload}]}}")
-            }
+            }.into_bytes()}
         }else{
             let mut rows=Vec::new();let mut requests=Vec::new();
             for &q in &self.decision_requests[dl..dh]{
@@ -468,19 +482,25 @@ impl<'a> DiscoveryCredit<'a>{
             let decisions=discovery_pages(&rows,&requests,[MAX_ROWS,MAX_REQUESTS,MAX_VISITS,MAX_PAGE_BYTES])?;
             page_count+=decisions.len();bytes+=decisions.iter().map(|p|p.bytes()).sum::<usize>();
             if page_count>MAX_PAGES||bytes>MAX_SHARD_BYTES{return Err("resident shard page budget");}
+            if binary{
+                let mut out=Vec::with_capacity(bytes+20*page_count);
+                for p in &pages{p.packed(&mut out,vocab,d,0);}
+                for p in &decisions{p.packed(&mut out,vocab,d,(hi-lo) as u32);}
+                out
+            }else{
             let mut payload=pages.iter().map(|p|p.json(vocab,d)).collect::<Vec<_>>();
             for p in decisions{
                 payload.push(format!("{{\"schema\":\"x369.history-discovery-decisions.v1\",\"vocab\":{vocab},\"digits\":{d},\"prior_scores\":{},\"rows\":{:?},\"requests\":{:?}}}",hi-lo,p.rows,p.requests));
             }
             let payload=payload.join(",");
-            format!("{{\"schema\":\"x369.history-discovery-program.v1\",\"pages\":[{payload}]}}")
+            format!("{{\"schema\":\"x369.history-discovery-program.v1\",\"pages\":[{payload}]}}").into_bytes()}
         };
         Ok(EncodedShard{score_start:lo,decision_start:dl,pages:page_count,bytes,packet})
     }
-    fn split_shards(&self,cuts:&[usize],lasts:&[usize],vocab:u32,d:u32,limit:usize,out:&mut Vec<EncodedShard>)
+    fn split_shards(&self,cuts:&[usize],lasts:&[usize],vocab:u32,d:u32,limit:usize,out:&mut Vec<EncodedShard>,binary:bool)
         ->Result<(),&'static str>{
         let lo=cuts[0];let hi=*cuts.last().unwrap();
-        match self.encode_shard(lo,hi,lasts,vocab,d,limit){
+        match self.encode_shard(lo,hi,lasts,vocab,d,limit,binary){
             Ok(shard)=>{
                 if out.len()>=MAX_SHARDS||
                     out.iter().map(|s|s.pages).sum::<usize>()+shard.pages>MAX_TOTAL_PAGES||
@@ -493,8 +513,8 @@ impl<'a> DiscoveryCredit<'a>{
                 // Split nearest half of the SCORE extent, never inside
                 // a dependency interval. Every recursion shrinks.
                 let mid=cuts.partition_point(|&i|i<lo+(hi-lo)/2).clamp(1,cuts.len()-2);
-                self.split_shards(&cuts[..=mid],lasts,vocab,d,limit,out)?;
-                self.split_shards(&cuts[mid..],lasts,vocab,d,limit,out)
+                self.split_shards(&cuts[..=mid],lasts,vocab,d,limit,out,binary)?;
+                self.split_shards(&cuts[mid..],lasts,vocab,d,limit,out,binary)
             }
             Err(e)=>{
                 eprintln!("indivisible discovery dependency scores=[{lo},{hi}) reason={e}");
@@ -503,18 +523,31 @@ impl<'a> DiscoveryCredit<'a>{
         }
     }
     pub(super) fn json(&self,vocab:u32)->Result<String,&'static str>{
+        String::from_utf8(self.wire(vocab,false)?).map_err(|_|"discovery JSON encoding")
+    }
+    pub(super) fn wire(&self,vocab:u32,binary:bool)->Result<Vec<u8>,&'static str>{
         if !self.record||self.requests.is_empty(){return Err("empty device discovery plan");}
         let mut d=1;while 3u32.pow(d)<vocab{d+=1;}
         self.log_request_inventory();
         let (cuts,lasts)=dependency_cuts(&self.decision_rows,&self.decision_requests,self.requests.len())?;
         let mut shards=Vec::new();
-        self.split_shards(&cuts,&lasts,vocab,d,MAX_SHARD_REQUESTS,&mut shards)?;
+        self.split_shards(&cuts,&lasts,vocab,d,MAX_SHARD_REQUESTS,&mut shards,binary)?;
         eprintln!("discovery plan: score_rows={} decision_rows={} original_rows={} decision_refs={} visits={} shards={} pages={} binary_payload={}",
             self.requests.len(),self.decision_requests.len(),self.rows.len(),self.decision_rows.len(),self.visits,shards.len(),
             shards.iter().map(|s|s.pages).sum::<usize>(),shards.iter().map(|s|s.bytes).sum::<usize>());
+        if binary{
+            let mut out=Vec::with_capacity(12+shards.iter().map(|s|12+s.packet.len()).sum::<usize>());
+            out.extend_from_slice(b"X369DP01");
+            out.extend_from_slice(&(shards.len() as u32).to_le_bytes());
+            for s in shards{
+                for v in [s.score_start,s.decision_start,s.pages]{out.extend_from_slice(&(v as u32).to_le_bytes());}
+                out.extend_from_slice(&s.packet);
+            }
+            return Ok(out);
+        }
         if shards.len()==1{return Ok(shards.pop().unwrap().packet);}
-        let payload=shards.into_iter().map(|s|format!("{{\"score_start\":{},\"decision_start\":{},\"packet\":{}}}",s.score_start,s.decision_start,s.packet)).collect::<Vec<_>>().join(",");
-        Ok(format!("{{\"schema\":\"x369.history-discovery-shards.v1\",\"shards\":[{payload}]}}"))
+        let payload=shards.into_iter().map(|s|format!("{{\"score_start\":{},\"decision_start\":{},\"packet\":{}}}",s.score_start,s.decision_start,String::from_utf8(s.packet).expect("native JSON"))).collect::<Vec<_>>().join(",");
+        Ok(format!("{{\"schema\":\"x369.history-discovery-shards.v1\",\"shards\":[{payload}]}}").into_bytes())
     }
 }
 
@@ -571,10 +604,10 @@ mod shard_tests{
         c.requests=vec![[0,1,0,0,1,MISSING,MISSING];9];
         c.decision_rows=rows;c.decision_requests=q;
         let mut shards=Vec::new();
-        c.split_shards(&cuts,&lasts,3,1,7,&mut shards).unwrap();
+        c.split_shards(&cuts,&lasts,3,1,7,&mut shards,false).unwrap();
         assert!(shards.len()>1);
         assert_eq!(shards[0].score_start,0);assert_eq!(shards[0].decision_start,0);
         assert!(shards.iter().any(|s|s.score_start==6&&s.decision_start==2));
-        assert!(c.split_shards(&cuts,&lasts,3,1,6,&mut Vec::new()).is_err());
+        assert!(c.split_shards(&cuts,&lasts,3,1,6,&mut Vec::new(),false).is_err());
     }
 }

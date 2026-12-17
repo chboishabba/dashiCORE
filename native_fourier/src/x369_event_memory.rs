@@ -403,20 +403,30 @@ fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mu
 impl EventCredit{
     pub fn discovery_plan_streamed(old:&Path,id:&str,delta:Self,prior:&EventModel,b:Budget)
         ->Result<(String,StreamCreditAudit),&'static str>{
+        let (packet,audit)=Self::discovery_plan_streamed_wire(old,id,delta,prior,b,false)?;
+        Ok((String::from_utf8(packet).map_err(|_|"discovery JSON encoding")?,audit))
+    }
+    pub fn discovery_plan_streamed_wire(old:&Path,id:&str,delta:Self,prior:&EventModel,b:Budget,binary:bool)
+        ->Result<(Vec<u8>,StreamCreditAudit),&'static str>{
         let local=scan_local(open_credit(old,id)?,&delta,prior,b)?;
         let mut device=DiscoveryCredit::record();
         stream_local_model(&local,&delta,prior,b,&mut device)?;
-        Ok((device.json(delta.vocab)?,local.audit))
+        Ok((device.wire(delta.vocab,binary)?,local.audit))
     }
     // Host-only preview seals the packet and predicted next native state.
     // It is not device evidence. The actual receiver still replays every
     // GPU row and must produce byte-identical model/credit before advancing.
     pub fn preview_streamed(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,new:&Path,new_id:&str)
         ->Result<(String,EventModel,StreamCreditAudit),&'static str>{
+        let (packet,model,audit)=Self::preview_streamed_wire(old,old_id,delta,prior,b,new,new_id,false)?;
+        Ok((String::from_utf8(packet).map_err(|_|"preview JSON encoding")?,model,audit))
+    }
+    pub fn preview_streamed_wire(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,new:&Path,new_id:&str,binary:bool)
+        ->Result<(Vec<u8>,EventModel,StreamCreditAudit),&'static str>{
         let local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
         let mut device=DiscoveryCredit::record();
         let model=stream_local_model(&local,&delta,prior,b,&mut device)?;
-        let packet=device.json(delta.vocab)?;
+        let packet=device.wire(delta.vocab,binary)?;
         let input=open_credit(old,old_id)?;
         let output=std::fs::OpenOptions::new().write(true).create_new(true).open(new).map_err(|_|"new preview credit")?;
         let mut writer=BufWriter::new(output);

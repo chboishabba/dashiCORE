@@ -1,6 +1,67 @@
 """Host-only validation of numeric Rust X369 packets; no Vulkan imports."""
 import numpy as np
 import hashlib
+import json
+import struct
+
+class _PackedRows:
+    """Read-only u32 view. Only individual inspected rows become Python ints."""
+    def __init__(self,data):
+        self.data=data
+    def __len__(self):return len(self.data)
+    def __iter__(self):
+        for row in self.data:yield row.tolist()
+    def __getitem__(self,key):
+        v=self.data[key]
+        return _PackedRows(v) if isinstance(key,slice) else v.tolist()
+    def __array__(self,dtype=None,copy=None):
+        return np.array(self.data,dtype=dtype,copy=True) if copy else np.asarray(self.data,dtype=dtype)
+
+
+def decode_history_discovery(raw):
+    """Decode native X369DP01 or legacy JSON, then use the same admission gates."""
+    if not raw.startswith(b"X369DP01"):
+        return json.loads(raw)
+    if not isinstance(raw,bytes) or len(raw)>(1024<<20)+65536:
+        raise ValueError("packed discovery byte extent")
+    cursor=8
+    def words(n):
+        nonlocal cursor
+        if cursor+4*n>len(raw):raise ValueError("truncated packed discovery header")
+        v=struct.unpack_from("<"+"I"*n,raw,cursor);cursor+=4*n
+        return v
+    def rows(n,width):
+        nonlocal cursor
+        size=4*n*width
+        if cursor+size>len(raw):raise ValueError("truncated packed discovery rows")
+        v=np.frombuffer(raw,dtype="<u4",count=n*width,offset=cursor).reshape(n,width)
+        cursor+=size
+        return _PackedRows(v)
+    count,=words(1)
+    if not 1<=count<=128:raise ValueError("packed discovery shard extent")
+    shards=[];total_pages=0
+    for _ in range(count):
+        score,decision,n=words(3)
+        total_pages+=n
+        if not 1<=n<=64 or total_pages>1024:raise ValueError("packed discovery page extent")
+        pages=[]
+        for _ in range(n):
+            vocab,d,prior,nr,nq=words(5)
+            if not 1<=nr<=1_000_000 or not 1<=nq<=65_535 or 4*(6*nr+7*nq)>24<<20:
+                raise ValueError("packed discovery page payload")
+            p=dict(schema="x369.history-discovery-decisions.v1" if prior else "x369.history-discovery.v3",
+                   vocab=vocab,digits=d,rows=rows(nr,6),requests=rows(nq,7))
+            if prior:p["prior_scores"]=prior
+            pages.append(p)
+        program=any("prior_scores" in p for p in pages)
+        packet=pages[0] if n==1 else dict(schema="x369.history-discovery-program.v1" if program else "x369.history-discovery-pages.v1",pages=pages)
+        shards.append(dict(score_start=score,decision_start=decision,packet=packet))
+    if cursor!=len(raw):raise ValueError("extra packed discovery bytes")
+    if count==1:
+        if shards[0]["score_start"] or shards[0]["decision_start"]:raise ValueError("packed first shard offset")
+        return shards[0]["packet"]
+    return dict(schema="x369.history-discovery-shards.v1",shards=shards)
+
 
 def _ints(row,n,lo=0,hi=0xffffffff):
     if not isinstance(row,list) or len(row)!=n or any(type(v) is not int or not lo<=v<=hi for v in row):
@@ -270,7 +331,7 @@ def _validate_history_decision_page(p):
     if not 2<=vocab<=65536 or not 1<=d<=11 or not 3**(d-1)<vocab<=3**d or not 1<=prior<=262140:
         raise ValueError("history decision chart/prefix")
     rows,requests=p["rows"],p["requests"];nil=0xffffffff
-    if type(rows) is not list or type(requests) is not list or not 1<=len(rows)<=1_000_000 or not 1<=len(requests)<=65535:
+    if type(rows) not in (list,_PackedRows) or type(requests) not in (list,_PackedRows) or not 1<=len(rows)<=1_000_000 or not 1<=len(requests)<=65535:
         raise ValueError("history decision extent")
     if 4*(6*len(rows)+7*len(requests))>24<<20:
         raise ValueError("history decision payload")
@@ -383,50 +444,86 @@ def validate_history_discovery_packet(p):
     if not 2<=vocab<=65536 or not 1<=d<=11 or not 3**(d-1)<vocab<=3**d:
         raise ValueError("history discovery chart")
     rows,requests=p["rows"],p["requests"];nil=0xffffffff
-    if type(rows) is not list or type(requests) is not list or not 1<=len(rows)<=1_000_000 or not 1<=len(requests)<=65_535:
+    if type(rows) not in (list,_PackedRows) or type(requests) not in (list,_PackedRows) or not 1<=len(rows)<=1_000_000 or not 1<=len(requests)<=65_535:
         raise ValueError("history discovery extent")
     if 4*(6*len(rows)+7*len(requests))>24<<20:
         raise ValueError("history discovery payload bytes")
     prefix=[0]; fit_prefix=[0]; raw_prefix=[0]; fusion_prefix=[0]; compact_prefix=[0]; val_prefix=[0]; perm_prefix=[0]
     def key_ok(x):return x==nil or x<max(vocab,16)
-    for row in rows:
-        a,b,c,base,target,n=_ints(row,6)
+    if isinstance(rows,_PackedRows):
+        # The binary decoder fixes the dtype, shape and range. Check the
+        # same row predicates in bulk, without millions of Python objects.
+        a,b,c,base,target,n=rows.data.T
         fit=base==nil
-        raw=not fit and bool(base&0x80000000)
-        fusion=base in (0x40000000,0x40000001)
-        compact=raw and bool(base&128)
-        val=compact and bool(base&64)
+        raw=(~fit)&((base&0x80000000)!=0)
+        fusion=(base==0x40000000)|(base==0x40000001)
+        compact=raw&((base&128)!=0)
+        val=compact&((base&64)!=0)
         permutation=base==0x20000000
-        mass=n
-        if permutation:
-            if p["schema"]!="x369.history-discovery.v3" or n!=1:
-                raise ValueError("history compact permutation record")
-            mass=0
-        elif fusion:
-            if p["schema"]!="x369.history-discovery.v3" or target!=0:
-                raise ValueError("history fusion credit row")
-            if base==0x40000000:
-                if a>=vocab or b>=vocab or c>=vocab or a==b:
-                    raise ValueError("history original paired readout")
-            else:
-                if not 0<c<=2_000_000 or a+b>c or n!=1:
-                    raise ValueError("history retained signed credit")
-                mass=c
-        elif raw:
-            if p["schema"]!="x369.history-discovery.v3" or base&~(0x800000ff if compact else 0x8000003f):
-                raise ValueError("history raw fitting row")
-            bits=a|(b<<32)|(c<<64)|((base&63)<<96)
-            if any(v!=65536 and v>=vocab for v in ((bits>>(17*i))&0x1ffff for i in range(6))):
-                raise ValueError("history raw fitting address")
-        elif fit:
-            if p["schema"]=="x369.history-discovery.v1" or b!=nil or c!=nil or not key_ok(a):
-                raise ValueError("history fitting original projection")
-        elif any(x!=nil and (x>=vocab or x%3!=i) for i,x in enumerate((a,b,c))) or base>=vocab:
-            raise ValueError("history discovery original row")
-        if not permutation and (target>=vocab or not 1<=n<=2_000_000):raise ValueError("history original target/mass")
-        prefix.append(prefix[-1]+mass);fit_prefix.append(fit_prefix[-1]+int(fit));raw_prefix.append(raw_prefix[-1]+int(raw));fusion_prefix.append(fusion_prefix[-1]+int(fusion))
-        compact_prefix.append(compact_prefix[-1]+int(compact));val_prefix.append(val_prefix[-1]+int(val))
-        perm_prefix.append(perm_prefix[-1]+int(permutation))
+        ordinary=~(fit|raw|fusion|permutation)
+        def refuse(mask,message):
+            if np.any(mask):raise ValueError(message)
+        refuse(permutation&(n!=1),"history compact permutation record")
+        refuse(fusion&(target!=0),"history fusion credit row")
+        refuse((base==0x40000000)&((a>=vocab)|(b>=vocab)|(c>=vocab)|(a==b)),"history original paired readout")
+        refuse((base==0x40000001)&((c==0)|(c>2_000_000)|(a.astype(np.uint64)+b>c)|(n!=1)),"history retained signed credit")
+        mask=np.where(compact,np.uint32(0x7fffff00),np.uint32(0x7fffffc0))
+        refuse(raw&((base&mask)!=0),"history raw fitting row")
+        for i in range(6):
+            word,off=divmod(i*17,32)
+            bits=rows.data[:,word]>>off
+            if off>15:bits=bits|(rows.data[:,word+1]<<(32-off))
+            bits=bits&0x1ffff
+            refuse(raw&(bits!=65536)&(bits>=vocab),"history raw fitting address")
+        refuse(fit&((b!=nil)|(c!=nil)|((a!=nil)&(a>=max(vocab,16)))),"history fitting original projection")
+        for i,x in enumerate((a,b,c)):
+            refuse(ordinary&(x!=nil)&((x>=vocab)|(x%3!=i)),"history discovery original row")
+        refuse(ordinary&(base>=vocab),"history discovery original row")
+        refuse((~permutation)&((target>=vocab)|(n==0)|(n>2_000_000)),"history original target/mass")
+        mass=np.where(permutation,0,np.where(base==0x40000001,c,n))
+        def pref(x):
+            # A single page is bounded, so its exact mass fits signed i64.
+            return np.concatenate((np.zeros(1,dtype=np.int64),np.cumsum(x,dtype=np.int64)))
+        prefix,fit_prefix,raw_prefix,fusion_prefix,compact_prefix,val_prefix,perm_prefix=map(pref,(mass,fit,raw,fusion,compact,val,permutation))
+    else:
+        for row in rows:
+            a,b,c,base,target,n=_ints(row,6)
+            fit=base==nil
+            raw=not fit and bool(base&0x80000000)
+            fusion=base in (0x40000000,0x40000001)
+            compact=raw and bool(base&128)
+            val=compact and bool(base&64)
+            permutation=base==0x20000000
+            mass=n
+            if permutation:
+                if p["schema"]!="x369.history-discovery.v3" or n!=1:
+                    raise ValueError("history compact permutation record")
+                mass=0
+            elif fusion:
+                if p["schema"]!="x369.history-discovery.v3" or target!=0:
+                    raise ValueError("history fusion credit row")
+                if base==0x40000000:
+                    if a>=vocab or b>=vocab or c>=vocab or a==b:
+                        raise ValueError("history original paired readout")
+                else:
+                    if not 0<c<=2_000_000 or a+b>c or n!=1:
+                        raise ValueError("history retained signed credit")
+                    mass=c
+            elif raw:
+                if p["schema"]!="x369.history-discovery.v3" or base&~(0x800000ff if compact else 0x8000003f):
+                    raise ValueError("history raw fitting row")
+                bits=a|(b<<32)|(c<<64)|((base&63)<<96)
+                if any(v!=65536 and v>=vocab for v in ((bits>>(17*i))&0x1ffff for i in range(6))):
+                    raise ValueError("history raw fitting address")
+            elif fit:
+                if p["schema"]=="x369.history-discovery.v1" or b!=nil or c!=nil or not key_ok(a):
+                    raise ValueError("history fitting original projection")
+            elif any(x!=nil and (x>=vocab or x%3!=i) for i,x in enumerate((a,b,c))) or base>=vocab:
+                raise ValueError("history discovery original row")
+            if not permutation and (target>=vocab or not 1<=n<=2_000_000):raise ValueError("history original target/mass")
+            prefix.append(prefix[-1]+mass);fit_prefix.append(fit_prefix[-1]+int(fit));raw_prefix.append(raw_prefix[-1]+int(raw));fusion_prefix.append(fusion_prefix[-1]+int(fusion))
+            compact_prefix.append(compact_prefix[-1]+int(compact));val_prefix.append(val_prefix[-1]+int(val))
+            perm_prefix.append(perm_prefix[-1]+int(permutation))
     visits=sort_work=sort_requests=ordered_work=0
     data_rows=np.asarray(rows,dtype=np.uint32)
     for row in requests:
