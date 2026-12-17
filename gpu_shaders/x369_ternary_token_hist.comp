@@ -1,0 +1,49 @@
+#version 450
+// Exact GPU token-window-to-histogram reduction matching BatchCredit::from_rows.
+// Binding 0: raw (t0, t1, t2) triplets per window (t2 == 0xFFFFFFFFu => 1-step).
+// Binding 1: zero-initialized counts[digits * 36].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Tokens { uint words[]; };
+layout(std430, binding = 1) buffer Counts { uint counts[]; };
+layout(push_constant) uniform Params { uint windows; uint digits; uint pad0; uint pad1; } p;
+
+shared uint s_counts[396]; // max 11 digits * 36 bins
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint total_bins = p.digits * 36u;
+    if (lid < total_bins) s_counts[lid] = 0u;
+    if (lid + 256u < total_bins) s_counts[lid + 256u] = 0u;
+    barrier();
+
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < p.windows) {
+        uint base = idx * 3u;
+        uint x = words[base];
+        uint y = words[base + 1u];
+        uint z = words[base + 2u];
+        bool has_two = (z != 0xFFFFFFFFu);
+        for (uint i = 0u; i < p.digits; i++) {
+            uint a = x % 3u;
+            uint b = y % 3u;
+            uint bin1 = i * 36u + 3u * a + b;
+            atomicAdd(s_counts[bin1], 1u);
+            if (has_two) {
+                uint c = z % 3u;
+                uint bin2 = i * 36u + 9u + 9u * a + 3u * b + c;
+                atomicAdd(s_counts[bin2], 1u);
+                z /= 3u;
+            }
+            x /= 3u;
+            y /= 3u;
+        }
+    }
+    barrier();
+
+    if (lid < total_bins && s_counts[lid] != 0u) {
+        atomicAdd(counts[lid], s_counts[lid]);
+    }
+    if (lid + 256u < total_bins && s_counts[lid + 256u] != 0u) {
+        atomicAdd(counts[lid + 256u], s_counts[lid + 256u]);
+    }
+}

@@ -824,6 +824,159 @@ fn run()->R<()>{
                 h.transitions,exact,invalid,token_loss,targets,misses,token_loss+misses);
             Ok(())
         },
+        Some("parallel-to-pbin") if args.len()==3=>{
+            let c=parallel_corpus(Path::new(&args[1]))?;
+            let zero=SupportAxis{present:false,positive:false,negative:false,authenticated:false};
+            let mut f=std::io::BufWriter::with_capacity(4<<20,fs::OpenOptions::new().write(true).create_new(true).open(&args[2])?);
+            f.write_all(b"X369PBIN")?;
+            f.write_all(&c.vocab.to_le_bytes())?;
+            f.write_all(&(c.width as u32).to_le_bytes())?;
+            f.write_all(&(c.rows.len() as u64).to_le_bytes())?;
+            for row in &c.rows{
+                if row.is_empty()||row.len()>2||row.iter().any(|s|s.axes.iter().any(|a|*a!=zero)){
+                    return fail("pbin requires one/two-step all-missing support");
+                }
+                let t0=row[0].token;let t1=row[0].target;let t2=if row.len()==2{row[1].target}else{u32::MAX};
+                f.write_all(&t0.to_le_bytes())?;f.write_all(&t1.to_le_bytes())?;f.write_all(&t2.to_le_bytes())?;
+            }
+            f.flush()?;f.get_ref().sync_all()?;
+            println!("{{\"vocab\":{},\"width\":{},\"windows\":{}}}",c.vocab,c.width,c.rows.len());
+            Ok(())
+        },
+        Some("parallel-pbin-verify-range") if args.len()==6=>{
+            use std::io::{Seek,SeekFrom};
+            let mut f=fs::File::open(&args[1])?;
+            let mut hdr=[0u8;24];f.read_exact(&mut hdr)?;
+            if &hdr[..8]!=b"X369PBIN"{return fail("pbin header magic");}
+            let vocab=u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            let width=u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let total_win=u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+            let start:usize=args[2].parse()?;let end:usize=args[3].parse()?;
+            if start>=end||end>total_win||end>1_400_000_000{return fail("pbin verify range");}
+            let chart=ParallelChart::new(vocab,width)?;
+            let digits=chart.lexical_width;
+            let n=digits*FUTURE_CLASSES;
+            let next=read_credit_table(Path::new(&args[5]),n)?;
+            let prior=if start==0{
+                if args[4]!="-"{return fail("empty pbin prefix has no predecessor");}
+                vec![0;n]
+            }else{
+                if args[4]=="-"{return fail("pbin predecessor required");}
+                read_credit_table(Path::new(&args[4]),n)?
+            };
+            for (&old,&new) in prior.iter().zip(&next){
+                if old>3*start as u32||new>3*end as u32||new<old{return fail("pbin cumulative loss bound");}
+            }
+            f.seek(SeekFrom::Start(24+(start as u64)*12))?;
+            let mut counts=vec![0u32;digits*36];
+            let mut transitions=0usize;
+            let mut cur=start;
+            let mut buf=vec![0u8;65536*12];
+            while cur<end{
+                let chunk=(end-cur).min(65536);
+                let slice=&mut buf[..chunk*12];
+                f.read_exact(slice)?;
+                let mut triplets=Vec::with_capacity(chunk);
+                for ch in slice.chunks_exact(12){
+                    triplets.push([
+                        u32::from_le_bytes(ch[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(ch[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(ch[8..12].try_into().unwrap()),
+                    ]);
+                }
+                let h=BatchCredit::from_pbin_range(vocab,width,&triplets)?;
+                for (a,b) in counts.iter_mut().zip(&h.counts){*a+=*b;}
+                transitions+=h.transitions;
+                cur+=chunk;
+            }
+            let h=BatchCredit::from_histogram(vocab,width,end-start,transitions,counts)?;
+            let delta=next.iter().zip(&prior).map(|(&new,&old)|new-old).collect::<Vec<_>>();
+            h.verify_future(&delta)?;
+            println!("{{\"start\":{},\"end\":{},\"new_windows\":{},\"new_transitions\":{},\"verified_gpu_rows\":{},\"device_cumulative_parity\":true}}",
+                start,end,end-start,transitions,n);
+            Ok(())
+        },
+        Some("parallel-pbin-commit") if args.len()==9=>{
+            let mut f=std::io::BufReader::with_capacity(4<<20,fs::File::open(&args[1])?);
+            let mut hdr=[0u8;24];f.read_exact(&mut hdr)?;
+            if &hdr[..8]!=b"X369PBIN"{return fail("pbin header magic");}
+            let vocab=u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            let width=u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let total_win=u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+            let id=&args[2];if !identity(id){return fail("pbin commit identity");}
+            let windows:usize=args[3].parse()?;
+            if windows==0||windows>total_win||windows>1_400_000_000{return fail("pbin commit windows");}
+            let chart=ParallelChart::new(vocab,width)?;
+            let digits=chart.lexical_width;
+            let n=digits*FUTURE_CLASSES;
+            let losses=read_credit_table(Path::new(&args[4]),n)?;
+            let b=budget(&args[6..9])?;
+            let mut counts=vec![0u32;digits*36];
+            let mut transitions=0usize;
+            let mut cur=0usize;
+            let mut buf=vec![0u8;65536*12];
+            while cur<windows{
+                let chunk=(windows-cur).min(65536);
+                let slice=&mut buf[..chunk*12];
+                f.read_exact(slice)?;
+                let mut triplets=Vec::with_capacity(chunk);
+                for ch in slice.chunks_exact(12){
+                    triplets.push([
+                        u32::from_le_bytes(ch[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(ch[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(ch[8..12].try_into().unwrap()),
+                    ]);
+                }
+                let h=BatchCredit::from_pbin_range(vocab,width,&triplets)?;
+                for (a,c) in counts.iter_mut().zip(&h.counts){*a+=*c;}
+                transitions+=h.transitions;
+                cur+=chunk;
+            }
+            let h=BatchCredit::from_histogram(vocab,width,windows,transitions,counts)?;
+            let s=h.future_optimum(&losses,b)?;
+            let dst=save_compact_future(Path::new(&args[5]),id,&h,&losses)?;
+            println!("{{\"windows\":{},\"tokens\":{},\"combined_loss\":{},\"retained_rows\":{},\"verified_gpu_rows\":{},\"checkpoint\":\"{}\"}}",
+                windows,transitions,s.optimum.loss,n,n,dst.file_name().unwrap().to_string_lossy());
+            Ok(())
+        },
+        Some("parallel-pbin-eval") if args.len()==7=>{
+            let mut f=std::io::BufReader::with_capacity(4<<20,fs::File::open(&args[1])?);
+            let mut hdr=[0u8;24];f.read_exact(&mut hdr)?;
+            if &hdr[..8]!=b"X369PBIN"{return fail("pbin header magic");}
+            let vocab=u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            let width=u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let total_win=u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+            let id=&args[2];if !identity(id){return fail("pbin eval identity");}
+            let b=budget(&args[4..7])?;
+            let (_,s)=restore_compact_future(Path::new(&args[3]),id,vocab,width,b)?;
+            let chart=ParallelChart::new(vocab,width)?;
+            let a=chart.transported_architecture(vocab)?;
+            let m=a.lower_member(&s.coefficients,s.optimum,s.work)?;
+            let zero=[SupportAxis{present:false,positive:false,negative:false,authenticated:false};SUPPORT_AXES];
+            let mut counts=vec![0u32;chart.lexical_width*36];
+            let mut transitions=0usize;
+            let (mut token_loss,mut exact,mut invalid,mut targets,mut misses)=(0u64,0u64,0u64,0u64,0u64);
+            let mut buf=vec![0u8;12];
+            for _ in 0..total_win{
+                f.read_exact(&mut buf)?;
+                let t0=u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                let t1=u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                let t2=u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                let mut steps=vec![ParallelStep{token:t0,target:t1,axes:zero}];
+                if t2!=u32::MAX{steps.push(ParallelStep{token:t1,target:t2,axes:zero});}
+                let h=BatchCredit::from_pbin_range(vocab,width,&[[t0,t1,t2]])?;
+                for (aa,cc) in counts.iter_mut().zip(&h.counts){*aa+=*cc;}
+                transitions+=h.transitions;
+                let ep=parallel_episode(&chart,&a,&steps)?;
+                let demands=[batch_demands(&ep,chart.lexical_width)];
+                let q=m.evaluate_future_fields(&[ep],&demands,Some(1))?;
+                token_loss+=q.token.trit_loss;exact+=q.token.exact;invalid+=q.token.invalid;
+                targets+=q.future_targets;misses+=q.future_misses;
+            }
+            println!("{{\"tokens\":{},\"exact\":{},\"invalid\":{},\"trit_loss\":{},\"future_targets\":{},\"future_misses\":{},\"combined_loss\":{}}}",
+                transitions,exact,invalid,token_loss,targets,misses,token_loss+misses);
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}

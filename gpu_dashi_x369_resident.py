@@ -21,7 +21,7 @@ class ResidentX369(ResidentFourier):
     The existing owner performs the ONE submit/retire and poison handling.
     """
     def __init__(self,handles,packet,*,diagnostic=False,workspace_limit=64<<20,expected_shader_sha256=None,
-                 fence_timeout_ns=90_000_000_000,prior_credit=None,prior_windows=0):
+                 fence_timeout_ns=90_000_000_000,prior_credit=None,prior_windows=0,token_stream_max_windows=0):
         self.credit=packet.get('schema') in ('x369.credit-batch.v2','x369.credit-future.v1') if isinstance(packet,dict) else False
         self.generation=isinstance(packet,dict) and packet.get('schema')=='x369.generation.v1'
         self.block=isinstance(packet,dict) and packet.get('schema')=='x369.block-section.v1'
@@ -29,13 +29,15 @@ class ResidentX369(ResidentFourier):
         self.table=self.credit or self.block or self.repair
         bank,h,steps=(validate_credit_packet if self.credit else validate_repair_packet if self.repair else validate_block_packet if self.block else validate_generation_packet if self.generation else validate_packet)(packet)
         self.credit_stream=prior_credit is not None
+        self.token_stream_max_windows=int(token_stream_max_windows)
         self.credit_cursor=prior_windows
         self._credit_initialised=False
         self._credit_ranges=0
+        max_total_win=1_400_000_000 if self.token_stream_max_windows>0 else 1_000_000
         if self.credit_stream:
             if (not self.credit or packet["schema"]!="x369.credit-future.v1" or
-                type(prior_windows) is not int or not 0<=prior_windows<=1_000_000 or
-                prior_windows+packet["windows"]>1_000_000 or
+                type(prior_windows) is not int or not 0<=prior_windows<=max_total_win or
+                prior_windows+packet["windows"]>max_total_win or
                 not isinstance(prior_credit,np.ndarray) or prior_credit.dtype!=np.uint32 or
                 prior_credit.shape!=(packet["digits"],423) or
                 np.any(prior_credit>3*prior_windows)):
@@ -186,6 +188,131 @@ class ResidentX369(ResidentFourier):
             vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
         vk.vkEndCommandBuffer(cmd)
         self._record_prefix_effects(cmd,effects);self._cmd=cmd
+        if self.credit_stream and self.token_stream_max_windows>0:
+            self._setup_token_stream(d,sl,layout,pipeline,sets[0],items[0],H,steps[0],props)
+
+    def _setup_token_stream(self,d,sl,credit_layout,credit_pipeline,credit_ds,item0,H,step0,props):
+        max_w=self.token_stream_max_windows
+        hcode,_=build("x369_ternary_token_hist","u32")
+        hbindings=[vk.VkDescriptorSetLayoutBinding(binding=i,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount=1,stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(2)]
+        hsl=self._own(vk.vkCreateDescriptorSetLayout(d,vk.VkDescriptorSetLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,bindingCount=2,pBindings=hbindings),None),vk.vkDestroyDescriptorSetLayout)
+        hlayout=self._own(vk.vkCreatePipelineLayout(d,vk.VkPipelineLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,setLayoutCount=1,pSetLayouts=[hsl],
+            pushConstantRangeCount=1,pPushConstantRanges=[vk.VkPushConstantRange(stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT,offset=0,size=16)]),None),vk.vkDestroyPipelineLayout)
+        hpool=self._own(vk.vkCreateDescriptorPool(d,vk.VkDescriptorPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,maxSets=1,poolSizeCount=1,
+            pPoolSizes=[vk.VkDescriptorPoolSize(type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,descriptorCount=2)]),None),vk.vkDestroyDescriptorPool)
+        hds=vk.vkAllocateDescriptorSets(d,vk.VkDescriptorSetAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,descriptorPool=hpool,descriptorSetCount=1,pSetLayouts=[hsl]))[0]
+        hmod=self._own(vk.vkCreateShaderModule(d,vk.VkShaderModuleCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,codeSize=len(hcode),pCode=hcode),None),vk.vkDestroyShaderModule)
+        hpipe=self._own(vk.vkCreateComputePipelines(d,vk.VK_NULL_HANDLE,1,[vk.VkComputePipelineCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage=vk.VkPipelineShaderStageCreateInfo(sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=hmod,pName=vk.ffi.new("char[]",b"main")),
+            layout=hlayout)],None)[0],vk.vkDestroyPipeline)
+        tbytes=max_w*12
+        if tbytes>props.maxStorageBufferRange:raise ValueError("token stream exceeds maxStorageBufferRange")
+        self._token_staging=self._alloc(tbytes,True)
+        self._token_dev=self._alloc(tbytes)
+        self._token_dev_prefix=Prefix(self.h.resident_generation,self._generation_receipt,tbytes//4)
+        X,_,Y=item0
+        writes=[
+            vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,dstSet=hds,dstBinding=0,
+                descriptorCount=1,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=self._token_dev[0],offset=0,range=tbytes)]),
+            vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,dstSet=hds,dstBinding=1,
+                descriptorCount=1,descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=X[0][0],offset=0,range=X[1])]),
+        ]
+        vk.vkUpdateDescriptorSets(d,2,writes,0,None)
+        self._token_ctx=(hlayout,hpipe,hds,credit_layout,credit_pipeline,credit_ds,X,H,Y,step0[2])
+        self._token_cmds={}
+
+    def _build_token_cmd(self,n_win,readback):
+        key=(n_win,bool(readback))
+        if key in self._token_cmds:return self._token_cmds[key]
+        hlayout,hpipe,hds,clayout,cpipe,cds,X,H,Y,push=self._token_ctx
+        cmd=self._command();self._begin(cmd);effects=[]
+        tbytes=n_win*12
+        self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+            vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+        self._copy(cmd,self._token_staging[0],self._token_dev[0],tbytes)
+        vk.vkCmdFillBuffer(cmd,X[0][0],0,X[1],0)
+        effects.append((self._token_dev_prefix,"replace",0,tbytes//4))
+        effects.append((X[2],"replace",0,X[1]//4))
+        self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT)
+        vk.vkCmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,hpipe)
+        vk.vkCmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,hlayout,0,1,[hds],0,None)
+        digits=int(push[0])
+        hdata=vk.ffi.new("uint32_t[4]",[n_win,digits,0,0])
+        vk.vkCmdPushConstants(cmd,hlayout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,hdata)
+        vk.vkCmdDispatch(cmd,(n_win+255)//256,1,1)
+        effects.append((self._token_dev_prefix,"read",0,tbytes//4))
+        effects.append((X[2],"read",0,X[1]//4))
+        self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vk.VK_ACCESS_SHADER_WRITE_BIT,vk.VK_ACCESS_SHADER_READ_BIT)
+        vk.vkCmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,cpipe)
+        vk.vkCmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,clayout,0,1,[cds],0,None)
+        params=[int(v) for v in push];params[2]=0
+        cdata=vk.ffi.new("uint32_t[4]",params)
+        vk.vkCmdPushConstants(cmd,clayout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,cdata)
+        vk.vkCmdDispatch(cmd,int(push[3]),1,1)
+        effects.append((X[2],"read",0,X[1]//4))
+        effects.append((H[2],"preserve",0,H[1]//4))
+        effects.append((Y[2],"replace",0,Y[1]//4))
+        if readback:
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT,vk.VK_ACCESS_TRANSFER_READ_BIT)
+            io,shape=self._output_io[0]
+            self._copy(cmd,Y[0][0],io[0],Y[1])
+            effects.append((Y[2],"read",0,Y[1]//4))
+            self._barrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
+                vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
+        vk.vkEndCommandBuffer(cmd)
+        self._record_prefix_effects(cmd,effects)
+        self._token_cmds[key]=cmd
+        return cmd
+
+    def run_token_range(self,tokens_u32,start,readback=False):
+        if not self.credit_stream or self.token_stream_max_windows<=0 or self._closed or self._poisoned or self._pending:
+            raise RuntimeError("token stream unavailable")
+        self.h.validate_owner()
+        self.h.resident_generation.validate(self._generation_receipt)
+        if type(start) is not int or start!=self.credit_cursor:
+            raise ValueError("noncontiguous token credit range")
+        if (not isinstance(tokens_u32,np.ndarray) or tokens_u32.dtype!=np.uint32 or
+            tokens_u32.ndim!=2 or tokens_u32.shape[1]!=3 or
+            not 1<=tokens_u32.shape[0]<=self.token_stream_max_windows or
+            start+tokens_u32.shape[0]>1_400_000_000):
+            raise ValueError("token stream batch extent")
+        n_win=int(tokens_u32.shape[0])
+        began=time.perf_counter();init_ms=0.
+        try:
+            if not self._credit_initialised:
+                init_ms=self._submit(self._credit_init_cmd,timeout_ns=self._fence_timeout_ns)
+                self._credit_initialised=True
+            arr=np.ascontiguousarray(tokens_u32)
+            _write_buffer(self.d,self._token_staging[1],arr)
+            cmd=self._build_token_cmd(n_win,readback)
+            submit_ms=self._submit(cmd,timeout_ns=self._fence_timeout_ns)
+            y=[_read_buffer(self.d,io[1],shape,np.dtype("uint32")) for io,shape in self._output_io] if readback else []
+        except BaseException:
+            if self._pending:self._quarantine.append(self)
+            self._poisoned=True
+            raise
+        self.credit_cursor+=n_win;self._credit_ranges+=1
+        return dict(outputs=y,histories=[],submit_to_fence_ms=submit_ms+init_ms,
+            wall_ms=(time.perf_counter()-began)*1000,
+            submissions=2 if self._credit_ranges==1 else 1,
+            fence_waits=2 if self._credit_ranges==1 else 1,
+            resident_ranges=self._credit_ranges,allocated_payload_bytes=self._bytes,
+            cumulative_device_owned=True,physical_retirement_certified=False)
 
     def run_range(self,packet,start):
         if not self.credit_stream or self._closed or self._poisoned or self._pending:

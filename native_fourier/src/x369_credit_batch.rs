@@ -42,6 +42,29 @@ impl BatchCredit{
         }
         Ok(Self{vocab,width,digits:d,windows:rows.len(),transitions,counts})
     }
+    pub fn from_pbin_range(vocab:u32,width:usize,rows:&[[u32;3]])->Result<Self,&'static str>{
+        let chart=ParallelChart::new(vocab,width)?;
+        let d=chart.lexical_width;
+        if rows.is_empty()||rows.len()>1_000_000||d>11||2*d>width{
+            return Err("batch credit shape");
+        }
+        let mut counts=vec![0u32;d*BINS];let mut transitions=0;
+        for &[t0,t1,t2] in rows{
+            let has_two=t2!=u32::MAX;
+            if t0>=vocab||t1>=vocab||(has_two&&t2>=vocab){
+                return Err("batch requires one or two lexical transitions");
+            }
+            transitions+=if has_two{2}else{1};
+            let mut x=t0;let mut y=t1;let mut z=if has_two{t2}else{0};
+            for i in 0..d{
+                let a=(x%3) as usize;let b=(y%3) as usize;let c=(z%3) as usize;
+                counts[i*BINS+3*a+b]+=1;
+                if has_two{counts[i*BINS+9+9*a+3*b+c]+=1;}
+                x/=3;y/=3;z/=3;
+            }
+        }
+        Ok(Self{vocab,width,digits:d,windows:rows.len(),transitions,counts})
+    }
     /// Restore the exact sufficient histogram of the admitted reset-two
     /// source. This is not source authentication: the caller must bind the
     /// checkpoint digest and independently replay the original train prefix.
@@ -49,7 +72,7 @@ impl BatchCredit{
         ->Result<Self,&'static str>{
         let chart=ParallelChart::new(vocab,width)?;
         let digits=chart.lexical_width;
-        if windows==0||windows>1_000_000||transitions<windows||transitions>2*windows||
+        if windows==0||windows>1_400_000_000||transitions<windows||transitions>2*windows||
             digits>11||2*digits>width||counts.len()!=digits*BINS||
             counts.iter().any(|&x|x as usize>windows){
             return Err("compact credit histogram extent");
