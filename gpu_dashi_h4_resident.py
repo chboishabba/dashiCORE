@@ -550,7 +550,9 @@ class ResidentTask(ResidentFourier):
     """Formalism-aligned TaskArchitecture GPU owner (width=384 decoupled from vocab)."""
 
     def __init__(self, handles, *, win_len=64, max_batch_windows=4096, max_models=256,
-                 max_gen_tokens=4096, workspace_limit=128 << 20, fence_timeout_ns=90_000_000_000):
+                 max_gen_tokens=4096, eval_shader="x369_ternary_task_eval",
+                 workspace_limit=128 << 20, fence_timeout_ns=90_000_000_000):
+        self.eval_shader = str(eval_shader)
         self.win_len = int(win_len)
         self.max_batch_windows = int(max_batch_windows)
         self.max_models = int(max_models)
@@ -601,7 +603,7 @@ class ResidentTask(ResidentFourier):
         self.fence = self._own(vk.vkCreateFence(d, vk.VkFenceCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO), None), vk.vkDestroyFence)
 
-        ecode, _ = build("x369_ternary_task_eval", "u32")
+        ecode, _ = build(self.eval_shader, "u32")
         scode, _ = build("x369_ternary_h4_select", "u32")
         gcode, _ = build("x369_ternary_task_gen", "u32")
 

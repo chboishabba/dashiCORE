@@ -1,0 +1,130 @@
+#version 450
+// GPU-owned coefficient acquisition for structured_task (WIDTH = 384 = 16*3*8).
+// Preserves exact punctured-nine trialectic gather(1/2), antipodal (i^1) T,
+// signed multi-expert routing, whole-word loss, and persistent cumulative bank.
+// One workgroup per candidate member m in 0..num_models.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
+layout(std430, binding = 1) readonly buffer Models { uint model_words[]; };
+layout(std430, binding = 2) buffer Cumulative { uint cum[]; };
+layout(push_constant) uniform Params { uint windows; uint win_len; uint num_models; uint pad0; } p;
+
+const uint STRIDE = 64u;
+const uint WIDTH = 384u;
+
+shared uint s_wloss[64];
+shared uint s_tloss[64];
+shared uint s_exact[64];
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (m >= p.num_models) return;
+
+    uint mb = m * STRIDE;
+    uint lex_w = model_words[mb + 1u];
+    uint experts = model_words[mb + 3u];
+    uint rsite0 = model_words[mb + 4u];
+    uint rsite1 = model_words[mb + 5u];
+    int rc0 = int(model_words[mb + 46u]);
+    int rc1 = int(model_words[mb + 47u]);
+    uint rsites[16];
+    for (uint d = 0u; d < lex_w; d++) {
+        rsites[d] = model_words[mb + 48u + d];
+    }
+
+    uint wloss = 0u;
+    uint tloss = 0u;
+    uint exact = 0u;
+
+    for (uint w = lid; w < p.windows; w += 64u) {
+        uint base = w * p.win_len;
+        int h[WIDTH];
+        for (uint i = 0u; i < WIDTH; i++) h[i] = 0;
+
+        uint prev_tok = tokens[base];
+        for (uint step = 1u; step < p.win_len; step++) {
+            uint cur_tok = tokens[base + step];
+            int lex_x[16];
+            int lex_y[16];
+            uint tx = prev_tok;
+            uint ty = cur_tok;
+            for (uint d = 0u; d < lex_w; d++) {
+                lex_x[d] = int(tx % 3u) - 1;
+                lex_y[d] = int(ty % 3u) - 1;
+                tx /= 3u;
+                ty /= 3u;
+            }
+
+            // Signed router over (h[rsite0], x[rsite1])
+            int x_r1 = lex_x[rsite1 % lex_w];
+            uint e = ((x_r1 >= 0 ? 1u : 0u) << 1u) | (h[rsite0] >= 0 ? 1u : 0u);
+            e = e % experts;
+
+            uint eb = mb + 6u + e * 10u;
+            int f0 = int(model_words[eb + 0u]);
+            int f1 = int(model_words[eb + 1u]);
+            int f2 = int(model_words[eb + 2u]);
+            int f3 = int(model_words[eb + 3u]);
+            int f4 = int(model_words[eb + 4u]);
+            int f5 = int(model_words[eb + 5u]);
+            int t0 = int(model_words[eb + 6u]);
+            int t1 = int(model_words[eb + 7u]);
+
+            int y_vec[WIDTH];
+            for (uint i = 0u; i < WIDTH; i++) {
+                uint blk = (i / 24u) * 24u;
+                uint lane = i / 8u;
+                uint pt = i % 8u;
+                uint i_g1 = blk + 8u * ((lane + 1u) % 3u) + pt;
+                uint i_g2 = blk + 8u * ((lane + 2u) % 3u) + pt;
+                int x0 = lex_x[i % lex_w];
+                int x1 = lex_x[i_g1 % lex_w];
+                int x2 = lex_x[i_g2 % lex_w];
+                int hi = h[i];
+                y_vec[i] = bal(f0 * x0 + f1 * x1 + f2 * x2 + f3 * (x0 * hi) + f4 * (x1 * hi) + f5 * (x2 * hi));
+            }
+
+            int next_h[WIDTH];
+            for (uint i = 0u; i < WIDTH; i++) {
+                int h_anti = h[i ^ 1u];
+                next_h[i] = bal(t0 * h_anti + t1 * y_vec[i]);
+            }
+            for (uint i = 0u; i < WIDTH; i++) h[i] = next_h[i];
+
+            bool all_match = true;
+            for (uint d = 0u; d < lex_w; d++) {
+                int pred = bal(rc0 + rc1 * h[rsites[d]]);
+                if (pred != lex_y[d]) {
+                    all_match = false;
+                    tloss += 1u;
+                }
+            }
+            if (all_match) exact += 1u;
+            else wloss += 1u;
+            prev_tok = cur_tok;
+        }
+    }
+
+    s_wloss[lid] = wloss;
+    s_tloss[lid] = tloss;
+    s_exact[lid] = exact;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_wloss[lid] += s_wloss[lid + stride];
+            s_tloss[lid] += s_tloss[lid + stride];
+            s_exact[lid] += s_exact[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        atomicAdd(cum[m * 3u + 0u], s_wloss[0]);
+        atomicAdd(cum[m * 3u + 1u], s_tloss[0]);
+        atomicAdd(cum[m * 3u + 2u], s_exact[0]);
+    }
+}

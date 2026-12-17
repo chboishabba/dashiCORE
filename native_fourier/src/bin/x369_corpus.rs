@@ -1200,6 +1200,46 @@ fn run()->R<()>{
                 xs.len(),packet.len(),expected.len());
             Ok(())
         },
+        Some("structured-eval") if args.len()==4=>{
+            use dashi_native_fourier::x369_task_gpu::load_task_gpu_checkpoint;
+            let mut f=fs::File::open(&args[1])?;
+            let mut hdr_bytes=Vec::new();
+            let mut b=[0u8;1];
+            loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("structured eval header");}}
+            let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"structured eval header utf8")?;
+            let mut it=hdr_str.split_whitespace();
+            if it.next()!=Some("X369HISTORY1"){return fail("structured eval requires X369HISTORY1");}
+            let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+            let id=&args[2];if !identity(id){return fail("structured eval identity");}
+            let (model,_)=load_task_gpu_checkpoint(Path::new(&args[3]),id)?;
+            if model.vocab()!=vocab{return fail("structured eval vocab mismatch");}
+            let stride=4+2*win_len;
+            let mut row=vec![0u8;stride];
+            let mut wbuf=vec![0u32;win_len];
+            let(mut wloss,mut tloss,mut exact,mut toks)=(0u64,0u64,0u64,0u64);
+            for _ in 0..total_win{
+                f.read_exact(&mut row)?;
+                for i in 0..win_len{wbuf[i]=u16::from_le_bytes(row[4+2*i..6+2*i].try_into().unwrap()) as u32;}
+                let m=model.eval_structured_window(&wbuf);
+                wloss+=m.whole_token_loss;tloss+=m.trit_loss;exact+=m.exact_tokens;toks+=m.tokens;
+            }
+            println!("{{\"tokens\":{},\"exact_tokens\":{},\"whole_token_loss\":{},\"trit_loss\":{}}}",
+                toks,exact,wloss,tloss);
+            Ok(())
+        },
+        Some("structured-packed-fixture") if args.len()==5=>{
+            use dashi_native_fourier::x369_task_gpu::{load_task_gpu_checkpoint,lower_structured_packed};
+            let id=&args[1];if !identity(id){return fail("structured packed identity");}
+            let (model,_)=load_task_gpu_checkpoint(Path::new(&args[2]),id)?;
+            let steps:Vec<u32>=args[3].split(',').filter(|s|!s.is_empty()).map(|s|s.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            let (packet,expected)=lower_structured_packed(&model,&steps)?;
+            let out_dir=Path::new(&args[4]);
+            fs::create_dir_all(out_dir)?;
+            fs::write(out_dir.join("packet.bin"),&packet)?;
+            fs::write(out_dir.join("expected.bin"),&expected)?;
+            println!("{{\"steps\":{},\"packet_bytes\":{},\"expected_bytes\":{}}}",steps.len(),packet.len(),expected.len());
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}

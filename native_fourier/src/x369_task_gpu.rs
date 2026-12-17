@@ -173,6 +173,145 @@ impl TaskGpuModel {
         }
         out
     }
+
+    /// Exact Rust mirror of `x369_ternary_structured_acquire.comp` (384 = 16*3*8
+    /// punctured-nine trialectic gather(1/2), antipodal (i^1) T, whole-word loss).
+    pub fn eval_structured_window(&self, window: &[u32]) -> TaskGpuMetrics {
+        let mut m = TaskGpuMetrics::default();
+        if window.len() < 2 {
+            return m;
+        }
+        let width = self.width().min(TASK_MAX_WIDTH);
+        let lex_w = self.lexical_width();
+        let experts = self.experts();
+        let rsite0 = self.words[4] as usize;
+        let rsite1 = self.words[5] as usize;
+        let rc0 = self.words[46] as i32;
+        let rc1 = self.words[47] as i32;
+
+        let mut h = [0i32; TASK_MAX_WIDTH];
+        let mut prev_tok = window[0];
+        for &cur_tok in &window[1..] {
+            let mut lex_x = [0i32; 16];
+            let mut lex_y = [0i32; 16];
+            let (mut tx, mut ty) = (prev_tok, cur_tok);
+            for d in 0..lex_w {
+                lex_x[d] = (tx % 3) as i32 - 1;
+                lex_y[d] = (ty % 3) as i32 - 1;
+                tx /= 3;
+                ty /= 3;
+            }
+            let x_r1 = lex_x[rsite1 % lex_w];
+            let e = ((((x_r1 >= 0) as usize) << 1) | ((h[rsite0] >= 0) as usize)) % experts;
+            let eb = 6 + e * 10;
+            let f = [
+                self.words[eb] as i32, self.words[eb + 1] as i32, self.words[eb + 2] as i32,
+                self.words[eb + 3] as i32, self.words[eb + 4] as i32, self.words[eb + 5] as i32,
+            ];
+            let t0 = self.words[eb + 6] as i32;
+            let t1 = self.words[eb + 7] as i32;
+
+            let mut y_vec = [0i32; TASK_MAX_WIDTH];
+            for i in 0..width {
+                let blk = (i / 24) * 24;
+                let lane = i / 8;
+                let pt = i % 8;
+                let i_g1 = blk + 8 * ((lane + 1) % 3) + pt;
+                let i_g2 = blk + 8 * ((lane + 2) % 3) + pt;
+                let x0 = lex_x[i % lex_w];
+                let x1 = lex_x[i_g1 % lex_w];
+                let x2 = lex_x[i_g2 % lex_w];
+                let hi = h[i];
+                y_vec[i] = bal(f[0] * x0 + f[1] * x1 + f[2] * x2 + f[3] * (x0 * hi) + f[4] * (x1 * hi) + f[5] * (x2 * hi));
+            }
+            let mut next_h = [0i32; TASK_MAX_WIDTH];
+            for i in 0..width {
+                next_h[i] = bal(t0 * h[i ^ 1] + t1 * y_vec[i]);
+            }
+            h[..width].copy_from_slice(&next_h[..width]);
+
+            let mut all_match = true;
+            for d in 0..lex_w {
+                let site = self.words[48 + d] as usize;
+                let pred = bal(rc0 + rc1 * h[site]);
+                if pred != lex_y[d] {
+                    all_match = false;
+                    m.trit_loss += 1;
+                }
+            }
+            m.tokens += 1;
+            if all_match {
+                m.exact_tokens += 1;
+            } else {
+                m.whole_token_loss += 1;
+            }
+            prev_tok = cur_tok;
+        }
+        m
+    }
+}
+
+/// Lower a `TaskGpuModel`'s learned `structured_task` expert coefficients into
+/// the formal `structured_task` `TaskArchitecture` + `TaskModel` + `PackedTask`
+/// (`X369GEO1` dispatch packet & reference trace for `verify_admitted`).
+pub fn lower_structured_packed(model: &TaskGpuModel, steps: &[u32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use crate::x369::Field;
+    use crate::x369_junction_learning::{Score, Work};
+    use crate::x369_task::{Binding, TokenCodebook};
+    use crate::x369_task::geometry::{structured_task, PackedTask};
+
+    let width = model.width();
+    let lex_w = model.lexical_width();
+    let vocab = model.vocab();
+    let experts = model.experts();
+
+    let encode_lex = |id: u32| -> Vec<i8> {
+        let mut k = id;
+        (0..lex_w).map(|_| { let t = (k % 3) as i8 - 1; k /= 3; t }).collect()
+    };
+    let in_entries: Vec<(u32, Field)> = (0..vocab)
+        .map(|id| {
+            let lx = encode_lex(id);
+            let trits: Vec<i8> = (0..width).map(|i| lx[i % lex_w]).collect();
+            Field::from_trits(&trits).map(|f| (id, f))
+        })
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let out_entries: Vec<(u32, Field)> = (0..vocab)
+        .map(|id| Field::from_trits(&encode_lex(id)).map(|f| (id, f)))
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+
+    let input_cb = TokenCodebook::new(in_entries).map_err(|e| e.to_string())?;
+    let output_cb = TokenCodebook::new(out_entries).map_err(|e| e.to_string())?;
+
+    let route = vec![(0..experts).map(|e| if e == 0 { Binding::Constant(1) } else { Binding::Constant(0) }).collect()];
+    let readout = vec![(0..lex_w)
+        .map(|d| Binding::History { expert: 0, site: model.words[48 + d] as usize })
+        .collect()];
+
+    let arch = structured_task(input_cb, output_cb, route, readout).map_err(|e| e.to_string())?;
+    let mut coeffs: Vec<Vec<i8>> = Vec::with_capacity(2 * width * experts + experts + lex_w);
+    for e in 0..experts {
+        let eb = 6 + e * 10;
+        let f = (0..6).map(|j| (model.words[eb + j] as i32).clamp(-1, 1) as i8).collect::<Vec<_>>();
+        for _ in 0..width { coeffs.push(f.clone()); }
+        let t = vec![(model.words[eb + 6] as i32).clamp(-1, 1) as i8, (model.words[eb + 7] as i32).clamp(-1, 1) as i8];
+        for _ in 0..width { coeffs.push(t.clone()); }
+    }
+    for e in 0..experts {
+        coeffs.push(vec![if e == 0 { 1 } else { 0 }]);
+    }
+    let rc1 = (model.words[47] as i32).clamp(-1, 1) as i8;
+    for _ in 0..lex_w {
+        coeffs.push(vec![rc1]);
+    }
+
+    let tm = arch.lower_member(&coeffs, Score { loss: 0, count: None }, Work { cells: 0, operations: 0, peak_scope: 0 }).map_err(|e| e.to_string())?;
+    let packed = PackedTask::compile(&tm).map_err(|e| e.to_string())?;
+    let h = arch.reset_history().map_err(|e| e.to_string())?;
+    let xs: Vec<Field> = steps.iter().map(|&tok| arch.input_codes.encode(tok)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let req = packed.encode_dispatch(&h, &xs).map_err(|e| e.to_string())?;
+    let ref_bytes = packed.reference(&tm, &h, &xs).map_err(|e| e.to_string())?;
+    Ok((req, ref_bytes))
 }
 
 pub fn save_task_gpu_checkpoint(
