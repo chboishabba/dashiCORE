@@ -208,10 +208,11 @@ class ResidentX369(ResidentFourier):
             sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,descriptorPool=hpool,descriptorSetCount=1,pSetLayouts=[hsl]))[0]
         hmod=self._own(vk.vkCreateShaderModule(d,vk.VkShaderModuleCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,codeSize=len(hcode),pCode=hcode),None),vk.vkDestroyShaderModule)
+        hent=vk.ffi.new("char[]",b"main")
         hpipe=self._own(vk.vkCreateComputePipelines(d,vk.VK_NULL_HANDLE,1,[vk.VkComputePipelineCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             stage=vk.VkPipelineShaderStageCreateInfo(sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=hmod,pName=vk.ffi.new("char[]",b"main")),
+                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT,module=hmod,pName=hent),
             layout=hlayout)],None)[0],vk.vkDestroyPipeline)
         tbytes=max_w*12
         if tbytes>props.maxStorageBufferRange:raise ValueError("token stream exceeds maxStorageBufferRange")
