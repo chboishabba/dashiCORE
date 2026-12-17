@@ -1,8 +1,11 @@
 //! Native task interface over the original packed Program and F/T owners.
 //! No float/int magnitude-valued learned scores or logits. Host indices
 //! and token IDs are addresses, not learned scalar activations.
-//! CPU evaluation only; GPU resident dynamic route/readout still unpaid.
+//! Packed trace lowering is available through geometry::PackedTask.
 //! Original Leech-LILA: Anatolii Kornienko; DASHI extension.
+#[path = "x369_task_geometry.rs"]
+pub mod geometry;
+
 use crate::x369::{Decision,Field,Port,Program,execute_selected};
 use std::collections::BTreeMap;
 
@@ -363,7 +366,7 @@ impl TaskArchitecture{
         if demands.len()!=episodes.len()||token_penalty==Some(0){
             return Err("future supervision inventory");
         }
-        self.unroll_fields_future_inner(episodes,token_penalty,true,Some(demands))
+        self.unroll_fields_future_inner(episodes,token_penalty,true,Some(demands),false)
     }
     /// One atomic credit update on the original bank. Independently replay
     /// the lowered actual programs and compare ALL new loss to the retained
@@ -384,10 +387,10 @@ impl TaskArchitecture{
         }).map(|v|v.map(|(s,(m,actual))|(s,m,actual)))
     }
     fn unroll_fields_inner(&self,episodes:&[FieldEpisode],penalty:Option<u64>,demand:bool)->Result<TaskAcquisition,&'static str>{
-        self.unroll_fields_future_inner(episodes,penalty,demand,None)
+        self.unroll_fields_future_inner(episodes,penalty,demand,None,false)
     }
     fn unroll_fields_future_inner(&self,episodes:&[FieldEpisode],penalty:Option<u64>,demand:bool,
-        future:Option<&[Vec<FutureInputDemand>]>)->Result<TaskAcquisition,&'static str>{
+        future:Option<&[Vec<FutureInputDemand>]>,whole:bool)->Result<TaskAcquisition,&'static str>{
         let w=self.network.width;let n=self.network.experts.len();let o=self.output_codes.width;
         if episodes.is_empty()||episodes.len()>4096{return Err("task acquisition scope");}
         let mut j=self.credit_shape()?;
@@ -399,6 +402,10 @@ impl TaskArchitecture{
         // a OR (r != 0) on Boolean a; no privileged numerical score.
         let any=fixed(&mut j,2,vec![vec![0],vec![1,1],vec![0,1,1]],&[1,1,-1]);
         let support=fixed(&mut j,1,vec![vec![0,0]],&[1]);
+        // Over F3, 1-(a-b)^2 is equality. Conjoin before attaching ONE
+        // penalty to the complete word. The fixed gates carry no free weights.
+        let equal = whole.then(|| fixed(&mut j,2,
+            vec![vec![],vec![0,0],vec![0,1],vec![1,1]], &[1,-1,-1,-1]));
         for (ep_index,ep) in episodes.iter().enumerate(){
             let demands=match future{Some(f)=>f.get(ep_index).ok_or("future episode inventory")?.as_slice(),None=>&[]};
             validate_future(ep,demands,w,n)?;
@@ -427,8 +434,18 @@ impl TaskArchitecture{
                 let feats=sym_features(&self.readout_features,&x,&next,Some(&outputs),&r,&mut j,support)?;
                 let out=apply_basis(&mut j,readout_start,&self.readout,&feats,o)?;
                 let target=self.output_codes.encode(*target)?.trits();
+                if let Some(eq) = equal {
+                    let mut hit = Atom::Const(1);
+                    for (a,y) in out.into_iter().zip(target) {
+                        let digit = application(&mut j,eq,vec![a,Atom::Const(y)])?;
+                        hit = application(&mut j,mul,vec![hit,digit])?;
+                    }
+                    label(&mut j,hit,1)?;
+                    j.labels.last_mut().unwrap().penalty=penalty;
+                } else {
                 for (a,y) in out.into_iter().zip(target){
                     label(&mut j,a,y)?;j.labels.last_mut().unwrap().penalty=penalty;
+                }
                 }
                 // Add the future consumer to the same causal producer graph.
                 // Backward cone acquisition below now includes its original

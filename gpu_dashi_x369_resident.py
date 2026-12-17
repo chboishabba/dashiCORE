@@ -78,6 +78,7 @@ class ResidentX369(ResidentFourier):
     def _build_x369(self,code,bank,h,steps):
         d=self.d
         dev_props=vk.vkGetPhysicalDeviceProperties(self.h.physical_device)
+        self._dev_props=dev_props  # cffi limits is a borrowed view
         props=dev_props.limits
         self._max_allocations=min(512,int(props.maxMemoryAllocationCount))
         if (props.maxPerStageDescriptorStorageBuffers<8 or props.maxDescriptorSetStorageBuffers<8 or
