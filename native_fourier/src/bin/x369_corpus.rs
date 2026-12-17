@@ -1170,6 +1170,36 @@ fn run()->R<()>{
             println!("{{\"gen_tokens\":{},\"unique_tokens\":{},\"gen_parity\":true}}",gpu_out.len(),uniq.len());
             Ok(())
         },
+        Some("geometry-trace-fixture") if args.len()==2=>{
+            use dashi_native_fourier::x369::{Chart,Field,Gate,Program,Port};
+            use dashi_native_fourier::x369_task::{Binding,TaskModel,TokenCodebook};
+            use dashi_native_fourier::x369_task::geometry::PackedTask;
+            let id=|width,arity,i|Program{width,arity,chart:Chart::BalancedResidue,gates:vec![Gate::Input(i)],output:0};
+            let port=||Port{output:id(384,2,0),history:id(384,3,2)};
+            let cb=||TokenCodebook::new(vec![(0,Field::constant(384,1).unwrap())]).unwrap();
+            let m=TaskModel{ports:vec![port(),port(),port(),port()],
+                router:id(4,1,0),route_features:vec![(0..4).map(Binding::Input).collect()],
+                readout:id(384,1,0),readout_features:vec![(0..384).map(|site|Binding::History{expert:1,site}).collect()],
+                input_codes:cb(),output_codes:cb()};
+            let p=PackedTask::compile(&m)?;
+            let h=vec![Field::constant(384,1).unwrap();4];
+            let mut xs=Vec::new();
+            for mask in 1..17 {
+                let mut k=mask;
+                let mut row=vec![0;384];
+                for j in 0..4{row[j]=(k%3) as i8-1;k/=3;}
+                xs.push(Field::from_trits(&row)?);
+            }
+            let packet=p.encode_dispatch(&h,&xs)?;
+            let expected=p.reference(&m,&h,&xs)?;
+            let out_dir=Path::new(&args[1]);
+            fs::create_dir_all(out_dir)?;
+            fs::write(out_dir.join("packet.bin"),&packet)?;
+            fs::write(out_dir.join("expected.bin"),&expected)?;
+            println!("{{\"width\":384,\"experts\":4,\"steps\":{},\"packet_bytes\":{},\"expected_bytes\":{}}}",
+                xs.len(),packet.len(),expected.len());
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}
