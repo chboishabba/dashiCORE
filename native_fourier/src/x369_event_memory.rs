@@ -216,8 +216,9 @@ impl EventCredit{
 // affected old fibres plus additive marginals. No new model semantics,
 // no discarded history and no increase to existing arithmetic limits.
 // The outer admission owner binds the immutable file digest.
-use std::io::{Read,Write,BufReader,BufWriter};
-use std::path::Path;
+use std::io::{Read,Write,BufReader,BufWriter,Seek,SeekFrom};
+use std::path::{Path,PathBuf};
+use std::collections::HashSet;
 
 const CREDIT_STRIDE:usize=4*(H+BANKS+3);
 // A disk archive quota, not an allocation budget. Each original row
@@ -289,7 +290,159 @@ fn credit_row(mut out:impl Write,row:EventObs,count:u32)->Result<(),&'static str
 }
 fn open_credit(path:&Path,id:&str)->Result<CreditReader<BufReader<std::fs::File>>,&'static str>{
     let file=std::fs::File::open(path).map_err(|_|"open retained credit")?;
-    CreditReader::open(BufReader::new(file),id)
+    CreditReader::open(BufReader::with_capacity(4<<20,file),id)
+}
+fn cidx_path(path:&Path)->PathBuf{
+    PathBuf::from(format!("{}.cidx",path.display()))
+}
+fn write_marginal_bin(w:&mut impl Write,m:&HistoryMarginal)->std::io::Result<()>{
+    w.write_all(&(m.mass as u64).to_le_bytes())?;
+    w.write_all(&(m.global.len() as u32).to_le_bytes())?;
+    for (&k,&v) in &m.global{w.write_all(&k.to_le_bytes())?;w.write_all(&v.to_le_bytes())?;}
+    w.write_all(&(m.one.len() as u32).to_le_bytes())?;
+    for (&k,c) in &m.one{
+        w.write_all(&k.to_le_bytes())?;
+        w.write_all(&(c.len() as u32).to_le_bytes())?;
+        for (&y,&v) in c{w.write_all(&y.to_le_bytes())?;w.write_all(&v.to_le_bytes())?;}
+    }
+    w.write_all(&(m.groups.len() as u32).to_le_bytes())?;
+    for &g in &m.groups{w.write_all(&g.to_le_bytes())?;}
+    Ok(())
+}
+fn cidx_u32(r:&mut impl Read)->Option<u32>{let mut b=[0u8;4];r.read_exact(&mut b).ok()?;Some(u32::from_le_bytes(b))}
+fn cidx_u64(r:&mut impl Read)->Option<u64>{let mut b=[0u8;8];r.read_exact(&mut b).ok()?;Some(u64::from_le_bytes(b))}
+fn read_marginal_bin(r:&mut impl Read)->Result<HistoryMarginal,&'static str>{
+    let mass=cidx_u64(r).ok_or("cidx eof")? as usize;
+    let gn=cidx_u32(r).ok_or("cidx eof")? as usize;
+    let mut global=BTreeMap::new();
+    for _ in 0..gn{global.insert(cidx_u32(r).ok_or("cidx eof")?,cidx_u64(r).ok_or("cidx eof")?);}
+    let on=cidx_u32(r).ok_or("cidx eof")? as usize;
+    let mut one=BTreeMap::new();
+    for _ in 0..on{
+        let k=cidx_u32(r).ok_or("cidx eof")?;let cn=cidx_u32(r).ok_or("cidx eof")? as usize;let mut c=BTreeMap::new();
+        for _ in 0..cn{c.insert(cidx_u32(r).ok_or("cidx eof")?,cidx_u64(r).ok_or("cidx eof")?);}
+        one.insert(k,c);
+    }
+    let grn=cidx_u32(r).ok_or("cidx eof")? as usize;
+    let mut groups=BTreeSet::new();
+    for _ in 0..grn{groups.insert(cidx_u32(r).ok_or("cidx eof")?);}
+    Ok(HistoryMarginal{mass,global,one,groups})
+}
+fn write_cidx(path:&Path,id:&str,vocab:u32,distinct:usize,mass:usize,stats:&[HistoryMarginal;3],groups:&BTreeSet<u32>,fibres:&[(u32,u32,u64,u32)]){
+    let tmp=PathBuf::from(format!("{}.cidx.tmp",path.display()));
+    let Ok(f)=std::fs::File::create(&tmp) else {return;};
+    let mut w=BufWriter::with_capacity(1<<20,f);
+    let ok=(||->std::io::Result<()>{
+        w.write_all(b"X369CIDX1")?;
+        let idb=id.as_bytes();
+        w.write_all(&(idb.len() as u32).to_le_bytes())?;w.write_all(idb)?;
+        w.write_all(&vocab.to_le_bytes())?;
+        w.write_all(&(distinct as u64).to_le_bytes())?;
+        w.write_all(&(mass as u64).to_le_bytes())?;
+        for s in stats{write_marginal_bin(&mut w,s)?;}
+        w.write_all(&(groups.len() as u32).to_le_bytes())?;
+        for &g in groups{w.write_all(&g.to_le_bytes())?;}
+        w.write_all(&(fibres.len() as u32).to_le_bytes())?;
+        for &(p,x,off,cnt) in fibres{
+            w.write_all(&p.to_le_bytes())?;w.write_all(&x.to_le_bytes())?;
+            w.write_all(&off.to_le_bytes())?;w.write_all(&cnt.to_le_bytes())?;
+        }
+        w.flush()?;Ok(())
+    })();
+    if ok.is_ok(){let _=std::fs::rename(&tmp,cidx_path(path));}else{let _=std::fs::remove_file(&tmp);}
+}
+fn decode_credit_row(raw:&[u8],vocab:u32)->Result<(EventObs,u32),&'static str>{
+    let mut x=raw.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap()));
+    let mut state=EventState::empty();
+    for k in &mut state.h.0{*k=x.next().unwrap();}
+    for k in &mut state.bank{*k=x.next().unwrap();}
+    let y=x.next().unwrap();let g=x.next().unwrap();let count=x.next().unwrap();
+    let depth=state.h.0.iter().take_while(|&&v|v!=MISSING).count();
+    let row=EventObs{state,y,g,n:1};
+    if depth==0||state.h.0[..depth].iter().any(|&v|v>=vocab)||
+        state.h.0[depth..].iter().any(|&v|v!=MISSING)||
+        state.bank.iter().enumerate().any(|(i,&v)|v!=MISSING&&(v>=vocab||v%3!=i as u32))||
+        (depth<H&&state.bank.iter().any(|&v|v!=MISSING))||y>=vocab||count==0||count>2_000_000{
+        return Err("stream credit row/order");
+    }
+    Ok((row,count))
+}
+fn try_scan_local_cidx(path:&Path,id:&str,delta:&EventCredit,prior:&EventModel)->Option<Result<StreamLocal,&'static str>>{
+    let idx_file=std::fs::File::open(cidx_path(path)).ok()?;
+    let mut ir=BufReader::with_capacity(1<<20,idx_file);
+    let mut magic=[0u8;9];ir.read_exact(&mut magic).ok()?;
+    if &magic!=b"X369CIDX1"{return None;}
+    let id_len=cidx_u32(&mut ir)? as usize;if id_len>160{return None;}
+    let mut idb=vec![0u8;id_len];ir.read_exact(&mut idb).ok()?;
+    if std::str::from_utf8(&idb).ok()?!=id{return None;}
+    let vocab=cidx_u32(&mut ir)?;let distinct=cidx_u64(&mut ir)? as usize;let mass=cidx_u64(&mut ir)? as usize;
+    let reader=match open_credit(path,id){Ok(r)=>r,Err(e)=>return Some(Err(e))};
+    if reader.vocab!=vocab||reader.distinct!=distinct||reader.mass!=mass{return None;}
+    drop(reader);
+    if vocab!=delta.vocab||prior.model.pack.len()!=vocab as usize||
+        prior.fusion.is_none()||prior.confirmed.is_none()||prior.event_shadow.is_none()||prior.fusion_shadow.is_none(){
+        return Some(Err("stream local prior model/vocabulary"));
+    }
+    let total_mass=match mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS){Some(v)=>v,None=>return Some(Err("stream credit cumulative extent"))};
+    let mut stats=[read_marginal_bin(&mut ir).ok()?,read_marginal_bin(&mut ir).ok()?,read_marginal_bin(&mut ir).ok()?];
+    let gn=cidx_u32(&mut ir)? as usize;
+    let mut groups=BTreeSet::new();
+    for _ in 0..gn{groups.insert(cidx_u32(&mut ir)?);}
+    let fn_len=cidx_u32(&mut ir)? as usize;
+    let mut fibres=Vec::with_capacity(fn_len);
+    for _ in 0..fn_len{fibres.push((cidx_u32(&mut ir)?,cidx_u32(&mut ir)?,cidx_u64(&mut ir)?,cidx_u32(&mut ir)?));}
+    if fibres.len()!=prior.model.two.len(){return Some(Err("stream credit incomplete prior fibres"));}
+    if delta.groups.iter().any(|g|groups.contains(g)){return Some(Err("stream credit repeated group"));}
+    let retained=prior.retained_cells();
+    let delta_cells=delta.counts.len().saturating_mul(12).saturating_add(delta.marginals.iter().map(|s|s.cells()).sum::<usize>());
+    let base_cells=retained.saturating_mul(2).saturating_add(delta_cells);
+    if base_cells>STREAM_MASS{return Some(Err("stream retained/delta working set"));}
+    let mut file=match std::fs::File::open(path){Ok(f)=>f,Err(_)=>return Some(Err("open retained credit"))};
+    let mut old=Vec::new();let mut new=Vec::new();
+    let mut buf=Vec::new();
+    for &key in &delta.fibres{
+        if let Ok(pos)=fibres.binary_search_by_key(&key,|&(p,x,_,_)|(p,x)){
+            let (_,_,off,cnt)=fibres[pos];
+            let bytes=(cnt as usize)*CREDIT_STRIDE;
+            buf.resize(bytes,0);
+            if file.seek(SeekFrom::Start(off)).is_err()||file.read_exact(&mut buf).is_err(){
+                return Some(Err("stream credit row bytes"));
+            }
+            old.reserve(cnt as usize);new.reserve(cnt as usize);
+            for ch in buf.chunks_exact(CREDIT_STRIDE){
+                let (r,n)=match decode_credit_row(ch,vocab){Ok(v)=>v,Err(e)=>return Some(Err(e))};
+                let row=EventObs{n:n as u64,..r};
+                old.push(row);new.push(row);
+            }
+        }
+        let (lo,hi)=fibre_bounds(key);
+        for (&r,&n) in delta.counts.range(lo..=hi){new.push(EventObs{n:n as u64,..r});}
+    }
+    for (a,z) in stats.iter_mut().zip(&delta.marginals){a.merge(z);}
+    if stats[0].mass!=total_mass{return Some(Err("stream marginal mass"));}
+    let mut asset_counts=[0usize;3];
+    for &g in groups.iter().chain(delta.groups.iter()){asset_counts[role(g)]+=1;}
+    let mass_of=|rows:&[EventObs]|rows.iter().map(|r|r.n).sum::<u64>();
+    let old_mass=mass_of(&old);let new_mass=mass_of(&new);
+    if old_mass>STREAM_MASS as u64||new_mass>STREAM_MASS as u64{return Some(Err("stream active affected mass"));}
+    let marginal=stats.iter().map(|s|s.cells()).sum::<usize>();
+    let active_cells=retained.saturating_mul(2).saturating_add(marginal).saturating_add(delta_cells)
+        .saturating_add(fibres.len()+groups.len()).saturating_add((old.len()+new.len()).saturating_mul(12));
+    let active_work=(old.len() as u64).saturating_mul(64)
+        .saturating_add((delta.counts.len() as u64).saturating_mul(4096))
+        .saturating_add((delta.mass as u64).saturating_mul(64))
+        .saturating_add((retained as u64).saturating_mul(32))
+        .saturating_add((distinct as u64+delta.counts.len() as u64).saturating_mul(32));
+    if active_cells>STREAM_MASS||active_work>STREAM_AUDIT_WORK{return Some(Err("stream active receiver budget"));}
+    let audit=StreamCreditAudit{retained_mass:mass,retained_distinct:distinct,delta_mass:delta.mass,
+        affected_old_distinct:old.len(),affected_new_distinct:new.len(),
+        unaffected_fibres:fibres.len().saturating_sub(delta.fibres.len()),affected_fibres:delta.fibres.len(),
+        active_cells,active_work:active_work as usize,cumulative_mass:total_mass};
+    Some(Ok(StreamLocal{stats,asset_counts,old,new,audit}))
+}
+fn scan_local_path(path:&Path,id:&str,delta:&EventCredit,prior:&EventModel,b:Budget)->Result<StreamLocal,&'static str>{
+    if let Some(res)=try_scan_local_cidx(path,id,delta,prior){return res;}
+    scan_local(open_credit(path,id)?,delta,prior,b)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct StreamCreditAudit{
@@ -311,39 +464,46 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS).ok_or("stream credit cumulative extent")?;
     // Separate immutable archive mass from the active relation budget.
     // Per-source and per-fibre physical limits have not been enlarged.
-    let mut scan_cells=0usize;
     let retained=prior.retained_cells();
     let delta_cells=delta.counts.len().saturating_mul(12).saturating_add(delta.marginals.iter().map(|s|s.cells()).sum::<usize>());
     let base_cells=retained.saturating_mul(2).saturating_add(delta_cells);
     if base_cells>STREAM_MASS{return Err("stream retained/delta working set");}
     let mut stats=std::array::from_fn(|_|HistoryMarginal::default());
-    let mut fibres=BTreeSet::new();let mut groups=BTreeSet::new();
+    let mut fibres=HashSet::new();let mut groups=HashSet::new();
     let mut touched=BTreeMap::<Key,Vec<EventObs>>::new();
     let mut active=0usize;
+    let mut last_key:Option<(Key,bool)>=None;
+    let mut last_g:Option<u32>=None;
     while let Some((r,n))=reader.next()?{
-        if delta.groups.contains(&r.g){return Err("stream credit repeated group");}
-        let key=r.state.h.key();
-        if !prior.model.two.contains_key(&key){return Err("stream credit prior fibre domain");}
-        let obs=Obs{h:r.state.h,y:r.y,g:r.g,n:n as u64};
-        let growth=(!fibres.contains(&key)) as usize+(!groups.contains(&r.g)) as usize+
-            stats[0].added_cells(obs)+(if role(r.g)==2{stats[1].added_cells(obs)}else{0})+
-            (if !gate_held(r.g){stats[2].added_cells(obs)}else{0});
-        scan_cells=scan_cells.checked_add(growth).ok_or("stream marginal working set")?;
-        if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24))>STREAM_MASS{
-            return Err("stream marginal working set");
+        if last_g!=Some(r.g){
+            if delta.groups.contains(&r.g){return Err("stream credit repeated group");}
+            groups.insert(r.g);last_g=Some(r.g);
         }
-        fibres.insert(key);groups.insert(r.g);
+        let key=r.state.h.key();
+        let in_delta=if let Some((_,ind))=last_key.filter(|&(lk,_)|lk==key){
+            ind
+        }else{
+            if !prior.model.two.contains_key(&key){return Err("stream credit prior fibre domain");}
+            fibres.insert(key);
+            let ind=delta.fibres.contains(&key);
+            last_key=Some((key,ind));
+            ind
+        };
         let row=EventObs{n:n as u64,..r};
         marginal_add(&mut stats,row);
-        if delta.fibres.contains(&key){
+        if in_delta{
             active=active.checked_add(1).ok_or("stream active rows overflow")?;
-            if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24)).saturating_add(delta.counts.len().saturating_mul(12))>STREAM_MASS{
+            if base_cells.saturating_add(active.saturating_mul(24)).saturating_add(delta.counts.len().saturating_mul(12))>STREAM_MASS{
                 return Err("stream affected rows budget");
             }
             touched.entry(key).or_default().push(row);
         }
     }
     if fibres.len()!=prior.model.two.len(){return Err("stream credit incomplete prior fibres");}
+    let scan_cells=fibres.len()+groups.len()+stats.iter().map(|s|s.cells()).sum::<usize>();
+    if base_cells.saturating_add(scan_cells).saturating_add(active.saturating_mul(24))>STREAM_MASS{
+        return Err("stream marginal working set");
+    }
     let mut old=Vec::with_capacity(active);let mut new=Vec::with_capacity(active+delta.counts.len());
     for &key in &delta.fibres{
         if let Some(rows)=touched.remove(&key){old.extend_from_slice(&rows);new.extend(rows);}
@@ -372,7 +532,7 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     if active_cells>STREAM_MASS||active_work>STREAM_AUDIT_WORK{return Err("stream active receiver budget");}
     let audit=StreamCreditAudit{retained_mass:reader.mass,retained_distinct:reader.distinct,delta_mass:delta.mass,
         affected_old_distinct:old.len(),affected_new_distinct:new.len(),
-        unaffected_fibres:fibres.difference(&delta.fibres).count(),affected_fibres:delta.fibres.len(),
+        unaffected_fibres:fibres.iter().filter(|k|!delta.fibres.contains(k)).count(),affected_fibres:delta.fibres.len(),
         active_cells,active_work:active_work as usize,cumulative_mass:mass};
     Ok(StreamLocal{stats,asset_counts,old,new,audit})
 }
@@ -382,7 +542,11 @@ fn stream_local_model(local:&StreamLocal,delta:&EventCredit,prior:&EventModel,b:
     if out.retained_cells()>STREAM_MASS||out.work as u64>STREAM_AUDIT_WORK{return Err("stream retained receiver extent");}
     device.finish()?;Ok(out)
 }
-fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mut out:impl Write)->Result<(),&'static str>{
+struct MergeMeta{
+    vocab:u32,distinct:usize,mass:usize,
+    stats:[HistoryMarginal;3],groups:BTreeSet<u32>,fibres:Vec<(u32,u32,u64,u32)>,
+}
+fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mut out:impl Write)->Result<MergeMeta,&'static str>{
     if !snapshot_identity(id)||reader.vocab!=delta.vocab{return Err("stream merge identity");}
     let distinct=reader.distinct.checked_add(delta.counts.len()).ok_or("stream merge distinct")?;
     let mass=reader.mass.checked_add(delta.mass).filter(|&v|v<=STREAM_MASS).ok_or("stream merge mass")?;
@@ -391,6 +555,23 @@ fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mu
         return Err("stream merge output extent");
     }
     out.write_all(header.as_bytes()).map_err(|_|"stream credit output header")?;
+    let mut off=header.len() as u64;
+    let mut stats=std::array::from_fn(|_|HistoryMarginal::default());
+    let mut groups=BTreeSet::new();
+    let mut fibres:Vec<(u32,u32,u64,u32)>=Vec::new();
+    let mut record_row=|row:EventObs,count:u32,off:&mut u64|->Result<(),&'static str>{
+        credit_row(&mut out,row,count)?;
+        let k=row.state.h.key();
+        if let Some(last)=fibres.last_mut().filter(|l|l.0==k.0&&l.1==k.1){
+            last.3+=1;
+        }else{
+            fibres.push((k.0,k.1,*off,1));
+        }
+        *off+=CREDIT_STRIDE as u64;
+        groups.insert(row.g);
+        marginal_add(&mut stats,EventObs{n:count as u64,..row});
+        Ok(())
+    };
     let mut d=delta.counts.iter().peekable();
     let mut written=0usize;
     while let Some((r,n))=reader.next()?{
@@ -398,13 +579,14 @@ fn merge_credit<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,id:&str,mu
         while let Some((&key,&count))=d.peek().copied(){
             if key==r{return Err("stream merge duplicate row");}
             if key>r{break;}
-            credit_row(&mut out,key,count)?;d.next();written+=1;
+            record_row(key,count,&mut off)?;d.next();written+=1;
         }
-        credit_row(&mut out,r,n)?;written+=1;
+        record_row(r,n,&mut off)?;written+=1;
     }
-    for (&r,&n) in d{credit_row(&mut out,r,n)?;written+=1;}
+    for (&r,&n) in d{record_row(r,n,&mut off)?;written+=1;}
     if written!=distinct{return Err("stream merge row coverage");}
-    out.flush().map_err(|_|"stream merge flush")
+    out.flush().map_err(|_|"stream merge flush")?;
+    Ok(MergeMeta{vocab:reader.vocab,distinct,mass,stats,groups,fibres})
 }
 impl EventCredit{
     pub fn discovery_plan_streamed(old:&Path,id:&str,delta:Self,prior:&EventModel,b:Budget)
@@ -414,7 +596,7 @@ impl EventCredit{
     }
     pub fn discovery_plan_streamed_wire(old:&Path,id:&str,delta:Self,prior:&EventModel,b:Budget,binary:bool)
         ->Result<(Vec<u8>,StreamCreditAudit),&'static str>{
-        let local=scan_local(open_credit(old,id)?,&delta,prior,b)?;
+        let local=scan_local_path(old,id,&delta,prior,b)?;
         let mut device=DiscoveryCredit::record();
         stream_local_model(&local,&delta,prior,b,&mut device)?;
         Ok((device.wire(delta.vocab,binary)?,local.audit))
@@ -434,7 +616,7 @@ impl EventCredit{
     }
     pub fn preview_transcript(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,new:&Path,new_id:&str,binary:bool,seal:bool)
         ->Result<(Vec<u8>,EventModel,StreamCreditAudit,Option<Vec<u8>>),&'static str>{
-        let local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        let local=scan_local_path(old,old_id,&delta,prior,b)?;
         let mut device=if seal{DiscoveryCredit::record_sealed()}else{DiscoveryCredit::record()};
         let model=stream_local_model(&local,&delta,prior,b,&mut device)?;
         let packet=device.wire(delta.vocab,binary)?;
@@ -442,16 +624,17 @@ impl EventCredit{
         drop(device);
         let input=open_credit(old,old_id)?;
         let output=std::fs::OpenOptions::new().write(true).create_new(true).open(new).map_err(|_|"new preview credit")?;
-        let mut writer=BufWriter::new(output);
-        merge_credit(input,&delta,new_id,&mut writer)?;
+        let mut writer=BufWriter::with_capacity(4<<20,output);
+        let meta=merge_credit(input,&delta,new_id,&mut writer)?;
         writer.flush().map_err(|_|"preview credit flush")?;
         writer.get_ref().sync_all().map_err(|_|"preview credit sync")?;
+        write_cidx(new,new_id,meta.vocab,meta.distinct,meta.mass,&meta.stats,&meta.groups,&meta.fibres);
         Ok((packet,model,local.audit,transcript))
     }
     pub fn learn_device_streamed(old:&Path,old_id:&str,delta:Self,prior:&EventModel,b:Budget,raw:&[u8],new:&Path,new_id:&str)
         ->Result<(EventModel,StreamCreditAudit),&'static str>{
         if raw.is_empty()||raw.len()%12!=0||raw.len()/12>MAX_DISCOVERY_SCORE_ROWS+1{return Err("stream device table extent");}
-        let local=scan_local(open_credit(old,old_id)?,&delta,prior,b)?;
+        let local=scan_local_path(old,old_id,&delta,prior,b)?;
         let rows=raw.chunks_exact(12).map(|r|std::array::from_fn(|i|
             u32::from_le_bytes(r[4*i..4*i+4].try_into().unwrap()))).collect::<Vec<[u32;3]>>();
         let model=stream_local_model(&local,&delta,prior,b,&mut DiscoveryCredit::replay_program(&rows)?)?;
@@ -460,10 +643,11 @@ impl EventCredit{
         // never an accepted receipt and must not be reused.
         let input=open_credit(old,old_id)?;
         let output=std::fs::OpenOptions::new().write(true).create_new(true).open(new).map_err(|_|"new streamed credit")?;
-        let mut writer=BufWriter::new(output);
-        merge_credit(input,&delta,new_id,&mut writer)?;
+        let mut writer=BufWriter::with_capacity(4<<20,output);
+        let meta=merge_credit(input,&delta,new_id,&mut writer)?;
         writer.flush().map_err(|_|"stream credit flush")?;
         writer.get_ref().sync_all().map_err(|_|"stream credit sync")?;
+        write_cidx(new,new_id,meta.vocab,meta.distinct,meta.mass,&meta.stats,&meta.groups,&meta.fibres);
         Ok((model,local.audit))
     }
 }
