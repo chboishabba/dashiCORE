@@ -14,7 +14,7 @@ const H:usize=8;
 // policy, not a new per-dispatch arithmetic or allocation allowance.
 // d<=11 => three history work factors <=2352, event <=288,
 // fusion <=16; 4096 bounds the canonical cumulative audit per target.
-const STREAM_MASS:usize=64_000_000;
+const STREAM_MASS:usize=256_000_000;
 const STREAM_AUDIT_WORK:u64=STREAM_MASS as u64*4096;
 // Complete ordered score table cap; physical dispatch page cap remains 65,535.
 // Whole logical replay bound; each physical shard still has the former 262,140-row cap.

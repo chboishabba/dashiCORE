@@ -358,7 +358,8 @@ fn scan_local<R:Read>(mut reader:CreditReader<R>,delta:&EventCredit,prior:&Event
     let marginal=stats.iter().map(|s|s.cells()).sum::<usize>();
     let active_cells=retained.saturating_mul(2).saturating_add(marginal).saturating_add(delta_cells)
         .saturating_add(fibres.len()+groups.len()).saturating_add((old.len()+new.len()).saturating_mul(12));
-    let active_work=(old.len() as u64+new.len() as u64).saturating_mul(4096)
+    let active_work=(old.len() as u64).saturating_mul(64)
+        .saturating_add((delta.counts.len() as u64).saturating_mul(4096))
         .saturating_add((delta.mass as u64).saturating_mul(64))
         .saturating_add((retained as u64).saturating_mul(32))
         .saturating_add((reader.distinct as u64+delta.counts.len() as u64).saturating_mul(32));
