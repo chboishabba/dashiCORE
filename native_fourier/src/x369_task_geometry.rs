@@ -125,7 +125,25 @@ impl<'a> WordStream<'a> {
     pub fn append(&mut self,index:usize,ep:&FieldEpisode,demands:Vec<FutureInputDemand>,b:Budget)
         ->R<Option<(Solution,TaskModel,FutureMetrics)>>{
         if index!=self.cursor(){return Err("noncontiguous word stream");}
-        self.task.observe_whole_words(&mut self.bank,std::slice::from_ref(ep),&[demands],b)
+        self.task.observe_whole_words(&mut self.bank,std::slice::from_ref(ep),&[demands],b, |_| Ok(()))
+    }
+    /// Supervised transaction: register the two independent byte strings,
+    /// submit ONLY the first, and return both raw little-endian device traces.
+    /// The old bank survives a transport error, refusal or any changed bit.
+    pub fn append_verified<F>(&mut self,index:usize,ep:&FieldEpisode,
+        demands:Vec<FutureInputDemand>,b:Budget,submit:F)
+        ->R<Option<(Solution,TaskModel,FutureMetrics)>>
+    where F:FnOnce(&[u8],&[u8])->R<(Vec<u8>,Vec<u8>)> {
+        if index!=self.cursor(){return Err("noncontiguous word stream");}
+        self.task.observe_whole_words(&mut self.bank,std::slice::from_ref(ep),&[demands],b,|m|{
+            let packed=PackedTask::compile(m)?;
+            let xs=ep.steps.iter().map(|(x,_)|x.clone()).collect::<Vec<_>>();
+            let request=packed.encode_dispatch(&ep.initial,&xs)?;
+            let reference=packed.reference(m,&ep.initial,&xs)?;
+            let (outputs,histories)=submit(&request,&reference)?;
+            if outputs!=reference || histories!=reference{return Err("device trajectory differs");}
+            Ok(())
+        })
     }
     pub fn append_source<I,T>(&mut self,index:usize,frames:&[(SourceFrame<I,T>,u32)],
         mapping:&[Demand],initial:Vec<Field>,demands:Vec<FutureInputDemand>,b:Budget)
@@ -137,8 +155,8 @@ impl<'a> WordStream<'a> {
 
 impl TaskArchitecture {
     /// Separate objective. Use a fresh bank; never import per-trit credit.
-    fn observe_whole_words(&self,bank:&mut CreditBank,episodes:&[FieldEpisode],
-        demands:&[Vec<FutureInputDemand>],b:Budget)->R<Option<(Solution,TaskModel,FutureMetrics)>>{
+    fn observe_whole_words<F:FnOnce(&TaskModel)->R<()>>(&self,bank:&mut CreditBank,episodes:&[FieldEpisode],
+        demands:&[Vec<FutureInputDemand>],b:Budget,check:F)->R<Option<(Solution,TaskModel,FutureMetrics)>>{
         if demands.len()!=episodes.len(){return Err("whole word demand inventory");}
         let q=self.unroll_fields_future_inner(episodes,Some(1),true,Some(demands),true)?;
         bank.observe_consumers_checked(&q.junction,q.learned_blocks,b,|prior,next,s|{
@@ -151,6 +169,7 @@ impl TaskArchitecture {
                 next.score_member(&s.coefficients)?!=Some(s.optimum.loss){
                 return Err("whole word credit replay");
             }
+            check(&m)?;
             Ok((m,actual))
         }).map(|x|x.map(|(s,(m,a))|(s,m,a)))
     }
@@ -463,6 +482,15 @@ mod tests {
         for target in [0,4] {
             let ep=FieldEpisode{initial:a.reset_history().unwrap(),steps:vec![(a.input_codes.encode(0).unwrap(),target)]};
             let i=stream.cursor();
+            let before=stream.snapshot();
+            let bad=stream.append_verified(i,&ep,vec![],b,|packet,expected|{
+                assert!(packet.starts_with(b"X369GEO1"));
+                let mut changed=expected.to_vec();
+                changed[0]^=1;
+                Ok((expected.to_vec(),changed))
+            });
+            assert_eq!(bad.err(),Some("device trajectory differs"));
+            assert_eq!(stream.snapshot(),before);
             let (s,_,_)=stream.append(i,&ep,vec![],b).unwrap().unwrap();
             assert!(stream.append(i,&ep,vec![],b).is_err());
             assert_eq!(s.optimum.loss,if target==0 {0} else {1});
