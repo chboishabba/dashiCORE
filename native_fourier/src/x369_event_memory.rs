@@ -622,7 +622,7 @@ impl FibreAudit{
     }
     fn valid(self,root:Option<&Rule>,deep:Option<&DeepRule>)->bool{
         let v=self.0;
-        v.iter().all(|&x|x<=2_000_000)&&v[0]>=8&&v[3]>=8&&v[1]+v[2]<=v[0]&&v[4]<=1&&
+        v.iter().all(|&x|x<=STREAM_MASS as u64)&&v[0]>=8&&v[3]>=8&&v[1]+v[2]<=v[0]&&v[4]<=1&&
         v[5]<=3*v[4]&&v[6]<=v[5]&&v[7]+v[8]<=v[3]&&v[7]>=v[8]&&
         v[9]<=9*v[4]&&v[10]<=v[9]&&v[11]+v[12]<=v[3]&&v[11]>=v[12]&&
         v[6]==root.map_or(0,|r|r.leaves.iter().flatten().count()) as u64&&
@@ -992,7 +992,7 @@ impl EventModel{
             let depth:usize=number(&mut it)?;let support:u8=number(&mut it)?;
             let family:u8=number(&mut it)?;let leaf:u8=number(&mut it)?;
             let v=Signed{gain:number(&mut it)?,loss:number(&mut it)?,disagreements:number(&mut it)?};
-            if depth>H||support>4||family>3||leaf>4||v.disagreements==0||v.disagreements>2_000_000||
+            if depth>H||support>4||family>3||leaf>4||v.disagreements==0||v.disagreements>STREAM_MASS as u64||
                 v.gain.checked_add(v.loss).filter(|&n|n<=v.disagreements).is_none()||
                 gate.insert((depth,support,family,leaf),v).is_some(){return Err("weld checkpoint gate");}
         }
@@ -1058,7 +1058,7 @@ impl EventModel{
                 let depth:usize=number(&mut it)?;let support:u8=number(&mut it)?;
                 let family:u8=number(&mut it)?;let leaf:u8=number(&mut it)?;
                 let v=Signed{gain:number(&mut it)?,loss:number(&mut it)?,disagreements:number(&mut it)?};
-                if depth>H||support>4||family>3||leaf>4||v.disagreements==0||v.disagreements>2_000_000||
+                if depth>H||support>4||family>3||leaf>4||v.disagreements==0||v.disagreements>STREAM_MASS as u64||
                     v.gain.checked_add(v.loss).filter(|&n|n<=v.disagreements).is_none()||
                     strata.insert((depth,support,family,leaf),v).is_some(){return Err("weld fusion local credit");}
             }

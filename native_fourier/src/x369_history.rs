@@ -229,8 +229,9 @@ impl Model{
         reuse:Option<(&Model,&BTreeSet<Key>)>,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
         if let Some((old,_))=reuse{if old.pack.len()!=vocab as usize{return Err("local reuse vocabulary");}}
         if rows.is_empty()||rows.iter().any(|r|r.n==0){return Err("empty history observations");}
+        let max_mass=if reuse.is_some(){STREAM_MASS}else{2_000_000};
         let mass=rows.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
-            .filter(|&n|n<=2_000_000).ok_or("history weighted mass")?;
+            .filter(|&n|n<=max_mass).ok_or("history weighted mass")?;
         let mut d=1;while 3u32.pow(d as u32)<vocab{d+=1;}
         let pack=(0..vocab).map(|x|packed(x,d)).collect::<Vec<_>>();
         // Same original lexical codebook as the existing native learner.
@@ -523,7 +524,7 @@ fn aggregate_fusion(credits:&FibreCredits)->Result<BTreeMap<Stratum,Signed>,&'st
         a.gain=a.gain.checked_add(v.gain).ok_or("fusion gain overflow")?;
         a.loss=a.loss.checked_add(v.loss).ok_or("fusion loss overflow")?;
         a.disagreements=a.disagreements.checked_add(v.disagreements).ok_or("fusion disagreements overflow")?;
-        if a.disagreements>2_000_000||a.gain+a.loss>a.disagreements{return Err("fusion credit extent");}
+        if a.disagreements>STREAM_MASS as u64||a.gain+a.loss>a.disagreements{return Err("fusion credit extent");}
     }}Ok(gate)
 }
 // Physical fusion receiver pools actual newly resolved readouts with
@@ -772,7 +773,7 @@ impl Model{
             for x in &mut h.0{*x=previous(number(&mut it)?)?;}
             let depth=h.0.iter().take_while(|&&x|x!=MISSING).count();
             let y=address(number(&mut it)?)?;let n:u64=number(&mut it)?;
-            if depth<3||h.0[depth..].iter().any(|&x|x!=MISSING)||!(2..=2_000_000).contains(&n)||
+            if depth<3||h.0[depth..].iter().any(|&x|x!=MISSING)||!(2..=STREAM_MASS as u64).contains(&n)||
                 long.insert(h,(y,n)).is_some(){return Err("history checkpoint suffix");}
         }
         let mut refined=BTreeMap::new();let mut cross_site=0;
@@ -798,15 +799,15 @@ impl Model{
                 let mut counts=Counts::new();let mut support=0u64;
                 for _ in 0..extent(&mut it,&mut cells,b.cells)?{
                     let y=address(number(&mut it)?)?;let n:u64=number(&mut it)?;
-                    if !(1..=2_000_000).contains(&n)||counts.insert(y,n).is_some(){return Err("history checkpoint count");}
+                    if !(1..=STREAM_MASS as u64).contains(&n)||counts.insert(y,n).is_some(){return Err("history checkpoint count");}
                     support=support.checked_add(n).ok_or("history support overflow")?;
                 }
-                if counts.is_empty()||support>2_000_000{return Err("history checkpoint child mass");}
+                if counts.is_empty()||support>STREAM_MASS as u64{return Err("history checkpoint child mass");}
                 mass=mass.checked_add(support).ok_or("history parent overflow")?;
                 if support>=2{fields.insert(k,codes.encode(mode(&counts).unwrap().0)?);}
                 if bins.insert(k,counts).is_some(){return Err("history duplicate child");}
             }
-            if bins.is_empty()||mass>2_000_000||refined.insert((p,x),Refinement{feature,bins,fields}).is_some(){
+            if bins.is_empty()||mass>STREAM_MASS as u64||refined.insert((p,x),Refinement{feature,bins,fields}).is_some(){
                 return Err("history checkpoint refinement");
             }
         }
