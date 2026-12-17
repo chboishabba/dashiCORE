@@ -1,0 +1,49 @@
+#version 450
+// H4.5 GPU-owned argmin reduction per (route, digit) slot over cum[slots * candidates].
+// One workgroup per slot s in 0..(256 * digits).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Cumulative { uint cum[]; };
+layout(std430, binding = 1) writeonly buffer Winners { uint out_best[]; };
+layout(push_constant) uniform Params { uint slots; uint candidates; uint pad1; uint pad2; } p;
+
+shared uint s_idx[256];
+shared uint s_loss[256];
+
+void main() {
+    uint slot = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (slot >= p.slots) return;
+
+    uint base = slot * p.candidates;
+    uint best_i = 0xffffffffu;
+    uint best_l = 0xffffffffu;
+
+    for (uint i = lid; i < p.candidates; i += 256u) {
+        uint l = cum[base + i];
+        if (best_i == 0xffffffffu || l < best_l || (l == best_l && i < best_i)) {
+            best_i = i;
+            best_l = l;
+        }
+    }
+
+    s_idx[lid] = best_i;
+    s_loss[lid] = best_l;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            uint oi = s_idx[lid + stride];
+            uint ol = s_loss[lid + stride];
+            if (oi != 0xffffffffu && (s_idx[lid] == 0xffffffffu || ol < s_loss[lid] || (ol == s_loss[lid] && oi < s_idx[lid]))) {
+                s_idx[lid] = oi;
+                s_loss[lid] = ol;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        out_best[slot * 2u + 0u] = s_idx[0];
+        out_best[slot * 2u + 1u] = s_loss[0];
+    }
+}

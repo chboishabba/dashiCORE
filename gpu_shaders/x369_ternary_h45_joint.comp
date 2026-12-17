@@ -1,0 +1,85 @@
+#version 450
+// H4.5 GPU-resident per-(route, digit) coupled cross-digit + multi-step recurrent evaluator.
+// One workgroup per candidate q in 0..candidates (2187).
+// Accumulates trit_loss into cum[(r * digits + d) * candidates + q].
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
+layout(std430, binding = 1) buffer Cumulative { uint cum[]; };
+layout(push_constant) uniform Params { uint windows; uint win_len; uint digits; uint candidates; } p;
+
+const uint H45_ROUTES = 256u;
+const uint H45_MAX_SLOTS = 256u * 7u;
+
+shared uint s_cum[H45_MAX_SLOTS];
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+uint route_of(uint prev2_tok, uint prev_tok) {
+    uint h = (prev2_tok * 2654435761u) ^ (prev_tok * 2246822519u);
+    return (h >> 24u) & 255u;
+}
+
+void main() {
+    uint q = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (q >= p.candidates) return;
+
+    uint slots = H45_ROUTES * p.digits;
+    for (uint i = lid; i < slots; i += 64u) {
+        s_cum[i] = 0u;
+    }
+    barrier();
+
+    int c[7];
+    uint tmp = q;
+    for (int i = 0; i < 7; i++) {
+        c[i] = int(tmp % 3u) - 1;
+        tmp /= 3u;
+    }
+
+    for (uint w = lid; w < p.windows; w += 64u) {
+        uint base = w * p.win_len;
+        int h[7];
+        for (uint d = 0u; d < 7u; d++) h[d] = 0;
+
+        uint prev2_tok = 0u;
+        uint prev_tok = tokens[base];
+        for (uint step = 1u; step < p.win_len; step++) {
+            uint cur_tok = tokens[base + step];
+            uint r = route_of(prev2_tok, prev_tok);
+            int x[7];
+            int y[7];
+            uint tx = prev_tok;
+            uint ty = cur_tok;
+            for (uint d = 0u; d < p.digits; d++) {
+                x[d] = int(tx % 3u) - 1;
+                y[d] = int(ty % 3u) - 1;
+                tx /= 3u;
+                ty /= 3u;
+            }
+            int next_h[7];
+            for (uint d = 0u; d < p.digits; d++) {
+                uint nb = (d + 1u) % p.digits;
+                int xd = x[d];
+                int xnb = x[nb];
+                int pred = bal(c[0] + c[1] * xd + c[2] * xnb + c[3] * (xd * xnb) + c[4] * h[d]);
+                if (pred != y[d]) {
+                    atomicAdd(s_cum[r * p.digits + d], 1u);
+                }
+                uint h_idx = (d + p.digits - 1u) % p.digits;
+                next_h[d] = bal(c[5] * h[h_idx] + c[6] * xd);
+            }
+            for (uint d = 0u; d < p.digits; d++) h[d] = next_h[d];
+            prev2_tok = prev_tok;
+            prev_tok = cur_tok;
+        }
+    }
+    barrier();
+
+    for (uint i = lid; i < slots; i += 64u) {
+        uint val = s_cum[i];
+        if (val != 0u) {
+            atomicAdd(cum[i * p.candidates + q], val);
+        }
+    }
+}

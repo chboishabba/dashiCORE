@@ -1,0 +1,89 @@
+#version 450
+// H4 GPU-resident joint whole-token, cross-digit nonlinear, and multi-step
+// recurrent ternary evaluator. One workgroup per candidate q in 0..candidates.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
+layout(std430, binding = 1) buffer Cumulative { uint cum[]; };
+layout(push_constant) uniform Params { uint windows; uint win_len; uint digits; uint candidates; } p;
+
+shared uint s_wloss[64];
+shared uint s_tloss[64];
+shared uint s_exact[64];
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+void main() {
+    uint q = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (q >= p.candidates) return;
+
+    int c[7];
+    uint tmp = q;
+    for (int i = 0; i < 7; i++) {
+        c[i] = int(tmp % 3u) - 1;
+        tmp /= 3u;
+    }
+
+    uint wloss = 0u;
+    uint tloss = 0u;
+    uint exact = 0u;
+
+    for (uint w = lid; w < p.windows; w += 64u) {
+        uint base = w * p.win_len;
+        int h[7];
+        for (uint d = 0u; d < 7u; d++) h[d] = 0;
+
+        uint prev_tok = tokens[base];
+        for (uint step = 1u; step < p.win_len; step++) {
+            uint cur_tok = tokens[base + step];
+            int x[7];
+            int y[7];
+            uint tx = prev_tok;
+            uint ty = cur_tok;
+            for (uint d = 0u; d < p.digits; d++) {
+                x[d] = int(tx % 3u) - 1;
+                y[d] = int(ty % 3u) - 1;
+                tx /= 3u;
+                ty /= 3u;
+            }
+            bool all_match = true;
+            int next_h[7];
+            for (uint d = 0u; d < p.digits; d++) {
+                uint nb = (d + 1u) % p.digits;
+                int xd = x[d];
+                int xnb = x[nb];
+                int pred = bal(c[0] + c[1] * xd + c[2] * xnb + c[3] * (xd * xnb) + c[4] * h[d]);
+                if (pred != y[d]) {
+                    all_match = false;
+                    tloss += 1u;
+                }
+                uint h_idx = (d + p.digits - 1u) % p.digits;
+                next_h[d] = bal(c[5] * h[h_idx] + c[6] * xd);
+            }
+            for (uint d = 0u; d < p.digits; d++) h[d] = next_h[d];
+            if (all_match) exact += 1u;
+            else wloss += 1u;
+            prev_tok = cur_tok;
+        }
+    }
+
+    s_wloss[lid] = wloss;
+    s_tloss[lid] = tloss;
+    s_exact[lid] = exact;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_wloss[lid] += s_wloss[lid + stride];
+            s_tloss[lid] += s_tloss[lid + stride];
+            s_exact[lid] += s_exact[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        atomicAdd(cum[q * 3u + 0u], s_wloss[0]);
+        atomicAdd(cum[q * 3u + 1u], s_tloss[0]);
+        atomicAdd(cum[q * 3u + 2u], s_exact[0]);
+    }
+}

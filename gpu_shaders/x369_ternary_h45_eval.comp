@@ -1,0 +1,104 @@
+#version 450
+// H4.5 GPU-resident joint whole-token evaluation of learned per-(route, digit) model.
+// out_metrics = [tokens, exact_tokens, whole_token_loss, trit_loss].
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
+layout(std430, binding = 1) readonly buffer Model { uint best_q[]; };
+layout(std430, binding = 2) buffer Metrics { uint out_metrics[]; };
+layout(push_constant) uniform Params { uint windows; uint win_len; uint digits; uint pad0; } p;
+
+shared uint s_tok[64];
+shared uint s_exact[64];
+shared uint s_wloss[64];
+shared uint s_tloss[64];
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+uint route_of(uint prev2_tok, uint prev_tok) {
+    uint h = (prev2_tok * 2654435761u) ^ (prev_tok * 2246822519u);
+    return (h >> 24u) & 255u;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint n_threads = gl_NumWorkGroups.x * 64u;
+
+    uint m_tok = 0u;
+    uint m_exact = 0u;
+    uint m_wloss = 0u;
+    uint m_tloss = 0u;
+
+    for (uint w = gid; w < p.windows; w += n_threads) {
+        uint base = w * p.win_len;
+        int h[7];
+        for (uint d = 0u; d < 7u; d++) h[d] = 0;
+
+        uint prev2_tok = 0u;
+        uint prev_tok = tokens[base];
+        for (uint step = 1u; step < p.win_len; step++) {
+            uint cur_tok = tokens[base + step];
+            uint r = route_of(prev2_tok, prev_tok);
+            int x[7];
+            int y[7];
+            uint tx = prev_tok;
+            uint ty = cur_tok;
+            for (uint d = 0u; d < p.digits; d++) {
+                x[d] = int(tx % 3u) - 1;
+                y[d] = int(ty % 3u) - 1;
+                tx /= 3u;
+                ty /= 3u;
+            }
+            bool all_match = true;
+            int next_h[7];
+            for (uint d = 0u; d < p.digits; d++) {
+                uint q = best_q[(r * p.digits + d) * 2u];
+                int c[7];
+                uint tmp = q;
+                for (int i = 0; i < 7; i++) {
+                    c[i] = int(tmp % 3u) - 1;
+                    tmp /= 3u;
+                }
+                uint nb = (d + 1u) % p.digits;
+                int xd = x[d];
+                int xnb = x[nb];
+                int pred = bal(c[0] + c[1] * xd + c[2] * xnb + c[3] * (xd * xnb) + c[4] * h[d]);
+                if (pred != y[d]) {
+                    all_match = false;
+                    m_tloss += 1u;
+                }
+                uint h_idx = (d + p.digits - 1u) % p.digits;
+                next_h[d] = bal(c[5] * h[h_idx] + c[6] * xd);
+            }
+            for (uint d = 0u; d < p.digits; d++) h[d] = next_h[d];
+            m_tok += 1u;
+            if (all_match) m_exact += 1u;
+            else m_wloss += 1u;
+            prev2_tok = prev_tok;
+            prev_tok = cur_tok;
+        }
+    }
+
+    s_tok[lid] = m_tok;
+    s_exact[lid] = m_exact;
+    s_wloss[lid] = m_wloss;
+    s_tloss[lid] = m_tloss;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_tok[lid] += s_tok[lid + stride];
+            s_exact[lid] += s_exact[lid + stride];
+            s_wloss[lid] += s_wloss[lid + stride];
+            s_tloss[lid] += s_tloss[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        atomicAdd(out_metrics[0], s_tok[0]);
+        atomicAdd(out_metrics[1], s_exact[0]);
+        atomicAdd(out_metrics[2], s_wloss[0]);
+        atomicAdd(out_metrics[3], s_tloss[0]);
+    }
+}

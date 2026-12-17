@@ -977,6 +977,142 @@ fn run()->R<()>{
                 transitions,exact,invalid,token_loss,targets,misses,token_loss+misses);
             Ok(())
         },
+        Some("h4-verify-winner") if args.len()==7=>{
+            use dashi_native_fourier::x369_h4_joint::{eval_window_candidate,H4_CANDIDATES,H4_DIGITS};
+            use std::io::{Seek,SeekFrom};
+            let mut f=fs::File::open(&args[1])?;
+            let mut hdr_bytes=Vec::new();
+            let mut b=[0u8;1];
+            loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("h4 tokens header");}}
+            let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"h4 header utf8")?;
+            let mut it=hdr_str.split_whitespace();
+            if it.next()!=Some("X369HISTORY1"){return fail("h4 requires X369HISTORY1");}
+            let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+            let start:usize=args[2].parse()?;let end:usize=args[3].parse()?;
+            let best_idx:usize=args[4].parse()?;
+            let gpu_wloss:u64=args[5].parse()?;let gpu_tloss:u64=args[6].parse()?;
+            if start>=end||end>total_win||best_idx>=H4_CANDIDATES||vocab>2187{return fail("h4 verify bounds");}
+            let mut digits=1usize;while 3u32.pow(digits as u32)<vocab&&digits<H4_DIGITS{digits+=1;}
+            let stride=4+2*win_len;
+            f.seek(SeekFrom::Current((start*stride) as i64))?;
+            let mut row=vec![0u8;stride];
+            let mut wbuf=vec![0u32;win_len];
+            let(mut wloss,mut tloss,mut exact,mut toks)=(0u64,0u64,0u64,0u64);
+            for _ in start..end{
+                f.read_exact(&mut row)?;
+                for i in 0..win_len{wbuf[i]=u16::from_le_bytes(row[4+2*i..6+2*i].try_into().unwrap()) as u32;}
+                let m=eval_window_candidate(best_idx,&wbuf,digits);
+                wloss+=m.whole_token_loss;tloss+=m.trit_loss;exact+=m.exact_tokens;toks+=m.tokens;
+            }
+            if wloss!=gpu_wloss||tloss!=gpu_tloss{return fail("h4 GPU-vs-Rust winner parity mismatch");}
+            println!("{{\"windows\":{},\"tokens\":{},\"best_idx\":{},\"whole_token_loss\":{},\"trit_loss\":{},\"exact_tokens\":{},\"h4_parity\":true}}",
+                end-start,toks,best_idx,wloss,tloss,exact);
+            Ok(())
+        },
+        Some("h4-commit") if args.len()==9=>{
+            use dashi_native_fourier::x369_h4_joint::{save_h4_checkpoint,H4_CANDIDATES,H4_DIGITS};
+            let id=&args[1];if !identity(id){return fail("h4 commit identity");}
+            let vocab:u32=args[2].parse()?;let windows:usize=args[3].parse()?;
+            let transitions:u64=args[4].parse()?;let best_idx:usize=args[5].parse()?;
+            let wloss:u32=args[6].parse()?;let tloss:u32=args[7].parse()?;
+            if best_idx>=H4_CANDIDATES{return fail("h4 commit candidate");}
+            let mut digits=1usize;while 3u32.pow(digits as u32)<vocab&&digits<H4_DIGITS{digits+=1;}
+            let exact=(transitions as u32).saturating_sub(wloss);
+            save_h4_checkpoint(Path::new(&args[8]),id,vocab,digits,windows,transitions,best_idx,[wloss,tloss,exact])?;
+            println!("{{\"checkpoint\":\"{}\",\"best_idx\":{},\"whole_token_loss\":{},\"trit_loss\":{},\"exact_tokens\":{}}}",
+                args[8],best_idx,wloss,tloss,exact);
+            Ok(())
+        },
+        Some("h4-eval") if args.len()==4=>{
+            use dashi_native_fourier::x369_h4_joint::{eval_window_candidate,load_h4_checkpoint};
+            let mut f=fs::File::open(&args[1])?;
+            let mut hdr_bytes=Vec::new();
+            let mut b=[0u8;1];
+            loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("h4 eval header");}}
+            let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"h4 eval header utf8")?;
+            let mut it=hdr_str.split_whitespace();
+            if it.next()!=Some("X369HISTORY1"){return fail("h4 eval requires X369HISTORY1");}
+            let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+            let id=&args[2];if !identity(id){return fail("h4 eval identity");}
+            let (cvocab,digits,_,_,best_idx,_)=load_h4_checkpoint(Path::new(&args[3]),id)?;
+            if cvocab!=vocab{return fail("h4 eval vocab mismatch");}
+            let stride=4+2*win_len;
+            let mut row=vec![0u8;stride];
+            let mut wbuf=vec![0u32;win_len];
+            let(mut wloss,mut tloss,mut exact,mut toks)=(0u64,0u64,0u64,0u64);
+            for _ in 0..total_win{
+                f.read_exact(&mut row)?;
+                for i in 0..win_len{wbuf[i]=u16::from_le_bytes(row[4+2*i..6+2*i].try_into().unwrap()) as u32;}
+                let m=eval_window_candidate(best_idx,&wbuf,digits);
+                wloss+=m.whole_token_loss;tloss+=m.trit_loss;exact+=m.exact_tokens;toks+=m.tokens;
+            }
+            println!("{{\"tokens\":{},\"exact_tokens\":{},\"whole_token_loss\":{},\"trit_loss\":{},\"best_idx\":{}}}",
+                toks,exact,wloss,tloss,best_idx);
+            Ok(())
+        },
+        Some("h45-commit") if args.len()==7=>{
+            use dashi_native_fourier::x369_h4_joint::{save_h45_checkpoint,H45_ROUTES,H4_CANDIDATES,H4_DIGITS};
+            let id=&args[1];if !identity(id){return fail("h45 commit identity");}
+            let vocab:u32=args[2].parse()?;let windows:usize=args[3].parse()?;let transitions:u64=args[4].parse()?;
+            let mut digits=1usize;while 3u32.pow(digits as u32)<vocab&&digits<H4_DIGITS{digits+=1;}
+            let raw=fs::read(&args[5])?;
+            let slots=H45_ROUTES*digits;
+            if raw.len()!=slots*8{return fail("h45 best_q bin size");}
+            let mut best_q=Vec::with_capacity(slots);
+            let mut total_slot_tloss=0u64;
+            for i in 0..slots{
+                let q=u32::from_le_bytes(raw[i*8..i*8+4].try_into().unwrap());
+                let l=u32::from_le_bytes(raw[i*8+4..i*8+8].try_into().unwrap()) as u64;
+                if q as usize>=H4_CANDIDATES{return fail("h45 candidate bounds");}
+                best_q.push(q);
+                total_slot_tloss+=l;
+            }
+            save_h45_checkpoint(Path::new(&args[6]),id,vocab,digits,windows,transitions,&best_q)?;
+            println!("{{\"checkpoint\":\"{}\",\"routes\":{},\"digits\":{},\"slot_trit_loss\":{}}}",
+                args[6],H45_ROUTES,digits,total_slot_tloss);
+            Ok(())
+        },
+        Some("h45-eval") if args.len()==4=>{
+            use dashi_native_fourier::x369_h4_joint::{eval_h45_window,load_h45_checkpoint};
+            let mut f=fs::File::open(&args[1])?;
+            let mut hdr_bytes=Vec::new();
+            let mut b=[0u8;1];
+            loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("h45 eval header");}}
+            let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"h45 eval header utf8")?;
+            let mut it=hdr_str.split_whitespace();
+            if it.next()!=Some("X369HISTORY1"){return fail("h45 eval requires X369HISTORY1");}
+            let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+            let id=&args[2];if !identity(id){return fail("h45 eval identity");}
+            let (cvocab,digits,_,_,best_q)=load_h45_checkpoint(Path::new(&args[3]),id)?;
+            if cvocab!=vocab{return fail("h45 eval vocab mismatch");}
+            let stride=4+2*win_len;
+            let mut row=vec![0u8;stride];
+            let mut wbuf=vec![0u32;win_len];
+            let(mut wloss,mut tloss,mut exact,mut toks)=(0u64,0u64,0u64,0u64);
+            for _ in 0..total_win{
+                f.read_exact(&mut row)?;
+                for i in 0..win_len{wbuf[i]=u16::from_le_bytes(row[4+2*i..6+2*i].try_into().unwrap()) as u32;}
+                let m=eval_h45_window(&best_q,&wbuf,digits);
+                wloss+=m.whole_token_loss;tloss+=m.trit_loss;exact+=m.exact_tokens;toks+=m.tokens;
+            }
+            println!("{{\"tokens\":{},\"exact_tokens\":{},\"whole_token_loss\":{},\"trit_loss\":{}}}",
+                toks,exact,wloss,tloss);
+            Ok(())
+        },
+        Some("h45-gen-verify") if args.len()==5=>{
+            use dashi_native_fourier::x369_h4_joint::{generate_h45,load_h45_checkpoint};
+            let id=&args[1];if !identity(id){return fail("h45 gen identity");}
+            let (vocab,digits,_,_,best_q)=load_h45_checkpoint(Path::new(&args[2]),id)?;
+            let prompt:Vec<u32>=args[3].split(',').filter(|s|!s.is_empty()).map(|s|s.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            let raw=fs::read(&args[4])?;
+            if raw.len()%4!=0{return fail("h45 gen bin size");}
+            let gpu_out:Vec<u32>=raw.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let rust_out=generate_h45(&best_q,&prompt,gpu_out.len(),digits,vocab);
+            if gpu_out!=rust_out{return fail("h45 GPU-vs-Rust generation parity mismatch");}
+            let uniq:std::collections::HashSet<u32>=gpu_out.iter().copied().collect();
+            println!("{{\"gen_tokens\":{},\"unique_tokens\":{},\"gen_parity\":true}}",gpu_out.len(),uniq.len());
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}

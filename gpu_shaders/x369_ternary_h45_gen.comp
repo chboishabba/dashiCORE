@@ -1,0 +1,84 @@
+#version 450
+// H4.8 GPU-resident autoregressive generation over learned H4.5 model.
+// Single invocation generates gen_steps tokens from prompt_tokens[0..prompt_len-1].
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer Prompt { uint prompt_tokens[]; };
+layout(std430, binding = 1) readonly buffer Model { uint best_q[]; };
+layout(std430, binding = 2) writeonly buffer Output { uint out_tokens[]; };
+layout(push_constant) uniform Params { uint prompt_len; uint gen_steps; uint digits; uint vocab; } p;
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+uint route_of(uint prev2_tok, uint prev_tok) {
+    uint h = (prev2_tok * 2654435761u) ^ (prev_tok * 2246822519u);
+    return (h >> 24u) & 255u;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    int h[7];
+    for (uint d = 0u; d < 7u; d++) h[d] = 0;
+
+    uint prev2_tok = 0u;
+    uint prev_tok = p.prompt_len > 0u ? prompt_tokens[0] : 0u;
+
+    for (uint step = 1u; step < p.prompt_len; step++) {
+        uint r = route_of(prev2_tok, prev_tok);
+        int x[7];
+        uint tx = prev_tok;
+        for (uint d = 0u; d < p.digits; d++) {
+            x[d] = int(tx % 3u) - 1;
+            tx /= 3u;
+        }
+        int next_h[7];
+        for (uint d = 0u; d < p.digits; d++) {
+            uint q = best_q[(r * p.digits + d) * 2u];
+            int c[7];
+            uint tmp = q;
+            for (int i = 0; i < 7; i++) {
+                c[i] = int(tmp % 3u) - 1;
+                tmp /= 3u;
+            }
+            uint h_idx = (d + p.digits - 1u) % p.digits;
+            next_h[d] = bal(c[5] * h[h_idx] + c[6] * x[d]);
+        }
+        for (uint d = 0u; d < p.digits; d++) h[d] = next_h[d];
+        prev2_tok = prev_tok;
+        prev_tok = prompt_tokens[step];
+    }
+
+    for (uint g = 0u; g < p.gen_steps; g++) {
+        uint r = route_of(prev2_tok, prev_tok);
+        int x[7];
+        uint tx = prev_tok;
+        for (uint d = 0u; d < p.digits; d++) {
+            x[d] = int(tx % 3u) - 1;
+            tx /= 3u;
+        }
+        int next_h[7];
+        uint tok = 0u;
+        uint p3 = 1u;
+        for (uint d = 0u; d < p.digits; d++) {
+            uint q = best_q[(r * p.digits + d) * 2u];
+            int c[7];
+            uint tmp = q;
+            for (int i = 0; i < 7; i++) {
+                c[i] = int(tmp % 3u) - 1;
+                tmp /= 3u;
+            }
+            uint nb = (d + 1u) % p.digits;
+            int xd = x[d];
+            int xnb = x[nb];
+            int pred = bal(c[0] + c[1] * xd + c[2] * xnb + c[3] * (xd * xnb) + c[4] * h[d]);
+            tok += uint(pred + 1) * p3;
+            p3 *= 3u;
+            uint h_idx = (d + p.digits - 1u) % p.digits;
+            next_h[d] = bal(c[5] * h[h_idx] + c[6] * xd);
+        }
+        for (uint d = 0u; d < p.digits; d++) h[d] = next_h[d];
+        if (tok >= p.vocab) tok = tok % p.vocab;
+        out_tokens[g] = tok;
+        prev2_tok = prev_tok;
+        prev_tok = tok;
+    }
+}
