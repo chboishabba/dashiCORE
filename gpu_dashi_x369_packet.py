@@ -22,7 +22,7 @@ def decode_history_discovery(raw):
     """Decode native X369DP01 or legacy JSON, then use the same admission gates."""
     if not raw.startswith(b"X369DP01"):
         return json.loads(raw)
-    if not isinstance(raw,bytes) or len(raw)>(1024<<20)+65536:
+    if not isinstance(raw,bytes) or len(raw)>(2048<<20)+65536:
         raise ValueError("packed discovery byte extent")
     cursor=8
     def words(n):
