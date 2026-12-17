@@ -1,0 +1,80 @@
+#version 450
+// Formalism-aligned TaskArchitecture GPU autoregressive generation.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer Prompt { uint prompt_tokens[]; };
+layout(std430, binding = 1) readonly buffer Model { uint model_words[]; };
+layout(std430, binding = 2) writeonly buffer Output { uint out_tokens[]; };
+layout(push_constant) uniform Params { uint prompt_len; uint gen_steps; uint pad0; uint pad1; } p;
+
+const uint MAX_WIDTH = 384u;
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+void step_model(uint cur_tok, inout int h[MAX_WIDTH], uint width, uint lex_w, uint experts, uint rsite0, uint rsite1) {
+    int lex_x[16];
+    uint tx = cur_tok;
+    for (uint d = 0u; d < lex_w; d++) {
+        lex_x[d] = int(tx % 3u) - 1;
+        tx /= 3u;
+    }
+    int x_r1 = lex_x[rsite1 % lex_w];
+    uint e = ((x_r1 >= 0 ? 1u : 0u) << 1u) | (h[rsite0] >= 0 ? 1u : 0u);
+    e = e % experts;
+    uint eb = 6u + e * 10u;
+    int c0 = int(model_words[eb + 0u]);
+    int c1 = int(model_words[eb + 1u]);
+    int c2 = int(model_words[eb + 2u]);
+    int c3 = int(model_words[eb + 3u]);
+    int c4 = int(model_words[eb + 4u]);
+    int c5 = int(model_words[eb + 5u]);
+    int c6 = int(model_words[eb + 6u]);
+    uint sha = model_words[eb + 7u];
+    uint shb = model_words[eb + 8u];
+    uint sht = model_words[eb + 9u];
+
+    int next_h[MAX_WIDTH];
+    for (uint i = 0u; i < width; i++) {
+        int xa = lex_x[(i + sha) % lex_w];
+        int hb = h[(i + shb) % width];
+        int yv = bal(c0 + c1 * xa + c2 * hb + c3 * (xa * hb));
+        int ht = h[(i + sht) % width];
+        int xi = lex_x[i % lex_w];
+        next_h[i] = bal(c4 * ht + c5 * xi + c6 * yv);
+    }
+    for (uint i = 0u; i < width; i++) h[i] = next_h[i];
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    uint width = model_words[0];
+    uint lex_w = model_words[1];
+    uint vocab = model_words[2];
+    uint experts = model_words[3];
+    uint rsite0 = model_words[4];
+    uint rsite1 = model_words[5];
+    int rc0 = int(model_words[46]);
+    int rc1 = int(model_words[47]);
+
+    int h[MAX_WIDTH];
+    for (uint i = 0u; i < width; i++) h[i] = 0;
+
+    for (uint i = 0u; i + 1u < p.prompt_len; i++) {
+        step_model(prompt_tokens[i], h, width, lex_w, experts, rsite0, rsite1);
+    }
+
+    uint cur_tok = p.prompt_len > 0u ? prompt_tokens[p.prompt_len - 1u] : 0u;
+    for (uint g = 0u; g < p.gen_steps; g++) {
+        step_model(cur_tok, h, width, lex_w, experts, rsite0, rsite1);
+        uint tok = 0u;
+        uint p3 = 1u;
+        for (uint d = 0u; d < lex_w; d++) {
+            uint site = model_words[48u + d];
+            int pred = bal(rc0 + rc1 * h[site]);
+            tok += uint(pred + 1) * p3;
+            p3 *= 3u;
+        }
+        if (tok >= vocab) tok = tok % vocab;
+        out_tokens[g] = tok;
+        cur_tok = tok;
+    }
+}

@@ -1113,6 +1113,63 @@ fn run()->R<()>{
             println!("{{\"gen_tokens\":{},\"unique_tokens\":{},\"gen_parity\":true}}",gpu_out.len(),uniq.len());
             Ok(())
         },
+        Some("task-commit") if args.len()==8=>{
+            use dashi_native_fourier::x369_task_gpu::{save_task_gpu_checkpoint,TaskGpuMetrics,TaskGpuModel};
+            let id=&args[1];if !identity(id){return fail("task commit identity");}
+            let windows:usize=args[2].parse()?;let transitions:u64=args[3].parse()?;
+            let wloss:u64=args[4].parse()?;let tloss:u64=args[5].parse()?;
+            let raw=fs::read(&args[6])?;
+            if raw.len()!=256{return fail("task model bin size");}
+            let words:Vec<u32>=raw.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let model=TaskGpuModel::from_words(&words).map_err(|e|e)?;
+            let exact=transitions.saturating_sub(wloss);
+            let m=TaskGpuMetrics{tokens:transitions,exact_tokens:exact,whole_token_loss:wloss,trit_loss:tloss};
+            save_task_gpu_checkpoint(Path::new(&args[7]),id,&model,windows,transitions,m)?;
+            println!("{{\"checkpoint\":\"{}\",\"width\":{},\"lexical_width\":{},\"experts\":{},\"whole_token_loss\":{},\"trit_loss\":{},\"exact_tokens\":{}}}",
+                args[7],model.width(),model.lexical_width(),model.experts(),wloss,tloss,exact);
+            Ok(())
+        },
+        Some("task-eval") if args.len()==4=>{
+            use dashi_native_fourier::x369_task_gpu::load_task_gpu_checkpoint;
+            let mut f=fs::File::open(&args[1])?;
+            let mut hdr_bytes=Vec::new();
+            let mut b=[0u8;1];
+            loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("task eval header");}}
+            let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"task eval header utf8")?;
+            let mut it=hdr_str.split_whitespace();
+            if it.next()!=Some("X369HISTORY1"){return fail("task eval requires X369HISTORY1");}
+            let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+            let id=&args[2];if !identity(id){return fail("task eval identity");}
+            let (model,_)=load_task_gpu_checkpoint(Path::new(&args[3]),id)?;
+            if model.vocab()!=vocab{return fail("task eval vocab mismatch");}
+            let stride=4+2*win_len;
+            let mut row=vec![0u8;stride];
+            let mut wbuf=vec![0u32;win_len];
+            let(mut wloss,mut tloss,mut exact,mut toks)=(0u64,0u64,0u64,0u64);
+            for _ in 0..total_win{
+                f.read_exact(&mut row)?;
+                for i in 0..win_len{wbuf[i]=u16::from_le_bytes(row[4+2*i..6+2*i].try_into().unwrap()) as u32;}
+                let m=model.eval_window(&wbuf);
+                wloss+=m.whole_token_loss;tloss+=m.trit_loss;exact+=m.exact_tokens;toks+=m.tokens;
+            }
+            println!("{{\"tokens\":{},\"exact_tokens\":{},\"whole_token_loss\":{},\"trit_loss\":{}}}",
+                toks,exact,wloss,tloss);
+            Ok(())
+        },
+        Some("task-gen-verify") if args.len()==5=>{
+            use dashi_native_fourier::x369_task_gpu::load_task_gpu_checkpoint;
+            let id=&args[1];if !identity(id){return fail("task gen identity");}
+            let (model,_)=load_task_gpu_checkpoint(Path::new(&args[2]),id)?;
+            let prompt:Vec<u32>=args[3].split(',').filter(|s|!s.is_empty()).map(|s|s.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            let raw=fs::read(&args[4])?;
+            if raw.len()%4!=0{return fail("task gen bin size");}
+            let gpu_out:Vec<u32>=raw.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let rust_out=model.generate(&prompt,gpu_out.len());
+            if gpu_out!=rust_out{return fail("task GPU-vs-Rust generation parity mismatch");}
+            let uniq:std::collections::HashSet<u32>=gpu_out.iter().copied().collect();
+            println!("{{\"gen_tokens\":{},\"unique_tokens\":{},\"gen_parity\":true}}",gpu_out.len(),uniq.len());
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}

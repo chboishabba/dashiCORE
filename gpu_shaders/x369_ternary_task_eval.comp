@@ -1,0 +1,126 @@
+#version 450
+// Formalism-aligned TaskArchitecture GPU evaluator.
+// Evaluates Q complete, self-consistent TaskGpuModel candidates on their OWN
+// exact recurrent trajectories (width=384 decoupled from lexical_width).
+// One workgroup per candidate model q in 0..num_models.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
+layout(std430, binding = 1) readonly buffer Models { uint model_words[]; };
+layout(std430, binding = 2) buffer Cumulative { uint cum[]; };
+layout(push_constant) uniform Params { uint windows; uint win_len; uint num_models; uint pad0; } p;
+
+const uint MODEL_STRIDE = 64u;
+const uint MAX_WIDTH = 384u;
+
+shared uint s_wloss[64];
+shared uint s_tloss[64];
+shared uint s_exact[64];
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+void main() {
+    uint q = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (q >= p.num_models) return;
+
+    uint mb = q * MODEL_STRIDE;
+    uint width = model_words[mb + 0u];
+    uint lex_w = model_words[mb + 1u];
+    // mb + 2u is vocab
+    uint experts = model_words[mb + 3u];
+    uint rsite0 = model_words[mb + 4u];
+    uint rsite1 = model_words[mb + 5u];
+
+    int rc0 = int(model_words[mb + 46u]);
+    int rc1 = int(model_words[mb + 47u]);
+    uint rsites[16];
+    for (uint d = 0u; d < lex_w; d++) {
+        rsites[d] = model_words[mb + 48u + d];
+    }
+
+    uint wloss = 0u;
+    uint tloss = 0u;
+    uint exact = 0u;
+
+    for (uint w = lid; w < p.windows; w += 64u) {
+        uint base = w * p.win_len;
+        int h[MAX_WIDTH];
+        for (uint i = 0u; i < width; i++) h[i] = 0;
+
+        uint prev_tok = tokens[base];
+        for (uint step = 1u; step < p.win_len; step++) {
+            uint cur_tok = tokens[base + step];
+
+            int lex_x[16];
+            int lex_y[16];
+            uint tx = prev_tok;
+            uint ty = cur_tok;
+            for (uint d = 0u; d < lex_w; d++) {
+                lex_x[d] = int(tx % 3u) - 1;
+                lex_y[d] = int(ty % 3u) - 1;
+                tx /= 3u;
+                ty /= 3u;
+            }
+
+            // Route decision depends solely on current state/input code (x, h).
+            int x_r1 = lex_x[rsite1 % lex_w];
+            uint e = ((x_r1 >= 0 ? 1u : 0u) << 1u) | (h[rsite0] >= 0 ? 1u : 0u);
+            e = e % experts;
+
+            uint eb = mb + 6u + e * 10u;
+            int c0 = int(model_words[eb + 0u]);
+            int c1 = int(model_words[eb + 1u]);
+            int c2 = int(model_words[eb + 2u]);
+            int c3 = int(model_words[eb + 3u]);
+            int c4 = int(model_words[eb + 4u]);
+            int c5 = int(model_words[eb + 5u]);
+            int c6 = int(model_words[eb + 6u]);
+            uint sha = model_words[eb + 7u];
+            uint shb = model_words[eb + 8u];
+            uint sht = model_words[eb + 9u];
+
+            int next_h[MAX_WIDTH];
+            for (uint i = 0u; i < width; i++) {
+                int xa = lex_x[(i + sha) % lex_w];
+                int hb = h[(i + shb) % width];
+                int yv = bal(c0 + c1 * xa + c2 * hb + c3 * (xa * hb));
+                int ht = h[(i + sht) % width];
+                int xi = lex_x[i % lex_w];
+                next_h[i] = bal(c4 * ht + c5 * xi + c6 * yv);
+            }
+            for (uint i = 0u; i < width; i++) h[i] = next_h[i];
+
+            bool all_match = true;
+            for (uint d = 0u; d < lex_w; d++) {
+                int pred = bal(rc0 + rc1 * h[rsites[d]]);
+                if (pred != lex_y[d]) {
+                    all_match = false;
+                    tloss += 1u;
+                }
+            }
+            if (all_match) exact += 1u;
+            else wloss += 1u;
+            prev_tok = cur_tok;
+        }
+    }
+
+    s_wloss[lid] = wloss;
+    s_tloss[lid] = tloss;
+    s_exact[lid] = exact;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_wloss[lid] += s_wloss[lid + stride];
+            s_tloss[lid] += s_tloss[lid + stride];
+            s_exact[lid] += s_exact[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        atomicAdd(cum[q * 3u + 0u], s_wloss[0]);
+        atomicAdd(cum[q * 3u + 1u], s_tloss[0]);
+        atomicAdd(cum[q * 3u + 2u], s_exact[0]);
+    }
+}

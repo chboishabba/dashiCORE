@@ -20,7 +20,7 @@ INTEGER=frozenset((
     "fibre_edit","fibre_edit_both","fibre_join","fibre_project","geometric_eisenstein",
     "ntt_dual","ntt_fold","ntt_spectral_cut","ntt_tiled","ntt_two_forward","packed_eisenstein",
     "packed_tensor_first","rank20_eisenstein","refine_field_project","refine_finish",
-    "refine_tensor_project","spectral_delta","spectral_successor","swar_phase","swar_phase_reduce","x369_ternary_selected_ports","x369_ternary_credit_batch","x369_ternary_token_hist","x369_ternary_h4_joint","x369_ternary_h4_select","x369_ternary_h45_joint","x369_ternary_h45_select","x369_ternary_h45_eval","x369_ternary_h45_gen","x369_ternary_generation","x369_ternary_block_section","x369_ternary_block_repair"))
+    "refine_tensor_project","spectral_delta","spectral_successor","swar_phase","swar_phase_reduce","x369_ternary_selected_ports","x369_ternary_credit_batch","x369_ternary_token_hist","x369_ternary_h4_joint","x369_ternary_h4_select","x369_ternary_h45_joint","x369_ternary_h45_select","x369_ternary_h45_eval","x369_ternary_h45_gen","x369_ternary_task_eval","x369_ternary_task_gen","x369_ternary_generation","x369_ternary_block_section","x369_ternary_block_repair"))
 TARGET="vulkan1.0"
 
 def sha(b):return hashlib.sha256(b).hexdigest()
