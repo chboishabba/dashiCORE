@@ -708,7 +708,7 @@ impl EventModel{
         let shadow_reuse=reuse.and_then(|(old,keys)|old.event_shadow.as_ref().map(|m|(m,keys)));
         let (base,prepared_full)=match prepared{
             Some((base,full,_,_))=>(base,Some(full)),
-            None=>(Model::learn_observations_device(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse,device)?,None),
+            None=>(Model::learn_observations_device_cap(vocab,&fit_source,Budget{work:b.work.checked_sub(feature_work).ok_or("confirmed feature budget")?,..b},shadow_reuse,if streamed{STREAM_MASS}else{2_000_000},device)?,None),
         };
         let mut groups=BTreeMap::<Key,Vec<&EventObs>>::new();
         for r in obs{groups.entry(r.state.h.key()).or_default().push(r);}
@@ -811,7 +811,7 @@ impl EventModel{
         let remaining=if streamed{b.work}else{b.work.checked_sub(spent).ok_or("confirmed refit budget")?};
         let model=match prepared_full{
             Some(model)=>model,
-            None=>Model::learn_observations_device(vocab,&full,Budget{work:remaining,..b},reuse.map(|(old,keys)|(&old.model,keys)),device)?,
+            None=>Model::learn_observations_device_cap(vocab,&full,Budget{work:remaining,..b},reuse.map(|(old,keys)|(&old.model,keys)),if streamed{STREAM_MASS}else{2_000_000},device)?,
         };
         if !streamed&&model.work>remaining{return Err("confirmed refit budget");}
         let work=spent.checked_add(model.work).ok_or("confirmed final work")?;

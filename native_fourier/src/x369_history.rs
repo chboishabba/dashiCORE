@@ -227,9 +227,13 @@ impl Model{
     }
     fn learn_observations_device(vocab:u32,rows:&[Obs],b:Budget,
         reuse:Option<(&Model,&BTreeSet<Key>)>,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
+        let max_mass=if reuse.is_some(){STREAM_MASS}else{2_000_000};
+        Self::learn_observations_device_cap(vocab,rows,b,reuse,max_mass,device)
+    }
+    pub(crate) fn learn_observations_device_cap(vocab:u32,rows:&[Obs],b:Budget,
+        reuse:Option<(&Model,&BTreeSet<Key>)>,max_mass:usize,device:&mut DiscoveryCredit<'_>)->Result<Self,&'static str>{
         if let Some((old,_))=reuse{if old.pack.len()!=vocab as usize{return Err("local reuse vocabulary");}}
         if rows.is_empty()||rows.iter().any(|r|r.n==0){return Err("empty history observations");}
-        let max_mass=if reuse.is_some(){STREAM_MASS}else{2_000_000};
         let mass=rows.iter().try_fold(0usize,|a,r|a.checked_add(usize::try_from(r.n).ok()?))
             .filter(|&n|n<=max_mass).ok_or("history weighted mass")?;
         let mut d=1;while 3u32.pow(d as u32)<vocab{d+=1;}
@@ -385,8 +389,9 @@ impl Model{
             return Err("incremental history fibre domain");
         }
         let untouched=BTreeSet::new();
+        let max_mass=if streamed{STREAM_MASS}else{2_000_000};
         let before=if old.is_empty(){None}else{Some(Self::learn_observations_reuse(vocab,old,b,Some((self,&untouched)))?)};
-        let after=if new.is_empty(){None}else{Some(Self::learn_observations_device(vocab,new,b,None,device)?)};
+        let after=if new.is_empty(){None}else{Some(Self::learn_observations_device_cap(vocab,new,b,None,max_mass,device)?)};
         let mut out=self.clone();
         let mut audits=[self.fit_gain,self.validation_tokens,self.validation_base,self.validation_selected];
         if let Some(m)=&before{
