@@ -135,15 +135,31 @@ struct EncodedShard{
     score_start:usize,decision_start:usize,pages:usize,bytes:usize,packet:Vec<u8>,
 }
 pub(super) struct DiscoveryCredit<'a>{
+    sealed_scores:Option<Vec<[u32;3]>>,
     record:bool,actual:Option<&'a [[u32;3]]>,cursor:usize,visits:usize,
     rows:Vec<[u32;6]>,requests:Vec<[u32;7]>,
     decision_rows:Vec<[u32;6]>,decision_requests:Vec<[u32;7]>,
     decision_expected:Vec<[u32;3]>,decision_actual:Option<&'a [[u32;3]]>,decision_cursor:usize,
 }
 impl<'a> DiscoveryCredit<'a>{
-    pub(super) fn native()->Self{Self{record:false,actual:None,cursor:0,visits:0,rows:Vec::new(),requests:Vec::new(),
+    pub(super) fn native()->Self{Self{sealed_scores:None,record:false,actual:None,cursor:0,visits:0,rows:Vec::new(),requests:Vec::new(),
         decision_rows:Vec::new(),decision_requests:Vec::new(),decision_expected:Vec::new(),decision_actual:None,decision_cursor:0}}
     pub(super) fn record()->Self{Self{record:true,..Self::native()}}
+    pub(super) fn record_sealed()->Self{Self{sealed_scores:Some(Vec::new()),..Self::record()}}
+    // Native expected values acquired during the ORIGINAL record pass.
+    // Never add this transcript to the GPU packet. Equality of every
+    // actual score and decision implies identical deterministic replay.
+    pub(super) fn sealed_table(&self)->Result<Vec<u8>,&'static str>{
+        let scores=self.sealed_scores.as_ref().ok_or("unsealed score recorder")?;
+        if !self.record||scores.is_empty()||scores.len()!=self.requests.len()||
+            self.decision_expected.len()!=self.decision_requests.len(){return Err("sealed discovery coverage");}
+        let mut out=Vec::with_capacity(12*(scores.len()+self.decision_expected.len()+1));
+        if !self.decision_expected.is_empty(){
+            for x in [0x58334450,scores.len() as u32,self.decision_expected.len() as u32]{out.extend(x.to_le_bytes());}
+        }
+        for r in scores.iter().chain(&self.decision_expected){for x in r{out.extend(x.to_le_bytes());}}
+        Ok(out)
+    }
     pub(super) fn replay(actual:&'a [[u32;3]])->Self{Self{actual:Some(actual),..Self::native()}}
     pub(super) fn active(&self)->bool{self.record||self.actual.is_some()}
     fn log_request_inventory(&self){
@@ -315,6 +331,11 @@ impl<'a> DiscoveryCredit<'a>{
             if self.requests.len()+self.decision_requests.len()>=MAX_PLAN_REQUESTS||span.1==0{return Err(self.extent_refusal("discovery request extent"));}
             self.visits=self.visits.checked_add(span.1+if matches!(tail[0],13|15){tail[4] as usize}else{0}).filter(|&n|n<=MAX_PLAN_VISITS).ok_or_else(||self.extent_refusal("discovery visit budget"))?;
             self.requests.push([span.0 as u32,span.1 as u32,tail[0],tail[1],tail[2],tail[3],tail[4]]);
+            if let Some(scores)=&mut self.sealed_scores{
+                let row=[expected.gain,expected.loss,expected.disagreements];
+                if row.iter().any(|&x|x>u32::MAX as u64){return Err("sealed discovery score range");}
+                scores.push(row.map(|x|x as u32));
+            }
         }
         if let Some(actual)=self.actual{
             let row=actual.get(self.cursor).ok_or("missing device discovery score")?;

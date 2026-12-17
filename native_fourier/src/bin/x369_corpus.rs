@@ -1223,7 +1223,9 @@ fn run()->R<()>{
         },
         // Read-only planning for a bounded chained device transaction.
         // Preview artifacts are NOT accepted device checkpoints.
-        Some("history-local-discovery-preview") if args.len()==12=>{
+        Some("history-local-discovery-preview"|"history-local-discovery-seal") if
+            (args[0]=="history-local-discovery-preview"&&args.len()==12)||
+            (args[0]=="history-local-discovery-seal"&&args.len()==13)=>{
             use dashi_native_fourier::x369_history::{EventCredit,EventModel,parse};
             let bytes=|p:&str,cap:usize|->R<Vec<u8>>{
                 let mut raw=Vec::new();fs::File::open(p)?.take(cap as u64+1).read_to_end(&mut raw)?;
@@ -1235,7 +1237,12 @@ fn run()->R<()>{
             let prior=EventModel::restore(&read(Path::new(&args[2]),128<<20)?,old_id,b)?;
             let delta=EventCredit::from_source(&parse(&bytes(&args[3],64<<20)?)?)?;
             let dev=parse(&bytes(&args[4],64<<20)?)?;
-            let (packet,m,_)=EventCredit::preview_streamed_wire(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id,Path::new(&args[7]).extension().and_then(|x|x.to_str())==Some("bin"))?;
+            let (packet,m,audit,transcript)=EventCredit::preview_transcript(Path::new(&args[1]),old_id,delta,&prior,b,&path.with_extension("credit"),id,Path::new(&args[7]).extension().and_then(|x|x.to_str())==Some("bin"),args.len()==13)?;
+            if let Some(table)=transcript{
+                let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&args[12])?;
+                f.write_all(&table)?;f.sync_all()?;
+                eprintln!("{{\"schema\":\"x369.stream-credit-audit.v1\",\"retained_mass\":{},\"retained_distinct\":{},\"affected_old_distinct\":{},\"affected_new_distinct\":{},\"delta_mass\":{},\"unaffected_fibres\":{},\"affected_fibres\":{},\"active_cells\":{},\"active_work\":{},\"cumulative_mass\":{}}}",audit.retained_mass,audit.retained_distinct,audit.affected_old_distinct,audit.affected_new_distinct,audit.delta_mass,audit.unaffected_fibres,audit.affected_fibres,audit.active_cells,audit.active_work,audit.cumulative_mass);
+            }
             let raw=m.snapshot(id)?;let reopened=EventModel::restore(&raw,id,b)?;
             let report=m.report(&dev)?;if report!=reopened.report(&dev)?{return fail("stream preview reopen parity");}
             for (p,data) in [(Path::new(&args[7]),packet.as_slice()),(path,raw.as_bytes())]{
