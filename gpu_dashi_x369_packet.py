@@ -584,7 +584,7 @@ def validate_history_discovery_packet(p):
     return bank,h,[(data,np.zeros(1,dtype=np.int32),(len(requests),3,len(rows),len(requests)))]
 
 
-def history_discovery_pages(plan):
+def history_discovery_pages(plan,*,with_steps=False):
     """Validate the complete ordinary-score -> nonlinear-decision program.
     All scores are retained device-side until the complete ordered readback.
     No score arithmetic, decision or device execution occurs here.
@@ -604,9 +604,10 @@ def history_discovery_pages(plan):
             raise ValueError("unbound history decision prefix")
         pages=[plan]
     requests=rows=visits=payload=score_rows=decision_rows=0
-    chart=None;ordinary=[];compact_source={}
+    chart=None;ordinary=[];compact_source={};steps=[]
     for p in pages:
-        validate_history_discovery_packet(p)
+        validated=validate_history_discovery_packet(p)
+        if with_steps:steps.append(validated[2][0])
         here=(p["vocab"],p["digits"])
         if chart is not None and here!=chart:
             raise ValueError("history discovery mixed charts")
@@ -668,8 +669,9 @@ def history_discovery_pages(plan):
         if requests>262_140 or visits>400_000_000 or payload>96<<20:
             raise ValueError("history discovery aggregate page budget")
     if program and not decision_rows:raise ValueError("empty nonlinear decision stage")
-    return pages,dict(candidate_count=requests,weighted_rows=rows,discovery_pages=len(pages),
+    extent=dict(candidate_count=requests,weighted_rows=rows,discovery_pages=len(pages),
         score_rows=score_rows,decision_rows=decision_rows)
+    return (pages,extent,tuple(steps)) if with_steps else (pages,extent)
 
 
 # Whole logical programme limits are separate from the unchanged limits
@@ -744,3 +746,21 @@ def discovery_workspace_capacity(packets):
     if min(source,scratch,scores,groups)<=0:raise ValueError("empty discovery workspace")
     return (source,scratch,scores,groups)
 
+
+
+def admitted_discovery_capacity(stages):
+    """Capacity from already admitted shard intervals; no second row scan."""
+    source=scratch=scores=groups=0;chart=None
+    for shards,_ in stages:
+        for s,e in shards:
+            p=s["packet"];pages=p.get("pages",[p])
+            here=(pages[0]["vocab"],pages[0]["digits"])
+            if chart is not None and chart!=here:raise ValueError("mixed discovery workspace charts")
+            chart=here
+            scores=max(scores,12*e["candidate_count"])
+            for page in pages:
+                n=len(page["requests"])
+                source=max(source,4*(6*len(page["rows"])+7*n))
+                scratch=max(scratch,12*n);groups=max(groups,n)
+    if min(source,scratch,scores,groups)<=0:raise ValueError("empty discovery workspace")
+    return (source,scratch,scores,groups)

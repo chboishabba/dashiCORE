@@ -66,11 +66,10 @@ class ResidentX369(ResidentFourier):
             raise
 
     def _load_discovery(self,packet):
-        pages,extent=history_discovery_pages(packet)
+        pages,extent,steps=history_discovery_pages(packet,with_steps=True)
         chart=(pages[0]["vocab"],pages[0]["digits"])
         if self._discovery_chart is not None and chart!=self._discovery_chart:
             raise ValueError("discovery workspace chart changed")
-        steps=tuple(validate_history_discovery_packet(p)[2][0] for p in pages)
         needed=(max(x.nbytes for x,_,_ in steps),max(12*p[0] for _,_,p in steps),
             12*extent["candidate_count"],max(p[3] for _,_,p in steps))
         cap=self._discovery_capacity
