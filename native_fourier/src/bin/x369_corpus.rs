@@ -1498,6 +1498,9 @@ fn run()->R<()>{
                     for pos in 1..win_len{
                         let y=u16::from_le_bytes(tok_row[4+2*pos..6+2*pos].try_into().unwrap()) as u32;
                         stdin_r.read_exact(&mut st_buf)?;
+                        if y == 0 {
+                            continue;
+                        }
                         let mut words=[[0u32;2];STATE_WORDS];
                         for l in 0..STATE_WORDS{
                             let o=l*8;
@@ -1582,6 +1585,9 @@ fn run()->R<()>{
                     for pos in 1..win_len{
                         let y=u16::from_le_bytes(tok_row[4+2*pos..6+2*pos].try_into().unwrap()) as u32;
                         stdin_r.read_exact(&mut st_buf)?;
+                        if y == 0 {
+                            continue;
+                        }
                         let mut words=[[0u32;2];STATE_WORDS];
                         for l in 0..STATE_WORDS{
                             let o=l*8;

@@ -1865,7 +1865,7 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
         phi[21 + d] = to_f3(h[d] * h[24 + d]);
         phi[28 + d] = to_f3(h[8 + d]);              // Retained Residual lane (sites 8..14)
         phi[35 + d] = to_f3(h[8 + d] * h[24 + d]);  // Residual x Context interaction
-        phi[42 + d] = to_f3(h[96 + d]);             // Block 4 coarse history
+        phi[42 + d] = to_f3(h[144 + d]);            // Block 6 long-range context
     }
     phi[49] = to_f3(h[15]);                         // Residual lane bit 15
     phi[50] = to_f3(h[0] * h[8] * h[16]);           // Intra-block triadic face
@@ -1877,10 +1877,10 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
     phi[56] = to_f3(h[2] * h[10] * h[18]);          // Intra-block triadic face d=2
     phi[57] = to_f3(h[3] * h[11] * h[19]);          // Intra-block triadic face d=3
     phi[58] = to_f3(h[4] * h[12] * h[20]);          // Intra-block triadic face d=4
-    phi[59] = to_f3(h[24] * h[48]);
-    phi[60] = to_f3(bal(h[0] - h[1]));
-    phi[61] = to_f3(bal(h[24] - h[25]));
-    phi[62] = to_f3(bal(h[8] - h[9]));
+    phi[59] = to_f3(h[192]);                        // Block 8 long-range anchor
+    phi[60] = to_f3(h[240]);                        // Block 10 long-range anchor
+    phi[61] = to_f3(h[288]);                        // Block 12 long-range anchor
+    phi[62] = to_f3(h[336]);                        // Block 14 long-range anchor
     phi[63] = 1;
     phi
 }

@@ -85,14 +85,14 @@ uint eval_f3_mat64_packed(uint row, uint mat_off) {
         int h24 = read_trit(row, 24u + d);
         int h48 = read_trit(row, 48u + d);
         int h72 = read_trit(row, 72u + d);
-        int h96 = read_trit(row, 96u + d);
+        int h144 = read_trit(row, 144u + d);
         pv[d] = h24;
         pv[7u + d] = h48;
         pv[14u + d] = h72;
         pv[21u + d] = h0 * h24;
         pv[28u + d] = h8;
         pv[35u + d] = h8 * h24;
-        pv[42u + d] = h96;
+        pv[42u + d] = h144;
     }
     pv[49] = read_trit(row, 15u);
     pv[50] = read_trit(row, 0u) * read_trit(row, 8u) * read_trit(row, 16u);
@@ -104,10 +104,10 @@ uint eval_f3_mat64_packed(uint row, uint mat_off) {
     pv[56] = read_trit(row, 2u) * read_trit(row, 10u) * read_trit(row, 18u);
     pv[57] = read_trit(row, 3u) * read_trit(row, 11u) * read_trit(row, 19u);
     pv[58] = read_trit(row, 4u) * read_trit(row, 12u) * read_trit(row, 20u);
-    pv[59] = read_trit(row, 24u) * read_trit(row, 48u);
-    pv[60] = ((read_trit(row, 0u) - read_trit(row, 1u) + 3001) % 3) - 1;
-    pv[61] = ((read_trit(row, 24u) - read_trit(row, 25u) + 3001) % 3) - 1;
-    pv[62] = ((read_trit(row, 8u) - read_trit(row, 9u) + 3001) % 3) - 1;
+    pv[59] = read_trit(row, 192u);
+    pv[60] = read_trit(row, 240u);
+    pv[61] = read_trit(row, 288u);
+    pv[62] = read_trit(row, 336u);
     pv[63] = 1;
     uint best_tok = 0xffffffffu;
     uint second_tok = 0xffffffffu;
