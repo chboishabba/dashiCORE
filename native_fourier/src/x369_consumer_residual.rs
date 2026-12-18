@@ -2101,10 +2101,10 @@ impl F3QuotientReadoutBank {
         let mut slots = Vec::new();
         let mut packed_buf = Vec::new();
         for (&(did, klo, khi), fibre) in &self.samples {
-            if (fibre.total_seen as usize) < self.min_samples {
+            if (fibre.total_seen as usize) < self.min_samples || fibre.cands[1] == u32::MAX {
                 continue;
             }
-            if (fibre.val_f3_hits as usize) < (fibre.val_uni_hits as usize) + self.min_margin {
+            if self.min_margin > 1 && (fibre.val_f3_hits as usize) < (fibre.val_uni_hits as usize) + self.min_margin {
                 continue;
             }
             let mut mat = [0u32; 36];

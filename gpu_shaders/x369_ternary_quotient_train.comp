@@ -36,17 +36,37 @@ void main() {
         if (y == 0u || y >= 2048u) continue;
         uint h_lo = 2166136261u;
         uint h_hi = 2166136261u;
-        for (uint i = 0u; i < 24u; i++) {
-            uint tv = uint(read_trit(row, i) + 2);
-            h_lo = (h_lo * 16777619u) ^ tv;
-            h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
+        uint k2_lo = 0u;
+        uint k2_hi = 0u;
+        for (uint blk = 0u; blk < 2u; blk++) {
+            uint b = blk * 24u;
+            for (uint i = 0u; i < 24u; i++) {
+                uint tv = uint(read_trit(row, b + i) + 2);
+                h_lo = (h_lo * 16777619u) ^ tv;
+                h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
+            }
+            if (blk == 0u) {
+                k2_lo = h_lo;
+                k2_hi = h_hi;
+            }
         }
-        uint moff = 0xffffffffu;
-        if (p.domain_id != 0u) moff = probe_raw(h_lo, h_hi, 144u + p.domain_id);
-        if (moff == 0xffffffffu) moff = probe_raw(h_lo, h_hi, 144u);
-        if (moff == 0xffffffffu || moff < p.table_cap_u32) continue;
+        uint k1_lo = k2_lo;
+        uint k1_hi = k2_hi;
+        k2_lo = h_lo;
+        k2_hi = h_hi;
 
-        uint mat_idx = (moff - p.table_cap_u32) / 36u;
+        uint mats[2];
+        uint n_mats = 0u;
+        uint m_k2 = 0xffffffffu;
+        if (p.domain_id != 0u) m_k2 = probe_raw(k2_lo, k2_hi, 176u + p.domain_id);
+        if (m_k2 == 0xffffffffu) m_k2 = probe_raw(k2_lo, k2_hi, 176u);
+        if (m_k2 != 0xffffffffu && m_k2 >= p.table_cap_u32) mats[n_mats++] = m_k2;
+
+        uint m_k1 = 0xffffffffu;
+        if (p.domain_id != 0u) m_k1 = probe_raw(k1_lo, k1_hi, 144u + p.domain_id);
+        if (m_k1 == 0xffffffffu) m_k1 = probe_raw(k1_lo, k1_hi, 144u);
+        if (m_k1 != 0xffffffffu && m_k1 >= p.table_cap_u32) mats[n_mats++] = m_k1;
+        if (n_mats == 0u) continue;
         int pv[64];
         for (uint d = 0u; d < 7u; d++) {
             int h0 = read_trit(row, d);
@@ -99,33 +119,37 @@ void main() {
         pv[62] = ((int(best_blk) - 9 + 3001) % 3) - 1;
         pv[63] = 1;
 
-        uint best_m = 0u;
-        uint best_tok = 0xffffffffu;
-        int best_score = -2147483647;
-        uint y_m = 0xffffffffu;
-        for (uint m = 0u; m < 8u; m++) {
-            uint cand = (table[moff + m / 2u] >> ((m % 2u) * 16u)) & 0xffffu;
-            if (cand == 0xffffu) continue;
-            if (cand == y) y_m = m;
-            int score = 0;
-            for (uint f = 0u; f < 64u; f++) {
-                uint idx = m * 64u + f;
-                uint wc = (table[moff + 4u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
-                int w = (wc == 1u) ? 1 : ((wc == 2u) ? -1 : 0);
-                score += w * pv[f];
+        for (uint mi = 0u; mi < n_mats; mi++) {
+            uint moff = mats[mi];
+            uint mat_idx = (moff - p.table_cap_u32) / 36u;
+            uint best_m = 0u;
+            uint best_tok = 0xffffffffu;
+            int best_score = -2147483647;
+            uint y_m = 0xffffffffu;
+            for (uint m = 0u; m < 8u; m++) {
+                uint cand = (table[moff + m / 2u] >> ((m % 2u) * 16u)) & 0xffffu;
+                if (cand == 0xffffu) continue;
+                if (cand == y) y_m = m;
+                int score = 0;
+                for (uint f = 0u; f < 64u; f++) {
+                    uint idx = m * 64u + f;
+                    uint wc = (table[moff + 4u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
+                    int w = (wc == 1u) ? 1 : ((wc == 2u) ? -1 : 0);
+                    score += w * pv[f];
+                }
+                if (score > best_score) {
+                    best_score = score;
+                    best_tok = cand;
+                    best_m = m;
+                }
             }
-            if (score > best_score) {
-                best_score = score;
-                best_tok = cand;
-                best_m = m;
-            }
-        }
-        if (y_m != 0xffffffffu && best_tok != y) {
-            uint gbase = mat_idx * 512u;
-            for (uint f = 0u; f < 64u; f++) {
-                if (pv[f] != 0) {
-                    atomicAdd(grad_buf[gbase + y_m * 64u + f], pv[f]);
-                    atomicAdd(grad_buf[gbase + best_m * 64u + f], -pv[f]);
+            if (y_m != 0xffffffffu && best_tok != y) {
+                uint gbase = mat_idx * 512u;
+                for (uint f = 0u; f < 64u; f++) {
+                    if (pv[f] != 0) {
+                        atomicAdd(grad_buf[gbase + y_m * 64u + f], pv[f]);
+                        atomicAdd(grad_buf[gbase + best_m * 64u + f], -pv[f]);
+                    }
                 }
             }
         }
