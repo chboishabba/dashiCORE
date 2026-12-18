@@ -1506,15 +1506,8 @@ fn run()->R<()>{
                     }
                 }
             }
+            let pruned = acc.quotient_redundant();
             acc.save_bin(&counts_path)?;
-            let pruned = if acc.total_entries() > 24_000_000 {
-                acc.prune_singletons(4, 2)
-            } else {
-                0
-            };
-            if pruned > 0 {
-                acc.save_bin(&counts_path)?;
-            }
             let (_,dev_win,dev_wlen,mut dev_f)=read_tok_hdr(Path::new(&args[2]))?;
             let mut dev_st_f=std::io::BufReader::with_capacity(1<<20, fs::File::open(Path::new(&args[3]))?);
             let mut dev_tok_row=vec![0u8;4+2*dev_wlen];

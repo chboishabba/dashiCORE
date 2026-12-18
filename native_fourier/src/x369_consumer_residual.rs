@@ -625,7 +625,7 @@ impl FibreSplitReadout {
         let mut ks = [0u64; 6]; // [k1, k2, k3, k4, k8, k16]
         for blk in 0..16 {
             let base = blk * 24;
-            for &v in &h[base..base + 8] {
+            for &v in &h[base..base + 24] {
                 acc = acc.wrapping_mul(1099511628211) ^ ((v + 2) as u64);
             }
             match blk {
@@ -754,10 +754,16 @@ impl InlineCounts {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct FibreEntry {
+    pub parent: (u32, u32),
+    pub counts: InlineCounts,
+}
+
 /// Durable cumulative fibre-count accumulator across disjoint corpus shards.
 #[derive(Clone, Debug)]
 pub struct FibreSplitCounts {
-    pub maps: [HashMap<(u32, u32), InlineCounts>; 6],
+    pub maps: [HashMap<(u32, u32), FibreEntry>; 6],
     pub mg: HashMap<u32, u32>,
     pub total_transitions: u64,
 }
@@ -778,7 +784,7 @@ impl FibreSplitCounts {
         let mut ks = [(0u32, 0u32); 6];
         for blk in 0..16 {
             let b = blk * 24;
-            for i in 0..8 {
+            for i in 0..24 {
                 let tv = (h[b + i] + 2) as u32;
                 h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
                 h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
@@ -800,10 +806,14 @@ impl FibreSplitCounts {
     pub fn observe(&mut self, h: &[i32; STATE_WIDTH], y: u32) {
         let ks = Self::keys_u32(h);
         for lvl in 0..6 {
+            let parent = if lvl == 0 { (0, 0) } else { ks[lvl - 1] };
             match self.maps[lvl].entry(ks[lvl]) {
-                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(y, 1),
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().counts.add(y, 1),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(InlineCounts::Single(y, 1));
+                    e.insert(FibreEntry {
+                        parent,
+                        counts: InlineCounts::Single(y, 1),
+                    });
                 }
             }
         }
@@ -823,8 +833,8 @@ impl FibreSplitCounts {
     pub fn predict_u32(&self, h: &[i32; STATE_WIDTH]) -> u32 {
         let ks = Self::keys_u32(h);
         for lvl in (0..6).rev() {
-            if let Some(counts) = self.maps[lvl].get(&ks[lvl]) {
-                return counts.argmax();
+            if let Some(entry) = self.maps[lvl].get(&ks[lvl]) {
+                return entry.counts.argmax();
             }
         }
         Self::argmax_map(&self.mg)
@@ -839,13 +849,22 @@ impl FibreSplitCounts {
         self.maps.iter().map(|m| m.len()).sum()
     }
 
-    /// Prune low-count entries in high-context levels (`lvl >= min_lvl`) whose total count < `min_count`.
-    pub fn prune_singletons(&mut self, min_lvl: usize, min_count: u32) -> usize {
+    /// Exact lossless ConsumerSufficient quotient: remove any higher-level key whose argmax
+    /// equals its immediate backoff parent's argmax (zero prediction change on all states).
+    pub fn quotient_redundant(&mut self) -> usize {
         let mut removed = 0usize;
-        for lvl in min_lvl..6 {
-            let before = self.maps[lvl].len();
-            self.maps[lvl].retain(|_, c| c.total_count() >= min_count);
-            removed += before - self.maps[lvl].len();
+        for lvl in (1..6).rev() {
+            let (low, high) = self.maps.split_at_mut(lvl);
+            let parent_map = &low[lvl - 1];
+            let cur_map = &mut high[0];
+            let before = cur_map.len();
+            cur_map.retain(|_, entry| {
+                match parent_map.get(&entry.parent) {
+                    Some(p) => p.counts.argmax() != entry.counts.argmax(),
+                    None => true,
+                }
+            });
+            removed += before - cur_map.len();
         }
         removed
     }
@@ -873,14 +892,14 @@ impl FibreSplitCounts {
                 slot = (slot + 1) & mask;
             }
         };
-        // Tag 7 CorrectionSubsystem overrides inserted first so they always occupy primary slots.
+        // Tag 7 CorrectionSubsystem overrides (keyed on full 384-D k16) inserted first.
         for &((klo, khi), val) in overrides {
             insert(klo, khi, val, 7u32);
         }
         for (lvl, m) in self.maps.iter().enumerate() {
             let tag = (lvl + 1) as u32;
-            for (&(klo, khi), counts) in m {
-                insert(klo, khi, counts.argmax(), tag);
+            for (&(klo, khi), entry) in m {
+                insert(klo, khi, entry.counts.argmax(), tag);
             }
         }
         (table, mask, Self::argmax_map(&self.mg))
@@ -890,7 +909,7 @@ impl FibreSplitCounts {
         use std::io::Write;
         let tmp = path.with_extension("bin.tmp");
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        w.write_all(b"X369FC01")?;
+        w.write_all(b"X369FC02")?;
         w.write_all(&self.total_transitions.to_le_bytes())?;
         w.write_all(&(self.mg.len() as u32).to_le_bytes())?;
         for (&y, &cnt) in &self.mg {
@@ -899,11 +918,13 @@ impl FibreSplitCounts {
         }
         for m in &self.maps {
             w.write_all(&(m.len() as u32).to_le_bytes())?;
-            for (&(klo, khi), counts) in m {
+            for (&(klo, khi), entry) in m {
                 w.write_all(&klo.to_le_bytes())?;
                 w.write_all(&khi.to_le_bytes())?;
-                w.write_all(&(counts.len() as u32).to_le_bytes())?;
-                match counts {
+                w.write_all(&entry.parent.0.to_le_bytes())?;
+                w.write_all(&entry.parent.1.to_le_bytes())?;
+                w.write_all(&(entry.counts.len() as u32).to_le_bytes())?;
+                match &entry.counts {
                     InlineCounts::Single(y, cnt) => {
                         w.write_all(&y.to_le_bytes())?;
                         w.write_all(&cnt.to_le_bytes())?;
@@ -927,7 +948,7 @@ impl FibreSplitCounts {
         let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != b"X369FC01" {
+        if &magic != b"X369FC02" {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad magic"));
         }
         let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> std::io::Result<u32> {
@@ -945,13 +966,15 @@ impl FibreSplitCounts {
             let cnt = read_u32(&mut r)?;
             mg.insert(y, cnt);
         }
-        let mut maps: [HashMap<(u32, u32), InlineCounts>; 6] = Default::default();
+        let mut maps: [HashMap<(u32, u32), FibreEntry>; 6] = Default::default();
         for lvl in 0..6 {
             let m_len = read_u32(&mut r)? as usize;
             maps[lvl].reserve(m_len);
             for _ in 0..m_len {
                 let klo = read_u32(&mut r)?;
                 let khi = read_u32(&mut r)?;
+                let pklo = read_u32(&mut r)?;
+                let pkhi = read_u32(&mut r)?;
                 let n_tgt = read_u32(&mut r)? as usize;
                 let ic = if n_tgt == 1 {
                     let y = read_u32(&mut r)?;
@@ -966,7 +989,7 @@ impl FibreSplitCounts {
                     }
                     InlineCounts::Multi(Box::new(v))
                 };
-                maps[lvl].insert((klo, khi), ic);
+                maps[lvl].insert((klo, khi), FibreEntry { parent: (pklo, pkhi), counts: ic });
             }
         }
         Ok(Self { maps, mg, total_transitions })
@@ -1064,17 +1087,21 @@ mod tests {
         assert!(mask > 0);
         assert_eq!(fb, 7);
 
-        let k1 = FibreSplitCounts::keys_u32(&h1)[0];
-        let (tbl_ov, _, _) = acc2.export_gpu_table_with_overrides(&[(k1, 99)]);
+        let k16 = FibreSplitCounts::keys_u32(&h1)[5];
+        let (tbl_ov, _, _) = acc2.export_gpu_table_with_overrides(&[(k16, 99)]);
         let mut found_tag7 = false;
         for chunk in tbl_ov.chunks_exact(4) {
-            if chunk[0] == k1.0 && chunk[1] == k1.1 && chunk[3] == 7 && chunk[2] == 100 {
+            if chunk[0] == k16.0 && chunk[1] == k16.1 && chunk[3] == 7 && chunk[2] == 100 {
                 found_tag7 = true;
                 break;
             }
         }
         assert!(found_tag7);
-        let removed = acc2.prune_singletons(0, 2);
+        let p1_before = acc2.predict_u32(&h1);
+        let p2_before = acc2.predict_u32(&h2);
+        let removed = acc2.quotient_redundant();
         assert!(removed > 0);
+        assert_eq!(acc2.predict_u32(&h1), p1_before);
+        assert_eq!(acc2.predict_u32(&h2), p2_before);
     }
 }

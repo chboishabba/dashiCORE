@@ -36,7 +36,7 @@ void main() {
         uint k_hi[6];
         for (uint blk = 0u; blk < 16u; blk++) {
             uint b = blk * 24u;
-            for (uint i = 0u; i < 8u; i++) {
+            for (uint i = 0u; i < 24u; i++) {
                 uint tv = uint(read_trit(row, b + i) + 2);
                 h_lo = (h_lo * 16777619u) ^ tv;
                 h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
@@ -49,7 +49,7 @@ void main() {
             else if (blk == 15u) { k_lo[5] = h_lo; k_hi[5] = h_hi; }
         }
 
-        uint pred = probe(k_lo[0], k_hi[0], 7u);
+        uint pred = probe(k_lo[5], k_hi[5], 7u);
         for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }
