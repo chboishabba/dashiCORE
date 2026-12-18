@@ -1,11 +1,6 @@
 #version 450
-// P0.1 Correspondence-aligned GPU acquisition for structured_task (WIDTH = 384 = 16*3*8).
-// Matches TaskModel::predict / PackedTask (X369GEO1) bit-for-bit:
-// - Non-periodic input embedding: x[i] = lex_x[i] for i < lex_w, else 0
-// - Signed multi-expert routing: route[0] = r_coeff[0], route[e] = r_coeff[e] * x[r_site1]
-// - Separate per-expert histories h[e][WIDTH], updated only when route[e] != 0 with orientation s
-// - Exact readout: out[d] = bal(rc_out * h[0][rsites[d]])
-// - Whole-token loss: 1 - prod_d (pred_d == y_d ? 1 : 0)
+// P0.1+P0.9 SWAR-packed GPU acquisition for structured_task (WIDTH = 384 = 12 x 32-trit uvec2).
+// Matches TaskModel::predict / PackedTask (X369GEO1) bit-for-bit using 12-lane SWAR ops.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
 layout(std430, binding = 1) readonly buffer Models { uint model_words[]; };
@@ -13,7 +8,7 @@ layout(std430, binding = 2) buffer Cumulative { uint cum[]; };
 layout(push_constant) uniform Params { uint windows; uint win_len; uint num_models; uint pad0; } p;
 
 const uint STRIDE = 64u;
-const uint WIDTH = 384u;
+const uint WORDS = 12u;
 const uint MAX_EXPERTS = 4u;
 
 shared uint s_wloss[64];
@@ -21,6 +16,22 @@ shared uint s_tloss[64];
 shared uint s_exact[64];
 
 int bal(int x) { return (x + 13) % 3 - 1; }
+uvec2 invWord(uvec2 a) { return uvec2(a.x, a.x ^ a.y); }
+uvec2 orientWord(uvec2 a, int s) { return s < 0 ? invWord(a) : (s == 0 ? uvec2(0u) : a); }
+uvec2 scaleWord(uvec2 a, int c) { return c > 0 ? a : (c < 0 ? invWord(a) : uvec2(0u)); }
+uvec2 addWord(uvec2 a, uvec2 b) {
+    uint ap = a.y, an = a.x ^ a.y, az = ~a.x;
+    uint bp = b.y, bn = b.x ^ b.y, bz = ~b.x;
+    uint pos = (ap & bz) | (az & bp) | (an & bn);
+    uint neg = (an & bz) | (az & bn) | (ap & bp);
+    return uvec2(pos | neg, pos);
+}
+uvec2 mulWord(uvec2 a, uvec2 b) {
+    uint s = a.x & b.x;
+    return uvec2(s, s & ~(a.y ^ b.y));
+}
+uint swapPairs(uint v) { return ((v & 0x55555555u) << 1u) | ((v & 0xAAAAAAAAu) >> 1u); }
+uvec2 swapPairsWord(uvec2 a) { return uvec2(swapPairs(a.x), swapPairs(a.y)); }
 
 void main() {
     uint m = gl_WorkGroupID.x;
@@ -50,26 +61,34 @@ void main() {
 
     for (uint w = lid; w < p.windows; w += 64u) {
         uint base = w * p.win_len;
-        int h[MAX_EXPERTS][WIDTH];
+        uvec2 h[MAX_EXPERTS][WORDS];
         for (uint e = 0u; e < experts; e++) {
-            for (uint i = 0u; i < WIDTH; i++) h[e][i] = 0;
+            for (uint l = 0u; l < WORDS; l++) h[e][l] = uvec2(0u);
         }
 
         uint prev_tok = tokens[base];
         for (uint step = 1u; step < p.win_len; step++) {
             uint cur_tok = tokens[base + step];
-            int lex_x[16];
             int lex_y[16];
             uint tx = prev_tok;
             uint ty = cur_tok;
+            uint x_nz = 0u;
+            uint x_pos = 0u;
+            int xr = 0;
+            uint r_idx = rsite1 % lex_w;
             for (uint d = 0u; d < lex_w; d++) {
-                lex_x[d] = int(tx % 3u) - 1;
-                lex_y[d] = int(ty % 3u) - 1;
+                int t = int(tx % 3u) - 1;
                 tx /= 3u;
+                lex_y[d] = int(ty % 3u) - 1;
                 ty /= 3u;
+                if (d == r_idx) xr = t;
+                if (t != 0) x_nz |= (1u << d);
+                if (t > 0) x_pos |= (1u << d);
             }
+            uvec2 x0_w0 = uvec2(x_nz, x_pos);
+            uvec2 x1_w0 = uvec2((x_nz & 0xFFu) << 16u, (x_pos & 0xFFu) << 16u);
+            uvec2 x2_w0 = uvec2((x_nz & 0xFFu) << 8u, (x_pos & 0xFFu) << 8u);
 
-            int xr = lex_x[rsite1 % lex_w];
             for (uint e = 0u; e < experts; e++) {
                 int s = (e == 0u) ? bal(rc_route[0]) : bal(rc_route[e] * xr);
                 if (s == 0) continue;
@@ -85,32 +104,41 @@ void main() {
                 int t1 = int(model_words[eb + 7u]);
                 int t2 = int(model_words[eb + 8u]);
 
-                int y_vec[WIDTH];
-                for (uint i = 0u; i < WIDTH; i++) {
-                    uint blk = (i / 24u) * 24u;
-                    uint lane = i / 8u;
-                    uint pt = i % 8u;
-                    uint i_g1 = blk + 8u * ((lane + 1u) % 3u) + pt;
-                    uint i_g2 = blk + 8u * ((lane + 2u) % 3u) + pt;
-                    int x0 = (i < lex_w) ? (s * lex_x[i]) : 0;
-                    int x1 = (i_g1 < lex_w) ? (s * lex_x[i_g1]) : 0;
-                    int x2 = (i_g2 < lex_w) ? (s * lex_x[i_g2]) : 0;
-                    int hi = s * h[e][i];
-                    y_vec[i] = bal(f0 * x0 + f1 * x1 + f2 * x2 + f3 * (x0 * hi) + f4 * (x1 * hi) + f5 * (x2 * hi));
-                }
+                uvec2 ox0 = orientWord(x0_w0, s);
+                uvec2 ox1 = orientWord(x1_w0, s);
+                uvec2 ox2 = orientWord(x2_w0, s);
+                uvec2 oh0 = orientWord(h[e][0], s);
+                uvec2 y0 = addWord(
+                    addWord(scaleWord(ox0, f0), scaleWord(ox1, f1)),
+                    addWord(scaleWord(ox2, f2), addWord(scaleWord(mulWord(ox0, oh0), f3),
+                            addWord(scaleWord(mulWord(ox1, oh0), f4), scaleWord(mulWord(ox2, oh0), f5))))
+                );
 
-                int next_h[WIDTH];
-                for (uint i = 0u; i < WIDTH; i++) {
-                    int h_anti = s * h[e][i ^ 1u];
-                    int h_cross = s * h[e][i >= 24u ? (i - 24u) : i];
-                    next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i] + t2 * h_cross);
+                uvec2 next_h[WORDS];
+                uvec2 h_anti0 = swapPairsWord(oh0);
+                uvec2 h_cross0 = uvec2((oh0.x & 0x00FFFFFFu) | ((oh0.x & 0xFFu) << 24u),
+                                       (oh0.y & 0x00FFFFFFu) | ((oh0.y & 0xFFu) << 24u));
+                next_h[0] = orientWord(addWord(scaleWord(h_anti0, t0), addWord(scaleWord(y0, t1), scaleWord(h_cross0, t2))), s);
+
+                uvec2 prev_oh = oh0;
+                for (uint l = 1u; l < WORDS; l++) {
+                    uvec2 ohl = orientWord(h[e][l], s);
+                    uvec2 h_antil = swapPairsWord(ohl);
+                    uvec2 h_crossl = uvec2((ohl.x << 24u) | (prev_oh.x >> 8u),
+                                           (ohl.y << 24u) | (prev_oh.y >> 8u));
+                    next_h[l] = orientWord(addWord(scaleWord(h_antil, t0), scaleWord(h_crossl, t2)), s);
+                    prev_oh = ohl;
                 }
-                for (uint i = 0u; i < WIDTH; i++) h[e][i] = next_h[i];
+                for (uint l = 0u; l < WORDS; l++) h[e][l] = next_h[l];
             }
 
             bool all_match = true;
             for (uint d = 0u; d < lex_w; d++) {
-                int pred = bal(rc_out * h[0][rsites[d]]);
+                uint site = rsites[d];
+                uvec2 wv = h[0][site / 32u];
+                uint bit = 1u << (site % 32u);
+                int hv = ((wv.x & bit) == 0u) ? 0 : (((wv.y & bit) != 0u) ? 1 : -1);
+                int pred = bal(rc_out * hv);
                 if (pred != lex_y[d]) {
                     all_match = false;
                     tloss += 1u;

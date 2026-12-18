@@ -606,6 +606,73 @@ pub fn generate_teacher_free_structured(
     (out, uniq.len(), rep_8)
 }
 
+/// P0.4+P0.7 Fibre-split F3 readout using the +4,381 coord24 / +4,365 coord48 splits:
+/// Maps 4-block -> 3-block -> 2-block -> 1-block hierarchical keys over the 384-D
+/// cross-block state (h[0..24], h[24..32], h[48..56], h[72..80]) -> modal target token.
+pub struct FibreSplitReadout {
+    pub k4: HashMap<u64, u32>,
+    pub k3: HashMap<u64, u32>,
+    pub k2: HashMap<u64, u32>,
+    pub k1: HashMap<u64, u32>,
+    pub fallback: u32,
+}
+
+impl FibreSplitReadout {
+    #[inline]
+    pub fn keys(h: &[i32; STATE_WIDTH]) -> (u64, u64, u64, u64) {
+        let mut h1 = 14695981039346656037u64;
+        for &v in &h[..24] { h1 = h1.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
+        let mut h2 = h1;
+        for &v in &h[24..32] { h2 = h2.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
+        let mut h3 = h2;
+        for &v in &h[48..56] { h3 = h3.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
+        let mut h4 = h3;
+        for &v in &h[72..80] { h4 = h4.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
+        (h4, h3, h2, h1)
+    }
+
+    pub fn fit(states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> Self {
+        let mut m4: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
+        let mut m3: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
+        let mut m2: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
+        let mut m1: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
+        let mut mg: HashMap<u32, u32> = HashMap::new();
+        for (h, &y) in states.iter().zip(targets.iter()) {
+            let (z4, z3, z2, z1) = Self::keys(h);
+            *m4.entry(z4).or_default().entry(y).or_insert(0) += 1;
+            *m3.entry(z3).or_default().entry(y).or_insert(0) += 1;
+            *m2.entry(z2).or_default().entry(y).or_insert(0) += 1;
+            *m1.entry(z1).or_default().entry(y).or_insert(0) += 1;
+            *mg.entry(y).or_insert(0) += 1;
+        }
+        let argmax = |m: HashMap<u32, u32>| -> u32 {
+            m.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0).unwrap_or(0)
+        };
+        Self {
+            k4: m4.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k3: m3.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k2: m2.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k1: m1.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            fallback: argmax(mg),
+        }
+    }
+
+    #[inline]
+    pub fn predict(&self, h: &[i32; STATE_WIDTH]) -> u32 {
+        let (z4, z3, z2, z1) = Self::keys(h);
+        self.k4.get(&z4).copied()
+            .or_else(|| self.k3.get(&z3).copied())
+            .or_else(|| self.k2.get(&z2).copied())
+            .or_else(|| self.k1.get(&z1).copied())
+            .unwrap_or(self.fallback)
+    }
+
+    pub fn eval(&self, states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> (usize, usize) {
+        let exact = states.iter().zip(targets.iter()).filter(|&(h, &y)| self.predict(h) == y).count();
+        (exact, targets.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
