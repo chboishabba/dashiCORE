@@ -1,0 +1,98 @@
+#version 450
+// P0.9 Shared-forward GPU shader for structured_task (WIDTH = 384 = 16*3*8).
+// Runs ONE committed TaskGpuModel over windows[0..windows-1] and emits packed
+// 384-trit SWAR states (12 uvec2 words per transition) for reverse-solving
+// readout, consumer-sufficiency ceilings, fibre splitting, and steering.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
+layout(std430, binding = 1) readonly buffer Model { uint model_words[]; };
+layout(std430, binding = 2) writeonly buffer States { uvec2 out_states[]; };
+layout(push_constant) uniform Params { uint windows; uint win_len; uint pad0; uint pad1; } p;
+
+const uint WIDTH = 384u;
+const uint WORDS = 12u; // 384 / 32
+const uint MAX_EXPERTS = 4u;
+
+int bal(int x) { return (x + 13) % 3 - 1; }
+
+void main() {
+    uint w = gl_GlobalInvocationID.x;
+    if (w >= p.windows) return;
+
+    uint lex_w = model_words[1];
+    uint experts = model_words[3];
+    uint rsite1 = model_words[5];
+    int rc_route[4];
+    rc_route[0] = int(model_words[42]);
+    rc_route[1] = int(model_words[43]);
+    rc_route[2] = int(model_words[44]);
+    rc_route[3] = int(model_words[45]);
+
+    uint base = w * p.win_len;
+    uint out_stride = (p.win_len - 1u) * WORDS;
+    int h[MAX_EXPERTS][WIDTH];
+    for (uint e = 0u; e < experts; e++) {
+        for (uint i = 0u; i < WIDTH; i++) h[e][i] = 0;
+    }
+
+    uint prev_tok = tokens[base];
+    for (uint step = 1u; step < p.win_len; step++) {
+        uint cur_tok = tokens[base + step];
+        int lex_x[16];
+        uint tx = prev_tok;
+        for (uint d = 0u; d < lex_w; d++) {
+            lex_x[d] = int(tx % 3u) - 1;
+            tx /= 3u;
+        }
+
+        int xr = lex_x[rsite1 % lex_w];
+        for (uint e = 0u; e < experts; e++) {
+            int s = (e == 0u) ? bal(rc_route[0]) : bal(rc_route[e] * xr);
+            if (s == 0) continue;
+
+            uint eb = 6u + e * 10u;
+            int f0 = int(model_words[eb + 0u]);
+            int f1 = int(model_words[eb + 1u]);
+            int f2 = int(model_words[eb + 2u]);
+            int f3 = int(model_words[eb + 3u]);
+            int f4 = int(model_words[eb + 4u]);
+            int f5 = int(model_words[eb + 5u]);
+            int t0 = int(model_words[eb + 6u]);
+            int t1 = int(model_words[eb + 7u]);
+
+            int y_vec[WIDTH];
+            for (uint i = 0u; i < WIDTH; i++) {
+                uint blk = (i / 24u) * 24u;
+                uint lane = i / 8u;
+                uint pt = i % 8u;
+                uint i_g1 = blk + 8u * ((lane + 1u) % 3u) + pt;
+                uint i_g2 = blk + 8u * ((lane + 2u) % 3u) + pt;
+                int x0 = (i < lex_w) ? (s * lex_x[i]) : 0;
+                int x1 = (i_g1 < lex_w) ? (s * lex_x[i_g1]) : 0;
+                int x2 = (i_g2 < lex_w) ? (s * lex_x[i_g2]) : 0;
+                int hi = s * h[e][i];
+                y_vec[i] = bal(f0 * x0 + f1 * x1 + f2 * x2 + f3 * (x0 * hi) + f4 * (x1 * hi) + f5 * (x2 * hi));
+            }
+
+            int next_h[WIDTH];
+            for (uint i = 0u; i < WIDTH; i++) {
+                int h_anti = s * h[e][i ^ 1u];
+                next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+            }
+            for (uint i = 0u; i < WIDTH; i++) h[e][i] = next_h[i];
+        }
+
+        uint row_off = w * out_stride + (step - 1u) * WORDS;
+        for (uint lane = 0u; lane < WORDS; lane++) {
+            uint nz = 0u;
+            uint pos = 0u;
+            for (uint b = 0u; b < 32u; b++) {
+                int v = h[0][lane * 32u + b];
+                if (v != 0) nz |= (1u << b);
+                if (v > 0) pos |= (1u << b);
+            }
+            out_states[row_off + lane] = uvec2(nz, pos);
+        }
+        prev_tok = cur_tok;
+    }
+}

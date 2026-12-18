@@ -354,12 +354,17 @@ class ResidentH45(ResidentFourier):
         self._metrics_stage = self._alloc(mbytes, True)
         self._gen_dev = self._alloc(gbytes)
         self._gen_stage = self._alloc(gbytes, True)
+        sbytes = self.max_batch_windows * (self.win_len - 1) * 12 * 8
+        self._states_bytes = sbytes
+        self._states_dev = self._alloc(sbytes)
+        self._states_stage = self._alloc(sbytes, True)
 
         self._p_win = Prefix(self.h.resident_generation, self._generation_receipt, wbytes // 4)
         self._p_cum = Prefix(self.h.resident_generation, self._generation_receipt, cbytes // 4)
         self._p_out = Prefix(self.h.resident_generation, self._generation_receipt, obytes // 4)
         self._p_met = Prefix(self.h.resident_generation, self._generation_receipt, 4)
         self._p_gen = Prefix(self.h.resident_generation, self._generation_receipt, gbytes // 4)
+        self._p_states = Prefix(self.h.resident_generation, self._generation_receipt, sbytes // 4)
 
         def write_ds3(ds, b0, n0, b1, n1, b2, n2):
             vk.vkUpdateDescriptorSets(d, 3, [
@@ -543,6 +548,156 @@ class ResidentH45(ResidentFourier):
                     gen_tok_per_s=gen_steps / (submit_ms / 1000.0) if submit_ms > 0 else 0.0)
 
 
+class ResidentStructuredStates(ResidentFourier):
+    """P0.9 Shared-forward GPU SWAR state exporter for structured_task (384 = 12 uvec2)."""
+
+    def __init__(self, handles, *, win_len=64, max_batch_windows=512,
+                 workspace_limit=128 << 20, fence_timeout_ns=90_000_000_000):
+        self.win_len = int(win_len)
+        self.max_batch_windows = int(max_batch_windows)
+        self._fence_timeout_ns = fence_timeout_ns
+        handles.validate_owner()
+        self.h = handles
+        self.d = handles.device
+        self._cleanup = []
+        self._pending = False
+        self._poisoned = False
+        self._closed = False
+        self._batch = False
+        self._borrowers = 0
+        self._device_user = None
+        self._device_owners = []
+        self._metadata_owner = None
+        self._borrowed = False
+        self._leased_owners = []
+        self._prefix_commands = {}
+        self._prefix_transaction = None
+        self._generation_receipt = handles.resident_generation.admit()
+        self._bytes = 0
+        self._allocation_count = 0
+        self._limit = workspace_limit
+        self._cmds = {}
+        try:
+            self._build()
+        except BaseException:
+            self.close()
+            raise
+
+    def _alloc(self, n, host=False):
+        self._bytes += n
+        self._allocation_count += 1
+        if self._bytes > self._limit or self._allocation_count > self._max_allocations:
+            raise ValueError("StructuredStates workspace budget")
+        return self._buffer(n, host)
+
+    def _build(self):
+        d = self.d
+        props = vk.vkGetPhysicalDeviceProperties(self.h.physical_device).limits
+        self._max_allocations = min(512, int(props.maxMemoryAllocationCount))
+        self.pool = self._own(vk.vkCreateCommandPool(d, vk.VkCommandPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            queueFamilyIndex=self.h.queue_family_index), None), vk.vkDestroyCommandPool)
+        self.fence = self._own(vk.vkCreateFence(d, vk.VkFenceCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO), None), vk.vkDestroyFence)
+
+        code, _ = build("x369_ternary_structured_states", "u32")
+        b3 = [vk.VkDescriptorSetLayoutBinding(
+            binding=i, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount=1, stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(3)]
+        sl = self._own(vk.vkCreateDescriptorSetLayout(d, vk.VkDescriptorSetLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount=3, pBindings=b3), None), vk.vkDestroyDescriptorSetLayout)
+        layout = self._own(vk.vkCreatePipelineLayout(d, vk.VkPipelineLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            setLayoutCount=1, pSetLayouts=[sl], pushConstantRangeCount=1,
+            pPushConstantRanges=[vk.VkPushConstantRange(
+                stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT, offset=0, size=16)]), None),
+            vk.vkDestroyPipelineLayout)
+        dpool = self._own(vk.vkCreateDescriptorPool(d, vk.VkDescriptorPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=1, poolSizeCount=1,
+            pPoolSizes=[vk.VkDescriptorPoolSize(
+                type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount=3)]), None),
+            vk.vkDestroyDescriptorPool)
+        ds = vk.vkAllocateDescriptorSets(d, vk.VkDescriptorSetAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool=dpool, descriptorSetCount=1, pSetLayouts=[sl]))[0]
+        ent = vk.ffi.new("char[]", b"main")
+        mod = self._own(vk.vkCreateShaderModule(d, vk.VkShaderModuleCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            codeSize=len(code), pCode=code), None), vk.vkDestroyShaderModule)
+        pipe = self._own(vk.vkCreateComputePipelines(d, vk.VK_NULL_HANDLE, 1, [vk.VkComputePipelineCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage=vk.VkPipelineShaderStageCreateInfo(
+                sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT, module=mod, pName=ent),
+            layout=layout)], None)[0], vk.vkDestroyPipeline)
+        self._ent = ent
+
+        wbytes = self.max_batch_windows * self.win_len * 4
+        mbytes = TASK_MODEL_STRIDE * 4
+        sbytes = self.max_batch_windows * (self.win_len - 1) * 12 * 8
+        self._win_stage = self._alloc(wbytes, True)
+        self._win_dev = self._alloc(wbytes)
+        self._mod_stage = self._alloc(mbytes, True)
+        self._mod_dev = self._alloc(mbytes)
+        self._st_dev = self._alloc(sbytes)
+        self._st_stage = self._alloc(sbytes, True)
+
+        self._p_win = Prefix(self.h.resident_generation, self._generation_receipt, wbytes // 4)
+        self._p_mod = Prefix(self.h.resident_generation, self._generation_receipt, mbytes // 4)
+        self._p_st = Prefix(self.h.resident_generation, self._generation_receipt, sbytes // 4)
+
+        vk.vkUpdateDescriptorSets(d, 3, [
+            vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstSet=ds, dstBinding=i, descriptorCount=1,
+                descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=b[0], offset=0, range=sz)])
+            for i, (b, sz) in enumerate([(self._win_dev, wbytes), (self._mod_dev, mbytes), (self._st_dev, sbytes)])
+        ], 0, None)
+        self._ctx = (layout, pipe, ds)
+
+    def export_states(self, windows_u32, model_u32):
+        n_win = int(windows_u32.shape[0])
+        layout, pipe, ds = self._ctx
+        wbytes = n_win * self.win_len * 4
+        mbytes = TASK_MODEL_STRIDE * 4
+        sbytes = n_win * (self.win_len - 1) * 12 * 8
+        _write_buffer(self.d, self._win_stage[1], np.ascontiguousarray(windows_u32, dtype=np.uint32))
+        _write_buffer(self.d, self._mod_stage[1], np.ascontiguousarray(model_u32, dtype=np.uint32))
+        key = ("st", n_win)
+        if key not in self._cmds:
+            cmd = self._command(); self._begin(cmd)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+            self._copy(cmd, self._win_stage[0], self._win_dev[0], wbytes)
+            self._copy(cmd, self._mod_stage[0], self._mod_dev[0], mbytes)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
+            vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
+            pdata = vk.ffi.new("uint32_t[4]", [n_win, self.win_len, 0, 0])
+            vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
+            vk.vkCmdDispatch(cmd, (n_win + 63) // 64, 1, 1)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT)
+            self._copy(cmd, self._st_dev[0], self._st_stage[0], sbytes)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_HOST_READ_BIT)
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd, [
+                (self._p_win, "replace", 0, wbytes // 4),
+                (self._p_mod, "replace", 0, mbytes // 4),
+                (self._p_st, "replace", 0, sbytes // 4),
+            ])
+            self._cmds[key] = cmd
+        submit_ms = self._submit(self._cmds[key], timeout_ns=self._fence_timeout_ns)
+        states = _read_buffer(self.d, self._st_stage[1], (n_win * (self.win_len - 1), 12, 2), np.dtype("uint32"))
+        return states, submit_ms
+
+
+
 TASK_MODEL_STRIDE = 64
 
 
@@ -672,12 +827,17 @@ class ResidentTask(ResidentFourier):
         self._out_stage = self._alloc(obytes, True)
         self._gen_dev = self._alloc(gbytes)
         self._gen_stage = self._alloc(gbytes, True)
+        sbytes = self.max_batch_windows * (self.win_len - 1) * 12 * 8
+        self._states_bytes = sbytes
+        self._states_dev = self._alloc(sbytes)
+        self._states_stage = self._alloc(sbytes, True)
 
         self._p_win = Prefix(self.h.resident_generation, self._generation_receipt, wbytes // 4)
         self._p_mod = Prefix(self.h.resident_generation, self._generation_receipt, mbytes // 4)
         self._p_cum = Prefix(self.h.resident_generation, self._generation_receipt, cbytes // 4)
         self._p_out = Prefix(self.h.resident_generation, self._generation_receipt, 4)
         self._p_gen = Prefix(self.h.resident_generation, self._generation_receipt, gbytes // 4)
+        self._p_states = Prefix(self.h.resident_generation, self._generation_receipt, sbytes // 4)
 
         def write_ds(ds, bufs):
             vk.vkUpdateDescriptorSets(d, len(bufs), [
@@ -787,3 +947,153 @@ class ResidentTask(ResidentFourier):
         out = _read_buffer(self.d, self._gen_stage[1], (gen_steps,), np.dtype("uint32"))
         return dict(tokens=out, submit_to_fence_ms=submit_ms,
                     gen_tok_per_s=gen_steps / (submit_ms / 1000.0) if submit_ms > 0 else 0.0)
+
+
+class ResidentStructuredStates(ResidentFourier):
+    """P0.9 Shared-forward GPU SWAR state exporter for structured_task (384 = 12 uvec2)."""
+
+    def __init__(self, handles, *, win_len=64, max_batch_windows=512,
+                 workspace_limit=128 << 20, fence_timeout_ns=90_000_000_000):
+        self.win_len = int(win_len)
+        self.max_batch_windows = int(max_batch_windows)
+        self._fence_timeout_ns = fence_timeout_ns
+        handles.validate_owner()
+        self.h = handles
+        self.d = handles.device
+        self._cleanup = []
+        self._pending = False
+        self._poisoned = False
+        self._closed = False
+        self._batch = False
+        self._borrowers = 0
+        self._device_user = None
+        self._device_owners = []
+        self._metadata_owner = None
+        self._borrowed = False
+        self._leased_owners = []
+        self._prefix_commands = {}
+        self._prefix_transaction = None
+        self._generation_receipt = handles.resident_generation.admit()
+        self._bytes = 0
+        self._allocation_count = 0
+        self._limit = workspace_limit
+        self._cmds = {}
+        try:
+            self._build()
+        except BaseException:
+            self.close()
+            raise
+
+    def _alloc(self, n, host=False):
+        self._bytes += n
+        self._allocation_count += 1
+        if self._bytes > self._limit or self._allocation_count > self._max_allocations:
+            raise ValueError("StructuredStates workspace budget")
+        return self._buffer(n, host)
+
+    def _build(self):
+        d = self.d
+        props = vk.vkGetPhysicalDeviceProperties(self.h.physical_device).limits
+        self._max_allocations = min(512, int(props.maxMemoryAllocationCount))
+        self.pool = self._own(vk.vkCreateCommandPool(d, vk.VkCommandPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            queueFamilyIndex=self.h.queue_family_index), None), vk.vkDestroyCommandPool)
+        self.fence = self._own(vk.vkCreateFence(d, vk.VkFenceCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO), None), vk.vkDestroyFence)
+
+        code, _ = build("x369_ternary_structured_states", "u32")
+        b3 = [vk.VkDescriptorSetLayoutBinding(
+            binding=i, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount=1, stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(3)]
+        sl = self._own(vk.vkCreateDescriptorSetLayout(d, vk.VkDescriptorSetLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount=3, pBindings=b3), None), vk.vkDestroyDescriptorSetLayout)
+        layout = self._own(vk.vkCreatePipelineLayout(d, vk.VkPipelineLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            setLayoutCount=1, pSetLayouts=[sl], pushConstantRangeCount=1,
+            pPushConstantRanges=[vk.VkPushConstantRange(
+                stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT, offset=0, size=16)]), None),
+            vk.vkDestroyPipelineLayout)
+        dpool = self._own(vk.vkCreateDescriptorPool(d, vk.VkDescriptorPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=1, poolSizeCount=1,
+            pPoolSizes=[vk.VkDescriptorPoolSize(
+                type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount=3)]), None),
+            vk.vkDestroyDescriptorPool)
+        ds = vk.vkAllocateDescriptorSets(d, vk.VkDescriptorSetAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool=dpool, descriptorSetCount=1, pSetLayouts=[sl]))[0]
+        ent = vk.ffi.new("char[]", b"main")
+        mod = self._own(vk.vkCreateShaderModule(d, vk.VkShaderModuleCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            codeSize=len(code), pCode=code), None), vk.vkDestroyShaderModule)
+        pipe = self._own(vk.vkCreateComputePipelines(d, vk.VK_NULL_HANDLE, 1, [vk.VkComputePipelineCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage=vk.VkPipelineShaderStageCreateInfo(
+                sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT, module=mod, pName=ent),
+            layout=layout)], None)[0], vk.vkDestroyPipeline)
+        self._ent = ent
+
+        wbytes = self.max_batch_windows * self.win_len * 4
+        mbytes = TASK_MODEL_STRIDE * 4
+        sbytes = self.max_batch_windows * (self.win_len - 1) * 12 * 8
+        self._win_stage = self._alloc(wbytes, True)
+        self._win_dev = self._alloc(wbytes)
+        self._mod_stage = self._alloc(mbytes, True)
+        self._mod_dev = self._alloc(mbytes)
+        self._st_dev = self._alloc(sbytes)
+        self._st_stage = self._alloc(sbytes, True)
+
+        self._p_win = Prefix(self.h.resident_generation, self._generation_receipt, wbytes // 4)
+        self._p_mod = Prefix(self.h.resident_generation, self._generation_receipt, mbytes // 4)
+        self._p_st = Prefix(self.h.resident_generation, self._generation_receipt, sbytes // 4)
+
+        vk.vkUpdateDescriptorSets(d, 3, [
+            vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstSet=ds, dstBinding=i, descriptorCount=1,
+                descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=b[0], offset=0, range=sz)])
+            for i, (b, sz) in enumerate([(self._win_dev, wbytes), (self._mod_dev, mbytes), (self._st_dev, sbytes)])
+        ], 0, None)
+        self._ctx = (layout, pipe, ds)
+
+    def export_states(self, windows_u32, model_u32):
+        n_win = int(windows_u32.shape[0])
+        layout, pipe, ds = self._ctx
+        wbytes = n_win * self.win_len * 4
+        mbytes = TASK_MODEL_STRIDE * 4
+        sbytes = n_win * (self.win_len - 1) * 12 * 8
+        _write_buffer(self.d, self._win_stage[1], np.ascontiguousarray(windows_u32, dtype=np.uint32))
+        _write_buffer(self.d, self._mod_stage[1], np.ascontiguousarray(model_u32, dtype=np.uint32))
+        key = ("st", n_win)
+        if key not in self._cmds:
+            cmd = self._command(); self._begin(cmd)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+            self._copy(cmd, self._win_stage[0], self._win_dev[0], wbytes)
+            self._copy(cmd, self._mod_stage[0], self._mod_dev[0], mbytes)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
+            vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
+            pdata = vk.ffi.new("uint32_t[4]", [n_win, self.win_len, 0, 0])
+            vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
+            vk.vkCmdDispatch(cmd, (n_win + 63) // 64, 1, 1)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT)
+            self._copy(cmd, self._st_dev[0], self._st_stage[0], sbytes)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_HOST_READ_BIT)
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd, [
+                (self._p_win, "replace", 0, wbytes // 4),
+                (self._p_mod, "replace", 0, mbytes // 4),
+                (self._p_st, "replace", 0, sbytes // 4),
+            ])
+            self._cmds[key] = cmd
+        submit_ms = self._submit(self._cmds[key], timeout_ns=self._fence_timeout_ns)
+        states = _read_buffer(self.d, self._st_stage[1], (n_win * (self.win_len - 1), 12, 2), np.dtype("uint32"))
+        return states, submit_ms
+

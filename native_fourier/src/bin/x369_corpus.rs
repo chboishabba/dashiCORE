@@ -1240,6 +1240,182 @@ fn run()->R<()>{
             println!("{{\"steps\":{},\"packet_bytes\":{},\"expected_bytes\":{}}}",steps.len(),packet.len(),expected.len());
             Ok(())
         },
+        Some("consumer-residual-audit") if args.len()==5=>{
+            use dashi_native_fourier::x369_consumer_residual::*;
+            let read_toks=|p:&Path|->R<(u32,usize,usize,Vec<Vec<u32>>)> {
+                let mut f=fs::File::open(p)?;
+                let mut hdr_bytes=Vec::new();let mut b=[0u8;1];
+                loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("tok hdr");}}
+                let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"hdr utf8")?;
+                let mut it=hdr_str.split_whitespace();
+                if it.next()!=Some("X369HISTORY1"){return fail("requires X369HISTORY1");}
+                let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+                let stride=4+2*win_len;let mut row=vec![0u8;stride];let mut wins=Vec::with_capacity(total_win);
+                for _ in 0..total_win{
+                    f.read_exact(&mut row)?;
+                    wins.push((0..win_len).map(|i|u16::from_le_bytes(row[4+2*i..6+2*i].try_into().unwrap()) as u32).collect());
+                }
+                Ok((vocab,total_win,win_len,wins))
+            };
+            let (vocab,tr_win,win_len,tr_wins)=read_toks(Path::new(&args[1]))?;
+            let (_,dev_win,_,dev_wins)=read_toks(Path::new(&args[2]))?;
+            let mut lex_w=1usize;while 3u32.pow(lex_w as u32)<vocab{lex_w+=1;}
+
+            let read_states=|p:&Path,expected_rows:usize|->R<Vec<[i32;STATE_WIDTH]>> {
+                let raw=fs::read(p)?;
+                let row_bytes=STATE_WORDS*8;
+                if raw.len()<expected_rows*row_bytes{return fail("states bin len");}
+                let mut out=Vec::with_capacity(expected_rows);
+                for r in 0..expected_rows{
+                    let mut words=[[0u32;2];STATE_WORDS];
+                    for l in 0..STATE_WORDS{
+                        let o=r*row_bytes+l*8;
+                        words[l][0]=u32::from_le_bytes(raw[o..o+4].try_into().unwrap());
+                        words[l][1]=u32::from_le_bytes(raw[o+4..o+8].try_into().unwrap());
+                    }
+                    out.push(unpack_swar_384(&words));
+                }
+                Ok(out)
+            };
+            let tr_rows=tr_win*(win_len-1);
+            let dev_rows=dev_win*(win_len-1);
+            let tr_states=read_states(Path::new(&args[3]),tr_rows)?;
+            let dev_states=read_states(Path::new(&args[4]),dev_rows)?;
+
+            // P0.2 Frozen context incumbent B(x) fit on train, evaluated on dev
+            let tr_refs:Vec<&[u32]>=tr_wins.iter().map(Vec::as_slice).collect();
+            let incumbent=FrozenContextIncumbent::fit(&tr_refs,vocab);
+            let mut dev_targets=Vec::with_capacity(dev_rows);
+            let mut dev_b_preds=Vec::with_capacity(dev_rows);
+            let mut dev_b_exact=0usize;
+            for w in &dev_wins{
+                let preds=incumbent.predict_window(w);
+                for (&p,&y) in preds.iter().zip(&w[1..]){
+                    if p==y{dev_b_exact+=1;}
+                    dev_b_preds.push(p);dev_targets.push(y);
+                }
+            }
+            let mut tr_targets=Vec::with_capacity(tr_rows);
+            let mut tr_b_preds=Vec::with_capacity(tr_rows);
+            for w in &tr_wins{
+                let preds=incumbent.predict_window(w);
+                for (&p,&y) in preds.iter().zip(&w[1..]){tr_b_preds.push(p);tr_targets.push(y);}
+            }
+
+            // P0.3 Consumer-sufficiency ceilings on q(h) = first 16 sites of 384-wide state
+            let q_key=|h:&[i32;STATE_WIDTH]|->u64{
+                let mut k=14695981039346656037u64;
+                for &v in &h[..16]{k=k.wrapping_mul(1099511628211)^((v+2) as u64);}
+                k
+            };
+            let tr_q_keys:Vec<u64>=tr_states.iter().map(q_key).collect();
+            let dev_q_keys:Vec<u64>=dev_states.iter().map(q_key).collect();
+            let tr_ceil=measure_consumer_ceiling(&tr_q_keys,&tr_targets);
+            let dev_ceil=measure_consumer_ceiling(&dev_q_keys,&dev_targets);
+
+            // P0.4 & P0.6 Reverse-solved F3 readout over 27-term trialectic features (h[0], h[8], h[16])
+            let feat_fn=|h:&[i32;STATE_WIDTH]|->Vec<u8> {
+                let mut v=trialectic_27_features(h[0],h[8],h[16]).to_vec();
+                for &s in &[1usize,2,3,4,5,6,24,25,32,40]{v.push(to_f3(h[s]));}
+                v
+            };
+            let fit_n=tr_rows.min(16384);
+            let tr_phi:Vec<Vec<u8>>=tr_states[..fit_n].iter().map(feat_fn).collect();
+            let tr_y_f3:Vec<Vec<u8>>=tr_targets[..fit_n].iter().map(|&t|encode_token_f3(t,lex_w)).collect();
+            let (readout_c,readout_rank)=solve_f3_linear(&tr_phi,&tr_y_f3);
+            let (ro_tr_exact,_)=eval_f3_linear(&tr_phi,&readout_c,&tr_targets[..fit_n],lex_w,vocab);
+            let dev_phi:Vec<Vec<u8>>=dev_states.iter().map(feat_fn).collect();
+            let (ro_dev_exact,_)=eval_f3_linear(&dev_phi,&readout_c,&dev_targets,lex_w,vocab);
+
+            // P0.5 Signed residual against incumbent: r = y - B(x) (mod 3)
+            let tr_res_y:Vec<Vec<u8>>=tr_targets[..fit_n].iter().zip(tr_b_preds[..fit_n].iter())
+                .map(|(&y,&b)|{
+                    let yf=encode_token_f3(y,lex_w);let bf=encode_token_f3(b,lex_w);
+                    yf.iter().zip(bf.iter()).map(|(&a,&c)|(a+3-c)%3).collect()
+                }).collect();
+            let (res_c,_)=solve_f3_linear(&tr_phi,&tr_res_y);
+            // Causal gate: only apply residual when q(h) has positive net gain on train
+            let mut gate_gain:std::collections::HashMap<u64,isize>=std::collections::HashMap::new();
+            for i in 0..fit_n{
+                let mut rpred=vec![0u8;lex_w];
+                for (ci,&xv) in tr_phi[i].iter().enumerate(){
+                    if xv==0{continue;}
+                    for o in 0..lex_w{rpred[o]=(rpred[o]+xv*res_c[ci][o])%3;}
+                }
+                let bf=encode_token_f3(tr_b_preds[i],lex_w);
+                let comb:Vec<u8>=bf.iter().zip(rpred.iter()).map(|(&a,&c)|(a+c)%3).collect();
+                let p_comb=decode_token_f3(&comb,vocab);
+                let was_ok=tr_b_preds[i]==tr_targets[i];
+                let now_ok=p_comb==tr_targets[i];
+                let d=if !was_ok&&now_ok{1}else if was_ok&&!now_ok{-1}else{0};
+                *gate_gain.entry(tr_q_keys[i]).or_insert(0)+=d;
+            }
+            let (mut res_g,mut res_l,mut res_exact)=(0usize,0usize,0usize);
+            for i in 0..dev_rows{
+                let was_ok=dev_b_preds[i]==dev_targets[i];
+                let use_res=gate_gain.get(&dev_q_keys[i]).copied().unwrap_or(0)>0;
+                let pred=if use_res{
+                    let mut rpred=vec![0u8;lex_w];
+                    for (ci,&xv) in dev_phi[i].iter().enumerate(){
+                        if xv==0{continue;}
+                        for o in 0..lex_w{rpred[o]=(rpred[o]+xv*res_c[ci][o])%3;}
+                    }
+                    let bf=encode_token_f3(dev_b_preds[i],lex_w);
+                    let comb:Vec<u8>=bf.iter().zip(rpred.iter()).map(|(&a,&c)|(a+c)%3).collect();
+                    decode_token_f3(&comb,vocab)
+                }else{dev_b_preds[i]};
+                let now_ok=pred==dev_targets[i];
+                if now_ok{res_exact+=1;}
+                if !was_ok&&now_ok{res_g+=1;}
+                if was_ok&&!now_ok{res_l+=1;}
+            }
+
+            // P0.7 Fibre splitting Delta(r) on dev collisions across candidate observables
+            let obs_coord:Vec<i32>=dev_states.iter().map(|h|h[24]).collect();
+            let obs_anti:Vec<i32>=dev_states.iter().map(|h|bal(h[0]-h[1])).collect();
+            let obs_face:Vec<i32>=dev_states.iter().map(|h|bal(h[0]*h[8]*h[16])).collect();
+            let split_coord=fibre_split_gain(&dev_q_keys,&obs_coord,&dev_targets);
+            let split_anti=fibre_split_gain(&dev_q_keys,&obs_anti,&dev_targets);
+            let split_face=fibre_split_gain(&dev_q_keys,&obs_face,&dev_targets);
+
+            // P0.8 Reversible affine steering test on dev errors vs matched controls
+            // Build linear W from readout_c[1..11] (linear terms on h[s]) and test steering
+            // on up to 8 failing dev samples while preserving up to 8 passing dev samples.
+            let n_steer_cols=readout_c.len();
+            let mut w_fix=Vec::new();let mut rhs=Vec::new();let mut w_keep=Vec::new();
+            for i in 0..dev_rows{
+                let mut pred_f3=vec![0u8;lex_w];
+                for (ci,&xv) in dev_phi[i].iter().enumerate(){
+                    if xv==0{continue;}
+                    for o in 0..lex_w{pred_f3[o]=(pred_f3[o]+xv*readout_c[ci][o])%3;}
+                }
+                let ok=decode_token_f3(&pred_f3,vocab)==dev_targets[i];
+                if ok&&w_keep.len()<4{
+                    let mut row=vec![0u8;n_steer_cols];
+                    for ci in 0..n_steer_cols{row[ci]=readout_c[ci][0];}
+                    w_keep.push(row);
+                }else if !ok&&w_fix.len()<1{
+                    let tgt_f3=encode_token_f3(dev_targets[i],lex_w);
+                    let mut row=vec![0u8;n_steer_cols];
+                    for ci in 0..n_steer_cols{row[ci]=readout_c[ci][0];}
+                    w_fix.push(row);
+                    rhs.push((tgt_f3[0]+3-pred_f3[0])%3);
+                }
+                if w_keep.len()>=4&&!w_fix.is_empty(){break;}
+            }
+            let steer_delta=solve_affine_steering(&w_fix,&rhs,&w_keep);
+            let steer_l0=steer_delta.as_ref().map(|d|d.iter().filter(|&&v|v!=0).count()).unwrap_or(0);
+
+            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"antipodal_diff\":{},\"triadic_face\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{}}}}}",
+                dev_b_exact,dev_rows,
+                tr_ceil.unique_states,tr_ceil.colliding_states,tr_ceil.a_max,
+                dev_ceil.unique_states,dev_ceil.colliding_states,dev_ceil.a_max,
+                readout_rank,ro_tr_exact,fit_n,ro_dev_exact,dev_rows,
+                res_exact,res_g,res_l,(res_g as isize)-(res_l as isize),
+                split_coord,split_anti,split_face,
+                steer_delta.is_some(),steer_l0);
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}

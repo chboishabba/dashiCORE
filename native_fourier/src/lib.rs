@@ -301,3 +301,4 @@ pub mod x369_credit_batch;
 pub mod x369_block_section;
 pub mod x369_h4_joint;
 pub mod x369_task_gpu;
+pub mod x369_consumer_residual;

@@ -1,8 +1,11 @@
 #version 450
-// GPU-owned coefficient acquisition for structured_task (WIDTH = 384 = 16*3*8).
-// Preserves exact punctured-nine trialectic gather(1/2), antipodal (i^1) T,
-// signed multi-expert routing, whole-word loss, and persistent cumulative bank.
-// One workgroup per candidate member m in 0..num_models.
+// P0.1 Correspondence-aligned GPU acquisition for structured_task (WIDTH = 384 = 16*3*8).
+// Matches TaskModel::predict / PackedTask (X369GEO1) bit-for-bit:
+// - Non-periodic input embedding: x[i] = lex_x[i] for i < lex_w, else 0
+// - Signed multi-expert routing: route[0] = r_coeff[0], route[e] = r_coeff[e] * x[r_site1]
+// - Separate per-expert histories h[e][WIDTH], updated only when route[e] != 0 with orientation s
+// - Exact readout: out[d] = bal(rc_out * h[0][rsites[d]])
+// - Whole-token loss: 1 - prod_d (pred_d == y_d ? 1 : 0)
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Windows { uint tokens[]; };
 layout(std430, binding = 1) readonly buffer Models { uint model_words[]; };
@@ -11,6 +14,7 @@ layout(push_constant) uniform Params { uint windows; uint win_len; uint num_mode
 
 const uint STRIDE = 64u;
 const uint WIDTH = 384u;
+const uint MAX_EXPERTS = 4u;
 
 shared uint s_wloss[64];
 shared uint s_tloss[64];
@@ -26,10 +30,15 @@ void main() {
     uint mb = m * STRIDE;
     uint lex_w = model_words[mb + 1u];
     uint experts = model_words[mb + 3u];
-    uint rsite0 = model_words[mb + 4u];
     uint rsite1 = model_words[mb + 5u];
-    int rc0 = int(model_words[mb + 46u]);
-    int rc1 = int(model_words[mb + 47u]);
+
+    int rc_route[4];
+    rc_route[0] = int(model_words[mb + 42u]);
+    rc_route[1] = int(model_words[mb + 43u]);
+    rc_route[2] = int(model_words[mb + 44u]);
+    rc_route[3] = int(model_words[mb + 45u]);
+
+    int rc_out = int(model_words[mb + 47u]);
     uint rsites[16];
     for (uint d = 0u; d < lex_w; d++) {
         rsites[d] = model_words[mb + 48u + d];
@@ -41,8 +50,10 @@ void main() {
 
     for (uint w = lid; w < p.windows; w += 64u) {
         uint base = w * p.win_len;
-        int h[WIDTH];
-        for (uint i = 0u; i < WIDTH; i++) h[i] = 0;
+        int h[MAX_EXPERTS][WIDTH];
+        for (uint e = 0u; e < experts; e++) {
+            for (uint i = 0u; i < WIDTH; i++) h[e][i] = 0;
+        }
 
         uint prev_tok = tokens[base];
         for (uint step = 1u; step < p.win_len; step++) {
@@ -58,45 +69,46 @@ void main() {
                 ty /= 3u;
             }
 
-            // Signed router over (h[rsite0], x[rsite1])
-            int x_r1 = lex_x[rsite1 % lex_w];
-            uint e = ((x_r1 >= 0 ? 1u : 0u) << 1u) | (h[rsite0] >= 0 ? 1u : 0u);
-            e = e % experts;
+            int xr = lex_x[rsite1 % lex_w];
+            for (uint e = 0u; e < experts; e++) {
+                int s = (e == 0u) ? bal(rc_route[0]) : bal(rc_route[e] * xr);
+                if (s == 0) continue;
 
-            uint eb = mb + 6u + e * 10u;
-            int f0 = int(model_words[eb + 0u]);
-            int f1 = int(model_words[eb + 1u]);
-            int f2 = int(model_words[eb + 2u]);
-            int f3 = int(model_words[eb + 3u]);
-            int f4 = int(model_words[eb + 4u]);
-            int f5 = int(model_words[eb + 5u]);
-            int t0 = int(model_words[eb + 6u]);
-            int t1 = int(model_words[eb + 7u]);
+                uint eb = mb + 6u + e * 10u;
+                int f0 = int(model_words[eb + 0u]);
+                int f1 = int(model_words[eb + 1u]);
+                int f2 = int(model_words[eb + 2u]);
+                int f3 = int(model_words[eb + 3u]);
+                int f4 = int(model_words[eb + 4u]);
+                int f5 = int(model_words[eb + 5u]);
+                int t0 = int(model_words[eb + 6u]);
+                int t1 = int(model_words[eb + 7u]);
 
-            int y_vec[WIDTH];
-            for (uint i = 0u; i < WIDTH; i++) {
-                uint blk = (i / 24u) * 24u;
-                uint lane = i / 8u;
-                uint pt = i % 8u;
-                uint i_g1 = blk + 8u * ((lane + 1u) % 3u) + pt;
-                uint i_g2 = blk + 8u * ((lane + 2u) % 3u) + pt;
-                int x0 = lex_x[i % lex_w];
-                int x1 = lex_x[i_g1 % lex_w];
-                int x2 = lex_x[i_g2 % lex_w];
-                int hi = h[i];
-                y_vec[i] = bal(f0 * x0 + f1 * x1 + f2 * x2 + f3 * (x0 * hi) + f4 * (x1 * hi) + f5 * (x2 * hi));
+                int y_vec[WIDTH];
+                for (uint i = 0u; i < WIDTH; i++) {
+                    uint blk = (i / 24u) * 24u;
+                    uint lane = i / 8u;
+                    uint pt = i % 8u;
+                    uint i_g1 = blk + 8u * ((lane + 1u) % 3u) + pt;
+                    uint i_g2 = blk + 8u * ((lane + 2u) % 3u) + pt;
+                    int x0 = (i < lex_w) ? (s * lex_x[i]) : 0;
+                    int x1 = (i_g1 < lex_w) ? (s * lex_x[i_g1]) : 0;
+                    int x2 = (i_g2 < lex_w) ? (s * lex_x[i_g2]) : 0;
+                    int hi = s * h[e][i];
+                    y_vec[i] = bal(f0 * x0 + f1 * x1 + f2 * x2 + f3 * (x0 * hi) + f4 * (x1 * hi) + f5 * (x2 * hi));
+                }
+
+                int next_h[WIDTH];
+                for (uint i = 0u; i < WIDTH; i++) {
+                    int h_anti = s * h[e][i ^ 1u];
+                    next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+                }
+                for (uint i = 0u; i < WIDTH; i++) h[e][i] = next_h[i];
             }
-
-            int next_h[WIDTH];
-            for (uint i = 0u; i < WIDTH; i++) {
-                int h_anti = h[i ^ 1u];
-                next_h[i] = bal(t0 * h_anti + t1 * y_vec[i]);
-            }
-            for (uint i = 0u; i < WIDTH; i++) h[i] = next_h[i];
 
             bool all_match = true;
             for (uint d = 0u; d < lex_w; d++) {
-                int pred = bal(rc0 + rc1 * h[rsites[d]]);
+                int pred = bal(rc_out * h[0][rsites[d]]);
                 if (pred != lex_y[d]) {
                     all_match = false;
                     tloss += 1u;

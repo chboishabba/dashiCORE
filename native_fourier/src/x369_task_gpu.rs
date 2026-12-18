@@ -175,7 +175,8 @@ impl TaskGpuModel {
     }
 
     /// Exact Rust mirror of `x369_ternary_structured_acquire.comp` (384 = 16*3*8
-    /// punctured-nine trialectic gather(1/2), antipodal (i^1) T, whole-word loss).
+    /// punctured-nine trialectic gather(1/2), antipodal (i^1) T, signed multi-expert
+    /// routing, non-periodic input embedding, and whole-word loss).
     pub fn eval_structured_window(&self, window: &[u32]) -> TaskGpuMetrics {
         let mut m = TaskGpuMetrics::default();
         if window.len() < 2 {
@@ -184,12 +185,16 @@ impl TaskGpuModel {
         let width = self.width().min(TASK_MAX_WIDTH);
         let lex_w = self.lexical_width();
         let experts = self.experts();
-        let rsite0 = self.words[4] as usize;
         let rsite1 = self.words[5] as usize;
-        let rc0 = self.words[46] as i32;
-        let rc1 = self.words[47] as i32;
+        let rc_route = [
+            self.words[42] as i32,
+            self.words[43] as i32,
+            self.words[44] as i32,
+            self.words[45] as i32,
+        ];
+        let rc_out = self.words[47] as i32;
 
-        let mut h = [0i32; TASK_MAX_WIDTH];
+        let mut h = [[0i32; TASK_MAX_WIDTH]; TASK_MAX_EXPERTS];
         let mut prev_tok = window[0];
         for &cur_tok in &window[1..] {
             let mut lex_x = [0i32; 16];
@@ -201,39 +206,45 @@ impl TaskGpuModel {
                 tx /= 3;
                 ty /= 3;
             }
-            let x_r1 = lex_x[rsite1 % lex_w];
-            let e = ((((x_r1 >= 0) as usize) << 1) | ((h[rsite0] >= 0) as usize)) % experts;
-            let eb = 6 + e * 10;
-            let f = [
-                self.words[eb] as i32, self.words[eb + 1] as i32, self.words[eb + 2] as i32,
-                self.words[eb + 3] as i32, self.words[eb + 4] as i32, self.words[eb + 5] as i32,
-            ];
-            let t0 = self.words[eb + 6] as i32;
-            let t1 = self.words[eb + 7] as i32;
+            let xr = lex_x[rsite1 % lex_w];
+            for e in 0..experts {
+                let s = if e == 0 { bal(rc_route[0]) } else { bal(rc_route[e] * xr) };
+                if s == 0 {
+                    continue;
+                }
+                let eb = 6 + e * 10;
+                let f = [
+                    self.words[eb] as i32, self.words[eb + 1] as i32, self.words[eb + 2] as i32,
+                    self.words[eb + 3] as i32, self.words[eb + 4] as i32, self.words[eb + 5] as i32,
+                ];
+                let t0 = self.words[eb + 6] as i32;
+                let t1 = self.words[eb + 7] as i32;
 
-            let mut y_vec = [0i32; TASK_MAX_WIDTH];
-            for i in 0..width {
-                let blk = (i / 24) * 24;
-                let lane = i / 8;
-                let pt = i % 8;
-                let i_g1 = blk + 8 * ((lane + 1) % 3) + pt;
-                let i_g2 = blk + 8 * ((lane + 2) % 3) + pt;
-                let x0 = lex_x[i % lex_w];
-                let x1 = lex_x[i_g1 % lex_w];
-                let x2 = lex_x[i_g2 % lex_w];
-                let hi = h[i];
-                y_vec[i] = bal(f[0] * x0 + f[1] * x1 + f[2] * x2 + f[3] * (x0 * hi) + f[4] * (x1 * hi) + f[5] * (x2 * hi));
+                let mut y_vec = [0i32; TASK_MAX_WIDTH];
+                for i in 0..width {
+                    let blk = (i / 24) * 24;
+                    let lane = i / 8;
+                    let pt = i % 8;
+                    let i_g1 = blk + 8 * ((lane + 1) % 3) + pt;
+                    let i_g2 = blk + 8 * ((lane + 2) % 3) + pt;
+                    let x0 = if i < lex_w { s * lex_x[i] } else { 0 };
+                    let x1 = if i_g1 < lex_w { s * lex_x[i_g1] } else { 0 };
+                    let x2 = if i_g2 < lex_w { s * lex_x[i_g2] } else { 0 };
+                    let hi = s * h[e][i];
+                    y_vec[i] = bal(f[0] * x0 + f[1] * x1 + f[2] * x2 + f[3] * (x0 * hi) + f[4] * (x1 * hi) + f[5] * (x2 * hi));
+                }
+                let mut next_h = [0i32; TASK_MAX_WIDTH];
+                for i in 0..width {
+                    let h_anti = s * h[e][i ^ 1];
+                    next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+                }
+                h[e][..width].copy_from_slice(&next_h[..width]);
             }
-            let mut next_h = [0i32; TASK_MAX_WIDTH];
-            for i in 0..width {
-                next_h[i] = bal(t0 * h[i ^ 1] + t1 * y_vec[i]);
-            }
-            h[..width].copy_from_slice(&next_h[..width]);
 
             let mut all_match = true;
             for d in 0..lex_w {
                 let site = self.words[48 + d] as usize;
-                let pred = bal(rc0 + rc1 * h[site]);
+                let pred = bal(rc_out * h[0][site]);
                 if pred != lex_y[d] {
                     all_match = false;
                     m.trit_loss += 1;
@@ -251,14 +262,12 @@ impl TaskGpuModel {
     }
 }
 
-/// Lower a `TaskGpuModel`'s learned `structured_task` expert coefficients into
-/// the formal `structured_task` `TaskArchitecture` + `TaskModel` + `PackedTask`
-/// (`X369GEO1` dispatch packet & reference trace for `verify_admitted`).
-pub fn lower_structured_packed(model: &TaskGpuModel, steps: &[u32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// Lower a `TaskGpuModel` into the exact corresponding `structured_task` `TaskModel`.
+pub fn lower_structured_task_model(model: &TaskGpuModel) -> Result<(crate::x369_task::TaskArchitecture, crate::x369_task::TaskModel), String> {
     use crate::x369::Field;
     use crate::x369_junction_learning::{Score, Work};
     use crate::x369_task::{Binding, TokenCodebook};
-    use crate::x369_task::geometry::{structured_task, PackedTask};
+    use crate::x369_task::geometry::structured_task;
 
     let width = model.width();
     let lex_w = model.lexical_width();
@@ -272,7 +281,8 @@ pub fn lower_structured_packed(model: &TaskGpuModel, steps: &[u32]) -> Result<(V
     let in_entries: Vec<(u32, Field)> = (0..vocab)
         .map(|id| {
             let lx = encode_lex(id);
-            let trits: Vec<i8> = (0..width).map(|i| lx[i % lex_w]).collect();
+            let mut trits = vec![0i8; width];
+            trits[..lex_w].copy_from_slice(&lx);
             Field::from_trits(&trits).map(|f| (id, f))
         })
         .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
@@ -283,7 +293,8 @@ pub fn lower_structured_packed(model: &TaskGpuModel, steps: &[u32]) -> Result<(V
     let input_cb = TokenCodebook::new(in_entries).map_err(|e| e.to_string())?;
     let output_cb = TokenCodebook::new(out_entries).map_err(|e| e.to_string())?;
 
-    let route = vec![(0..experts).map(|e| if e == 0 { Binding::Constant(1) } else { Binding::Constant(0) }).collect()];
+    let rsite1 = (model.words[5] as usize) % lex_w;
+    let route = vec![(0..experts).map(|e| if e == 0 { Binding::Constant(1) } else { Binding::Input(rsite1) }).collect()];
     let readout = vec![(0..lex_w)
         .map(|d| Binding::History { expert: 0, site: model.words[48 + d] as usize })
         .collect()];
@@ -298,14 +309,23 @@ pub fn lower_structured_packed(model: &TaskGpuModel, steps: &[u32]) -> Result<(V
         for _ in 0..width { coeffs.push(t.clone()); }
     }
     for e in 0..experts {
-        coeffs.push(vec![if e == 0 { 1 } else { 0 }]);
+        let rc = (model.words[42 + e] as i32).clamp(-1, 1) as i8;
+        coeffs.push(vec![rc]);
     }
-    let rc1 = (model.words[47] as i32).clamp(-1, 1) as i8;
+    let rc_out = (model.words[47] as i32).clamp(-1, 1) as i8;
     for _ in 0..lex_w {
-        coeffs.push(vec![rc1]);
+        coeffs.push(vec![rc_out]);
     }
 
     let tm = arch.lower_member(&coeffs, Score { loss: 0, count: None }, Work { cells: 0, operations: 0, peak_scope: 0 }).map_err(|e| e.to_string())?;
+    Ok((arch, tm))
+}
+
+/// Lower a `TaskGpuModel` into `PackedTask` (`X369GEO1` dispatch packet & reference trace).
+pub fn lower_structured_packed(model: &TaskGpuModel, steps: &[u32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use crate::x369::Field;
+    use crate::x369_task::geometry::PackedTask;
+    let (arch, tm) = lower_structured_task_model(model)?;
     let packed = PackedTask::compile(&tm).map_err(|e| e.to_string())?;
     let h = arch.reset_history().map_err(|e| e.to_string())?;
     let xs: Vec<Field> = steps.iter().map(|&tok| arch.input_codes.encode(tok)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
@@ -389,5 +409,44 @@ mod tests {
         let met = m.eval_window(&w);
         assert_eq!(met.exact_tokens, 2);
         assert_eq!(m.generate(&[4u32], 2), vec![4u32, 4u32]);
+    }
+
+    #[test]
+    fn structured_gpu_matches_packed_task_model_bit_for_bit() {
+        let mut words = [0u32; TASK_MODEL_STRIDE];
+        words[0] = 384;
+        words[1] = 3;
+        words[2] = 27;
+        words[3] = 4;
+        words[5] = 1; // route input site
+        for e in 0..4 {
+            let eb = 6 + e * 10;
+            words[eb + 0] = 1u32; // f0 = +1
+            words[eb + 1] = (-1i32) as u32; // f1 = -1
+            words[eb + 6] = 1u32; // t0 = +1
+            words[eb + 7] = 1u32; // t1 = +1
+        }
+        words[42] = 1u32; // e=0 always +1
+        words[43] = (-1i32) as u32; // e=1 signed
+        words[44] = 1u32; // e=2 signed
+        words[45] = 0u32; // e=3 inactive
+        words[47] = 1u32; // rc_out = +1
+        words[48] = 0; words[49] = 1; words[50] = 2;
+
+        let gpu_m = TaskGpuModel::from_words(&words).unwrap();
+        let (arch, tm) = lower_structured_task_model(&gpu_m).unwrap();
+        let window = [5u32, 17u32, 9u32, 22u32, 1u32, 14u32];
+        let gpu_met = gpu_m.eval_structured_window(&window);
+
+        let mut h = arch.reset_history().unwrap();
+        let mut tm_exact = 0u64;
+        let mut tm_wloss = 0u64;
+        for pair in window.windows(2) {
+            let p = tm.predict(pair[0], &h).unwrap();
+            if p.token == Some(pair[1]) { tm_exact += 1; } else { tm_wloss += 1; }
+            h = p.next_history;
+        }
+        assert_eq!(gpu_met.exact_tokens, tm_exact);
+        assert_eq!(gpu_met.whole_token_loss, tm_wloss);
     }
 }
