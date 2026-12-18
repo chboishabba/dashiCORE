@@ -1115,6 +1115,126 @@ class ResidentQuotientTrain(ResidentFourier):
         ], 0, None)
         self._ctx = (layout, pipe, ds)
 
+        # Build resident apply pipeline (table + grad_buf in VRAM)
+        code_ap, _ = build("x369_ternary_quotient_apply", "u32")
+        b2 = [vk.VkDescriptorSetLayoutBinding(
+            binding=i, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount=1, stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(2)]
+        sl_ap = self._own(vk.vkCreateDescriptorSetLayout(d, vk.VkDescriptorSetLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount=2, pBindings=b2), None), vk.vkDestroyDescriptorSetLayout)
+        layout_ap = self._own(vk.vkCreatePipelineLayout(d, vk.VkPipelineLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            setLayoutCount=1, pSetLayouts=[sl_ap], pushConstantRangeCount=1,
+            pPushConstantRanges=[vk.VkPushConstantRange(
+                stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT, offset=0, size=16)]), None),
+            vk.vkDestroyPipelineLayout)
+        dpool_ap = self._own(vk.vkCreateDescriptorPool(d, vk.VkDescriptorPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=1, poolSizeCount=1,
+            pPoolSizes=[vk.VkDescriptorPoolSize(
+                type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount=2)]), None),
+            vk.vkDestroyDescriptorPool)
+        ds_ap = vk.vkAllocateDescriptorSets(d, vk.VkDescriptorSetAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool=dpool_ap, descriptorSetCount=1, pSetLayouts=[sl_ap]))[0]
+        mod_ap = self._own(vk.vkCreateShaderModule(d, vk.VkShaderModuleCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            codeSize=len(code_ap), pCode=code_ap), None), vk.vkDestroyShaderModule)
+        pipe_ap = self._own(vk.vkCreateComputePipelines(d, vk.VK_NULL_HANDLE, 1, [vk.VkComputePipelineCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage=vk.VkPipelineShaderStageCreateInfo(
+                sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT, module=mod_ap, pName=ent),
+            layout=layout_ap)], None)[0], vk.vkDestroyPipeline)
+        vk.vkUpdateDescriptorSets(d, 2, [
+            vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstSet=ds_ap, dstBinding=i, descriptorCount=1,
+                descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=b[0], offset=0, range=sz)])
+            for i, (b, sz) in enumerate([(self._t_dev, tbytes), (self._g_dev, gbytes)])
+        ], 0, None)
+        self._ctx_ap = (layout_ap, pipe_ap, ds_ap)
+
+    def zero_grads(self, num_mats):
+        gbytes = max(1, int(num_mats)) * 512 * 4
+        _write_buffer(self.d, self._g_stage[1], np.zeros((max(1, int(num_mats)) * 512,), dtype=np.int32))
+        cmd = self._command(); self._begin(cmd)
+        self._copy(cmd, self._g_stage[0], self._g_dev[0], gbytes)
+        self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+        vk.vkEndCommandBuffer(cmd)
+        self._record_prefix_effects(cmd, [(self._p_g, "replace", 0, gbytes // 4)])
+        self._submit(cmd, timeout_ns=self._fence_timeout_ns)
+
+    def train_batch_resident(self, states_u32, targets_u32, mask, table_cap_u32, domain_id=0):
+        n_rows = int(targets_u32.shape[0])
+        if n_rows > self.max_rows:
+            raise ValueError("batch exceeds QuotientTrain allocation")
+        layout, pipe, ds = self._ctx
+        sbytes = n_rows * 12 * 8
+        ybytes = n_rows * 4
+        _write_buffer(self.d, self._st_stage[1], np.ascontiguousarray(states_u32, dtype=np.uint32))
+        _write_buffer(self.d, self._y_stage[1], np.ascontiguousarray(targets_u32, dtype=np.uint32))
+        key = ("qtr", n_rows, int(mask), int(table_cap_u32), int(domain_id))
+        if key not in self._cmds:
+            cmd = self._command(); self._begin(cmd)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+            self._copy(cmd, self._st_stage[0], self._st_dev[0], sbytes)
+            self._copy(cmd, self._y_stage[0], self._y_dev[0], ybytes)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
+            vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
+            pdata = vk.ffi.new("uint32_t[4]", [n_rows, int(mask), int(table_cap_u32), int(domain_id)])
+            vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
+            vk.vkCmdDispatch(cmd, max(1, (n_rows + 63) // 64), 1, 1)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd, [
+                (self._p_st, "replace", 0, sbytes // 4),
+                (self._p_y, "replace", 0, ybytes // 4),
+            ])
+            self._cmds[key] = cmd
+        return self._submit(self._cmds[key], timeout_ns=self._fence_timeout_ns)
+
+    def apply_epoch(self, num_mats, table_cap_u32, thresh=4):
+        layout_ap, pipe_ap, ds_ap = self._ctx_ap
+        total_words = int(num_mats) * 32
+        key = ("qta", int(num_mats), int(table_cap_u32), int(thresh))
+        if key not in self._cmds:
+            cmd = self._command(); self._begin(cmd)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe_ap)
+            vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout_ap, 0, 1, [ds_ap], 0, None)
+            pdata = vk.ffi.new("uint32_t[4]", [int(num_mats), int(table_cap_u32), int(thresh) & 0xffffffff, 0])
+            vk.vkCmdPushConstants(cmd, layout_ap, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
+            vk.vkCmdDispatch(cmd, max(1, (total_words + 63) // 64), 1, 1)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd, [(self._p_t, "replace", 0, 1)])
+            self._cmds[key] = cmd
+        return self._submit(self._cmds[key], timeout_ns=self._fence_timeout_ns)
+
+    def download_table(self, tlen):
+        tbytes = int(tlen) * 4
+        cmd = self._command(); self._begin(cmd)
+        self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT)
+        self._copy(cmd, self._t_dev[0], self._t_stage[0], tbytes)
+        self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT,
+                      vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_HOST_READ_BIT)
+        vk.vkEndCommandBuffer(cmd)
+        self._record_prefix_effects(cmd, [(self._p_t, "replace", 0, tbytes // 4)])
+        ms = self._submit(cmd, timeout_ns=self._fence_timeout_ns)
+        tbl = _read_buffer(self.d, self._t_stage[1], (int(tlen),), np.dtype("uint32")).copy()
+        return tbl, ms
+
     def upload_table(self, table_u32):
         tlen = int(table_u32.shape[0])
         if tlen > self.table_u32_len:
@@ -1995,6 +2115,126 @@ class ResidentQuotientTrain(ResidentFourier):
                                          (self._t_dev, tbytes), (self._g_dev, gbytes)])
         ], 0, None)
         self._ctx = (layout, pipe, ds)
+
+        # Build resident apply pipeline (table + grad_buf in VRAM)
+        code_ap, _ = build("x369_ternary_quotient_apply", "u32")
+        b2 = [vk.VkDescriptorSetLayoutBinding(
+            binding=i, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount=1, stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in range(2)]
+        sl_ap = self._own(vk.vkCreateDescriptorSetLayout(d, vk.VkDescriptorSetLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount=2, pBindings=b2), None), vk.vkDestroyDescriptorSetLayout)
+        layout_ap = self._own(vk.vkCreatePipelineLayout(d, vk.VkPipelineLayoutCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            setLayoutCount=1, pSetLayouts=[sl_ap], pushConstantRangeCount=1,
+            pPushConstantRanges=[vk.VkPushConstantRange(
+                stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT, offset=0, size=16)]), None),
+            vk.vkDestroyPipelineLayout)
+        dpool_ap = self._own(vk.vkCreateDescriptorPool(d, vk.VkDescriptorPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=1, poolSizeCount=1,
+            pPoolSizes=[vk.VkDescriptorPoolSize(
+                type=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount=2)]), None),
+            vk.vkDestroyDescriptorPool)
+        ds_ap = vk.vkAllocateDescriptorSets(d, vk.VkDescriptorSetAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool=dpool_ap, descriptorSetCount=1, pSetLayouts=[sl_ap]))[0]
+        mod_ap = self._own(vk.vkCreateShaderModule(d, vk.VkShaderModuleCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            codeSize=len(code_ap), pCode=code_ap), None), vk.vkDestroyShaderModule)
+        pipe_ap = self._own(vk.vkCreateComputePipelines(d, vk.VK_NULL_HANDLE, 1, [vk.VkComputePipelineCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            stage=vk.VkPipelineShaderStageCreateInfo(
+                sType=vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage=vk.VK_SHADER_STAGE_COMPUTE_BIT, module=mod_ap, pName=ent),
+            layout=layout_ap)], None)[0], vk.vkDestroyPipeline)
+        vk.vkUpdateDescriptorSets(d, 2, [
+            vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstSet=ds_ap, dstBinding=i, descriptorCount=1,
+                descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo=[vk.VkDescriptorBufferInfo(buffer=b[0], offset=0, range=sz)])
+            for i, (b, sz) in enumerate([(self._t_dev, tbytes), (self._g_dev, gbytes)])
+        ], 0, None)
+        self._ctx_ap = (layout_ap, pipe_ap, ds_ap)
+
+    def zero_grads(self, num_mats):
+        gbytes = max(1, int(num_mats)) * 512 * 4
+        _write_buffer(self.d, self._g_stage[1], np.zeros((max(1, int(num_mats)) * 512,), dtype=np.int32))
+        cmd = self._command(); self._begin(cmd)
+        self._copy(cmd, self._g_stage[0], self._g_dev[0], gbytes)
+        self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+        vk.vkEndCommandBuffer(cmd)
+        self._record_prefix_effects(cmd, [(self._p_g, "replace", 0, gbytes // 4)])
+        self._submit(cmd, timeout_ns=self._fence_timeout_ns)
+
+    def train_batch_resident(self, states_u32, targets_u32, mask, table_cap_u32, domain_id=0):
+        n_rows = int(targets_u32.shape[0])
+        if n_rows > self.max_rows:
+            raise ValueError("batch exceeds QuotientTrain allocation")
+        layout, pipe, ds = self._ctx
+        sbytes = n_rows * 12 * 8
+        ybytes = n_rows * 4
+        _write_buffer(self.d, self._st_stage[1], np.ascontiguousarray(states_u32, dtype=np.uint32))
+        _write_buffer(self.d, self._y_stage[1], np.ascontiguousarray(targets_u32, dtype=np.uint32))
+        key = ("qtr", n_rows, int(mask), int(table_cap_u32), int(domain_id))
+        if key not in self._cmds:
+            cmd = self._command(); self._begin(cmd)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT)
+            self._copy(cmd, self._st_stage[0], self._st_dev[0], sbytes)
+            self._copy(cmd, self._y_stage[0], self._y_dev[0], ybytes)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
+            vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
+            pdata = vk.ffi.new("uint32_t[4]", [n_rows, int(mask), int(table_cap_u32), int(domain_id)])
+            vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
+            vk.vkCmdDispatch(cmd, max(1, (n_rows + 63) // 64), 1, 1)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd, [
+                (self._p_st, "replace", 0, sbytes // 4),
+                (self._p_y, "replace", 0, ybytes // 4),
+            ])
+            self._cmds[key] = cmd
+        return self._submit(self._cmds[key], timeout_ns=self._fence_timeout_ns)
+
+    def apply_epoch(self, num_mats, table_cap_u32, thresh=4):
+        layout_ap, pipe_ap, ds_ap = self._ctx_ap
+        total_words = int(num_mats) * 32
+        key = ("qta", int(num_mats), int(table_cap_u32), int(thresh))
+        if key not in self._cmds:
+            cmd = self._command(); self._begin(cmd)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe_ap)
+            vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout_ap, 0, 1, [ds_ap], 0, None)
+            pdata = vk.ffi.new("uint32_t[4]", [int(num_mats), int(table_cap_u32), int(thresh) & 0xffffffff, 0])
+            vk.vkCmdPushConstants(cmd, layout_ap, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
+            vk.vkCmdDispatch(cmd, max(1, (total_words + 63) // 64), 1, 1)
+            self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+            vk.vkEndCommandBuffer(cmd)
+            self._record_prefix_effects(cmd, [(self._p_t, "replace", 0, 1)])
+            self._cmds[key] = cmd
+        return self._submit(self._cmds[key], timeout_ns=self._fence_timeout_ns)
+
+    def download_table(self, tlen):
+        tbytes = int(tlen) * 4
+        cmd = self._command(); self._begin(cmd)
+        self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT)
+        self._copy(cmd, self._t_dev[0], self._t_stage[0], tbytes)
+        self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT,
+                      vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_HOST_READ_BIT)
+        vk.vkEndCommandBuffer(cmd)
+        self._record_prefix_effects(cmd, [(self._p_t, "replace", 0, tbytes // 4)])
+        ms = self._submit(cmd, timeout_ns=self._fence_timeout_ns)
+        tbl = _read_buffer(self.d, self._t_stage[1], (int(tlen),), np.dtype("uint32")).copy()
+        return tbl, ms
 
     def upload_table(self, table_u32):
         tlen = int(table_u32.shape[0])

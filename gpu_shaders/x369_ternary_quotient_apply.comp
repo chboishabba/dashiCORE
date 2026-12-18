@@ -1,0 +1,37 @@
+#version 450
+// GPU-resident damped ternary weight update for QuotientCode F3 matrices.
+// Reads accumulated grad_buf[mat_idx * 512 + f], decays grad_buf by half (momentum),
+// and updates packed 2-bit ternary weights in table[table_cap_u32 + mat_idx * 36 + 4 + w_idx] in-place.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer HashTable { uint table[]; };
+layout(std430, binding = 1) buffer GradBuf { int grad_buf[]; };
+layout(push_constant) uniform Params { uint num_mats; uint table_cap_u32; int thresh; uint pad; } p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total_words = p.num_mats * 32u;
+    if (gid >= total_words) return;
+
+    uint mat_idx = gid / 32u;
+    uint w_idx = gid % 32u;
+    uint off = p.table_cap_u32 + mat_idx * 36u + 4u + w_idx;
+    uint old_word = table[off];
+    uint new_word = 0u;
+    uint gbase = mat_idx * 512u + w_idx * 16u;
+
+    for (uint k = 0u; k < 16u; k++) {
+        int g = grad_buf[gbase + k];
+        uint old_wc = (old_word >> (k * 2u)) & 3u;
+        int old_w = (old_wc == 1u) ? 1 : ((old_wc == 2u) ? -1 : 0);
+        uint new_wc = old_wc;
+        if (g >= p.thresh) {
+            new_wc = (old_w < 0) ? 0u : 1u;
+        } else if (g <= -p.thresh) {
+            new_wc = (old_w > 0) ? 0u : 2u;
+        }
+        new_word |= (new_wc << (k * 2u));
+        // Momentum decay in VRAM (halve accumulated gradient)
+        grad_buf[gbase + k] = g / 2;
+    }
+    table[off] = new_word;
+}
