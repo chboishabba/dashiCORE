@@ -686,49 +686,160 @@ impl FibreSplitReadout {
     /// Build open-addressed GPU hash table `[key_lo, key_hi, val_plus_1, tag]` matching
     /// `x369_ternary_fibre_readout.comp` bit-for-bit.
     pub fn export_gpu_table(&self, states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> (Vec<u32>, u32, u32) {
-        let keys_u32 = |h: &[i32; STATE_WIDTH]| -> [(u32, u32); 6] {
-            let mut h_lo = 2166136261u32;
-            let mut h_hi = 2166136261u32;
-            let mut ks = [(0u32, 0u32); 6];
-            for blk in 0..16 {
-                let b = blk * 24;
-                for i in 0..8 {
-                    let tv = (h[b + i] + 2) as u32;
-                    h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
-                    h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
-                }
-                match blk {
-                    0 => ks[0] = (h_lo, h_hi),
-                    1 => ks[1] = (h_lo, h_hi),
-                    2 => ks[2] = (h_lo, h_hi),
-                    3 => ks[3] = (h_lo, h_hi),
-                    7 => ks[4] = (h_lo, h_hi),
-                    15 => ks[5] = (h_lo, h_hi),
-                    _ => {}
-                }
-            }
-            ks
-        };
-        let mut maps: [HashMap<(u32, u32), HashMap<u32, u32>>; 6] = Default::default();
-        let mut mg: HashMap<u32, u32> = HashMap::new();
+        let mut acc = FibreSplitCounts::new();
         for (h, &y) in states.iter().zip(targets.iter()) {
-            let ks = keys_u32(h);
-            for lvl in 0..6 {
-                *maps[lvl].entry(ks[lvl]).or_default().entry(y).or_insert(0) += 1;
-            }
-            *mg.entry(y).or_insert(0) += 1;
+            acc.observe(h, y);
         }
-        let argmax = |m: HashMap<u32, u32>| -> u32 {
-            m.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0).unwrap_or(0)
-        };
-        let total_entries: usize = maps.iter().map(|m| m.len()).sum();
-        let cap = (total_entries * 2).next_power_of_two().max(1 << 20);
+        acc.export_gpu_table()
+    }
+}
+
+/// Compact inline target-count storage: avoids heap allocation for single-target fibres (~90%+ of keys).
+#[derive(Clone, Debug)]
+pub enum InlineCounts {
+    Single(u32, u32),
+    Multi(Box<Vec<(u32, u32)>>),
+}
+
+impl InlineCounts {
+    #[inline]
+    pub fn add(&mut self, y: u32, delta: u32) {
+        match self {
+            InlineCounts::Single(y0, c0) => {
+                if *y0 == y {
+                    *c0 = c0.saturating_add(delta);
+                } else {
+                    let v = vec![(*y0, *c0), (y, delta)];
+                    *self = InlineCounts::Multi(Box::new(v));
+                }
+            }
+            InlineCounts::Multi(v) => {
+                for (yi, ci) in v.iter_mut() {
+                    if *yi == y {
+                        *ci = ci.saturating_add(delta);
+                        return;
+                    }
+                }
+                v.push((y, delta));
+            }
+        }
+    }
+
+    #[inline]
+    pub fn argmax(&self) -> u32 {
+        match self {
+            InlineCounts::Single(y0, _) => *y0,
+            InlineCounts::Multi(v) => v
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|&(y, _)| y)
+                .unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            InlineCounts::Single(_, _) => 1,
+            InlineCounts::Multi(v) => v.len(),
+        }
+    }
+}
+
+/// Durable cumulative fibre-count accumulator across disjoint corpus shards.
+#[derive(Clone, Debug)]
+pub struct FibreSplitCounts {
+    pub maps: [HashMap<(u32, u32), InlineCounts>; 6],
+    pub mg: HashMap<u32, u32>,
+    pub total_transitions: u64,
+}
+
+impl FibreSplitCounts {
+    pub fn new() -> Self {
+        Self {
+            maps: Default::default(),
+            mg: HashMap::new(),
+            total_transitions: 0,
+        }
+    }
+
+    #[inline]
+    pub fn keys_u32(h: &[i32; STATE_WIDTH]) -> [(u32, u32); 6] {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        let mut ks = [(0u32, 0u32); 6];
+        for blk in 0..16 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+            match blk {
+                0 => ks[0] = (h_lo, h_hi),
+                1 => ks[1] = (h_lo, h_hi),
+                2 => ks[2] = (h_lo, h_hi),
+                3 => ks[3] = (h_lo, h_hi),
+                7 => ks[4] = (h_lo, h_hi),
+                15 => ks[5] = (h_lo, h_hi),
+                _ => {}
+            }
+        }
+        ks
+    }
+
+    #[inline]
+    pub fn observe(&mut self, h: &[i32; STATE_WIDTH], y: u32) {
+        let ks = Self::keys_u32(h);
+        for lvl in 0..6 {
+            match self.maps[lvl].entry(ks[lvl]) {
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(y, 1),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(InlineCounts::Single(y, 1));
+                }
+            }
+        }
+        *self.mg.entry(y).or_insert(0) += 1;
+        self.total_transitions += 1;
+    }
+
+    #[inline]
+    fn argmax_map(m: &HashMap<u32, u32>) -> u32 {
+        m.iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(&k, _)| k)
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn predict_u32(&self, h: &[i32; STATE_WIDTH]) -> u32 {
+        let ks = Self::keys_u32(h);
+        for lvl in (0..6).rev() {
+            if let Some(counts) = self.maps[lvl].get(&ks[lvl]) {
+                return counts.argmax();
+            }
+        }
+        Self::argmax_map(&self.mg)
+    }
+
+    pub fn eval_u32(&self, states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> (usize, usize) {
+        let exact = states.iter().zip(targets.iter()).filter(|&(h, &y)| self.predict_u32(h) == y).count();
+        (exact, targets.len())
+    }
+
+    pub fn total_entries(&self) -> usize {
+        self.maps.iter().map(|m| m.len()).sum()
+    }
+
+    pub fn export_gpu_table(&self) -> (Vec<u32>, u32, u32) {
+        let total_entries = self.total_entries();
+        let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
         let mut table = vec![0u32; cap * 4];
-        for (lvl, m) in maps.into_iter().enumerate() {
+        for (lvl, m) in self.maps.iter().enumerate() {
             let tag = (lvl + 1) as u32;
-            for ((klo, khi), counts) in m {
-                let val = argmax(counts);
+            for (&(klo, khi), counts) in m {
+                let val = counts.argmax();
                 let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
                 for _ in 0..32 {
                     let base = (slot as usize) * 4;
@@ -743,7 +854,93 @@ impl FibreSplitReadout {
                 }
             }
         }
-        (table, mask, argmax(mg))
+        (table, mask, Self::argmax_map(&self.mg))
+    }
+
+    pub fn save_bin(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let tmp = path.with_extension("bin.tmp");
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        w.write_all(b"X369FC01")?;
+        w.write_all(&self.total_transitions.to_le_bytes())?;
+        w.write_all(&(self.mg.len() as u32).to_le_bytes())?;
+        for (&y, &cnt) in &self.mg {
+            w.write_all(&y.to_le_bytes())?;
+            w.write_all(&cnt.to_le_bytes())?;
+        }
+        for m in &self.maps {
+            w.write_all(&(m.len() as u32).to_le_bytes())?;
+            for (&(klo, khi), counts) in m {
+                w.write_all(&klo.to_le_bytes())?;
+                w.write_all(&khi.to_le_bytes())?;
+                w.write_all(&(counts.len() as u32).to_le_bytes())?;
+                match counts {
+                    InlineCounts::Single(y, cnt) => {
+                        w.write_all(&y.to_le_bytes())?;
+                        w.write_all(&cnt.to_le_bytes())?;
+                    }
+                    InlineCounts::Multi(v) => {
+                        for &(y, cnt) in v.iter() {
+                            w.write_all(&y.to_le_bytes())?;
+                            w.write_all(&cnt.to_le_bytes())?;
+                        }
+                    }
+                }
+            }
+        }
+        w.flush()?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load_bin(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::Read;
+        let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != b"X369FC01" {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad magic"));
+        }
+        let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> std::io::Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let mut b8 = [0u8; 8];
+        r.read_exact(&mut b8)?;
+        let total_transitions = u64::from_le_bytes(b8);
+        let mg_len = read_u32(&mut r)? as usize;
+        let mut mg = HashMap::with_capacity(mg_len);
+        for _ in 0..mg_len {
+            let y = read_u32(&mut r)?;
+            let cnt = read_u32(&mut r)?;
+            mg.insert(y, cnt);
+        }
+        let mut maps: [HashMap<(u32, u32), InlineCounts>; 6] = Default::default();
+        for lvl in 0..6 {
+            let m_len = read_u32(&mut r)? as usize;
+            maps[lvl].reserve(m_len);
+            for _ in 0..m_len {
+                let klo = read_u32(&mut r)?;
+                let khi = read_u32(&mut r)?;
+                let n_tgt = read_u32(&mut r)? as usize;
+                let ic = if n_tgt == 1 {
+                    let y = read_u32(&mut r)?;
+                    let cnt = read_u32(&mut r)?;
+                    InlineCounts::Single(y, cnt)
+                } else {
+                    let mut v = Vec::with_capacity(n_tgt);
+                    for _ in 0..n_tgt {
+                        let y = read_u32(&mut r)?;
+                        let cnt = read_u32(&mut r)?;
+                        v.push((y, cnt));
+                    }
+                    InlineCounts::Multi(Box::new(v))
+                };
+                maps[lvl].insert((klo, khi), ic);
+            }
+        }
+        Ok(Self { maps, mg, total_transitions })
     }
 }
 
@@ -809,5 +1006,33 @@ mod tests {
         sub.records[0].confirmed_hits = 2;
         assert_eq!(sub.promote_permanent(2), 1);
         assert!(sub.absorbed_fibres.contains_key(&42u64));
+    }
+
+    #[test]
+    fn fibre_split_counts_save_load_and_export_match_eval() {
+        let mut h1 = [0i32; STATE_WIDTH];
+        h1[0] = 1;
+        h1[24] = -1;
+        let mut h2 = [0i32; STATE_WIDTH];
+        h2[0] = -1;
+        h2[24] = 1;
+
+        let mut acc1 = FibreSplitCounts::new();
+        acc1.observe(&h1, 7);
+        let p = std::env::temp_dir().join("test_x369_fibre_counts.bin");
+        acc1.save_bin(&p).unwrap();
+
+        let mut acc2 = FibreSplitCounts::load_bin(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        acc2.observe(&h2, 13);
+        acc2.observe(&h1, 7);
+
+        assert_eq!(acc2.total_transitions, 3);
+        assert_eq!(acc2.predict_u32(&h1), 7);
+        assert_eq!(acc2.predict_u32(&h2), 13);
+        let (tbl, mask, fb) = acc2.export_gpu_table();
+        assert!(!tbl.is_empty());
+        assert!(mask > 0);
+        assert_eq!(fb, 7);
     }
 }

@@ -1463,6 +1463,86 @@ fn run()->R<()>{
                 gen_uniq,gen_rep8);
             Ok(())
         },
+        Some("fibre-accum-pipe") if args.len()>=5=>{
+            use dashi_native_fourier::x369_consumer_residual::*;
+            let state_dir=Path::new(&args[1]);
+            fs::create_dir_all(state_dir)?;
+            let counts_path=state_dir.join("fibre_counts.bin");
+            let mut acc=if counts_path.exists(){
+                FibreSplitCounts::load_bin(&counts_path)?
+            }else{
+                FibreSplitCounts::new()
+            };
+            let read_tok_hdr=|p:&Path|->R<(u32,usize,usize,std::io::BufReader<fs::File>)> {
+                let mut f=std::io::BufReader::with_capacity(1<<20, fs::File::open(p)?);
+                let mut hdr_bytes=Vec::new();let mut b=[0u8;1];
+                loop{f.read_exact(&mut b)?;if b[0]==b'\n'{break;}hdr_bytes.push(b[0]);if hdr_bytes.len()>128{return fail("tok hdr");}}
+                let hdr_str=std::str::from_utf8(&hdr_bytes).map_err(|_|"hdr utf8")?;
+                let mut it=hdr_str.split_whitespace();
+                if it.next()!=Some("X369HISTORY1"){return fail("requires X369HISTORY1");}
+                let vocab:u32=num(&mut it)?;let total_win:usize=num(&mut it)?;let win_len:usize=num(&mut it)?;
+                Ok((vocab,total_win,win_len,f))
+            };
+            let st_row_bytes=STATE_WORDS*8;
+            let mut st_buf=vec![0u8;st_row_bytes];
+            let mut stdin_r=std::io::BufReader::with_capacity(1<<20, std::io::stdin().lock());
+            let mut shard_transitions=0usize;
+            for tok_arg in &args[4..]{
+                let (_,tr_win,win_len,mut tr_f)=read_tok_hdr(Path::new(tok_arg))?;
+                let mut tok_row=vec![0u8;4+2*win_len];
+                for _ in 0..tr_win{
+                    tr_f.read_exact(&mut tok_row)?;
+                    for pos in 1..win_len{
+                        let y=u16::from_le_bytes(tok_row[4+2*pos..6+2*pos].try_into().unwrap()) as u32;
+                        stdin_r.read_exact(&mut st_buf)?;
+                        let mut words=[[0u32;2];STATE_WORDS];
+                        for l in 0..STATE_WORDS{
+                            let o=l*8;
+                            words[l][0]=u32::from_le_bytes(st_buf[o..o+4].try_into().unwrap());
+                            words[l][1]=u32::from_le_bytes(st_buf[o+4..o+8].try_into().unwrap());
+                        }
+                        acc.observe(&unpack_swar_384(&words),y);
+                        shard_transitions+=1;
+                    }
+                }
+            }
+            acc.save_bin(&counts_path)?;
+            let (_,dev_win,dev_wlen,mut dev_f)=read_tok_hdr(Path::new(&args[2]))?;
+            let mut dev_st_f=std::io::BufReader::with_capacity(1<<20, fs::File::open(Path::new(&args[3]))?);
+            let mut dev_tok_row=vec![0u8;4+2*dev_wlen];
+            let mut dev_exact=0usize;
+            let mut dev_total=0usize;
+            for _ in 0..dev_win{
+                dev_f.read_exact(&mut dev_tok_row)?;
+                for pos in 1..dev_wlen{
+                    let y=u16::from_le_bytes(dev_tok_row[4+2*pos..6+2*pos].try_into().unwrap()) as u32;
+                    dev_st_f.read_exact(&mut st_buf)?;
+                    let mut words=[[0u32;2];STATE_WORDS];
+                    for l in 0..STATE_WORDS{
+                        let o=l*8;
+                        words[l][0]=u32::from_le_bytes(st_buf[o..o+4].try_into().unwrap());
+                        words[l][1]=u32::from_le_bytes(st_buf[o+4..o+8].try_into().unwrap());
+                    }
+                    if acc.predict_u32(&unpack_swar_384(&words))==y{dev_exact+=1;}
+                    dev_total+=1;
+                }
+            }
+            let (gpu_tbl,gpu_mask,gpu_fb)=acc.export_gpu_table();
+            let tbl_path=state_dir.join("fibre_table.bin");
+            let tbl_tmp=state_dir.join("fibre_table.bin.tmp");
+            {
+                use std::io::Write;
+                let mut bw=std::io::BufWriter::with_capacity(1<<20, fs::File::create(&tbl_tmp)?);
+                bw.write_all(&gpu_mask.to_le_bytes())?;
+                bw.write_all(&gpu_fb.to_le_bytes())?;
+                for w in &gpu_tbl{bw.write_all(&w.to_le_bytes())?;}
+                bw.flush()?;
+            }
+            fs::rename(tbl_tmp,&tbl_path)?;
+            println!("{{\"shard_transitions\":{},\"total_transitions\":{},\"total_entries\":{},\"table_slots\":{},\"dev_exact\":{},\"dev_total\":{}}}",
+                shard_transitions,acc.total_transitions,acc.total_entries(),gpu_mask as u64+1,dev_exact,dev_total);
+            Ok(())
+        },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
             let c=parallel_corpus(Path::new(&args[1]))?;let id=&args[2];
             if !identity(id){return fail("semantic future source identity");}
