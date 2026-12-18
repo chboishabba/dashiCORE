@@ -77,6 +77,67 @@ uint eval_f3_mat_packed(uint row, uint mat_off) {
     return tok < 2048u ? ((t & 0xffffu) | ((t & 0xffffu) << 16u)) : 0xffffffffu;
 }
 
+uint eval_f3_mat64_packed(uint row, uint mat_off) {
+    int pv[64];
+    for (uint d = 0u; d < 7u; d++) {
+        int h0 = read_trit(row, d);
+        int h8 = read_trit(row, 8u + d);
+        int h24 = read_trit(row, 24u + d);
+        int h48 = read_trit(row, 48u + d);
+        int h72 = read_trit(row, 72u + d);
+        int h96 = read_trit(row, 96u + d);
+        pv[d] = h24;
+        pv[7u + d] = h48;
+        pv[14u + d] = h72;
+        pv[21u + d] = h0 * h24;
+        pv[28u + d] = h8;
+        pv[35u + d] = h8 * h24;
+        pv[42u + d] = h96;
+    }
+    pv[49] = read_trit(row, 15u);
+    pv[50] = read_trit(row, 0u) * read_trit(row, 8u) * read_trit(row, 16u);
+    pv[51] = read_trit(row, 24u) * read_trit(row, 32u) * read_trit(row, 40u);
+    pv[52] = read_trit(row, 0u) * read_trit(row, 24u) * read_trit(row, 48u);
+    pv[53] = read_trit(row, 1u) * read_trit(row, 25u) * read_trit(row, 49u);
+    pv[54] = read_trit(row, 2u) * read_trit(row, 26u) * read_trit(row, 50u);
+    pv[55] = read_trit(row, 0u) * read_trit(row, 48u);
+    pv[56] = read_trit(row, 1u) * read_trit(row, 49u);
+    pv[57] = read_trit(row, 8u) * read_trit(row, 48u);
+    pv[58] = read_trit(row, 9u) * read_trit(row, 49u);
+    pv[59] = read_trit(row, 24u) * read_trit(row, 48u);
+    pv[60] = ((read_trit(row, 0u) - read_trit(row, 1u) + 3001) % 3) - 1;
+    pv[61] = ((read_trit(row, 24u) - read_trit(row, 25u) + 3001) % 3) - 1;
+    pv[62] = ((read_trit(row, 8u) - read_trit(row, 9u) + 3001) % 3) - 1;
+    pv[63] = 1;
+    uint best_tok = 0xffffffffu;
+    uint second_tok = 0xffffffffu;
+    int best_score = -2147483647;
+    int second_score = -2147483647;
+    for (uint m = 0u; m < 4u; m++) {
+        uint cand = (table[mat_off + m / 2u] >> ((m % 2u) * 16u)) & 0xffffu;
+        if (cand == 0xffffu) continue;
+        int score = 0;
+        for (uint f = 0u; f < 64u; f++) {
+            uint idx = m * 64u + f;
+            uint wc = (table[mat_off + 2u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
+            int w = (wc == 1u) ? 1 : ((wc == 2u) ? -1 : 0);
+            score += w * pv[f];
+        }
+        if (score > best_score) {
+            second_score = best_score;
+            second_tok = best_tok;
+            best_score = score;
+            best_tok = cand;
+        } else if (score > second_score) {
+            second_score = score;
+            second_tok = cand;
+        }
+    }
+    if (best_tok == 0xffffffffu) return 0xffffffffu;
+    if (second_tok == 0xffffffffu) second_tok = best_tok;
+    return (best_tok & 0xffffu) | ((second_tok & 0xffffu) << 16u);
+}
+
 bool domain_admissible(uint tok, uint domain_id) {
     if (domain_id == 0u || tok >= 2048u) return true;
     uint m = probe_raw(tok >> 4u, domain_id, 192u);
@@ -144,6 +205,10 @@ void main() {
                 if (moff != 0xffffffffu) pred = eval_f3_mat_packed(row, moff);
             }
             if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k_lo[0], k_hi[0], 144u + p.domain_id);
+                if (moff != 0xffffffffu) pred = eval_f3_mat64_packed(row, moff);
+            }
+            if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lo[0], k_hi[0], 128u + p.domain_id);
                 if (moff != 0xffffffffu) pred = eval_f3_mat_packed(row, moff);
             }
@@ -156,6 +221,10 @@ void main() {
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[1], k_hi[1], 160u);
             if (moff != 0xffffffffu) pred = filter_domain_packed(eval_f3_mat_packed(row, moff), p.domain_id);
+        }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k_lo[0], k_hi[0], 144u);
+            if (moff != 0xffffffffu) pred = filter_domain_packed(eval_f3_mat64_packed(row, moff), p.domain_id);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[0], k_hi[0], 128u);

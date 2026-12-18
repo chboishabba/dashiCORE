@@ -1791,4 +1791,275 @@ mod tests {
         assert_eq!(acc_empty.predict_indexed_with_f3_levels(&h_test, 2, &mats_k2, &mats_k1, 2048), 11);
         let _ = bank_k1.samples.len();
     }
+
+    #[test]
+    fn round11_compositional_phi64_f3_quotient_bank_learns_residual_coupling() {
+        let mut bank = F3QuotientReadoutBank::new(64, 128, 32, 1);
+        let acc = FibreSplitCounts::new();
+        let mut h = [0i32; STATE_WIDTH];
+        h[0] = 1;
+        h[8] = 1;
+        let k1 = FibreSplitCounts::keys_u32(&h)[0];
+        // Target depends on cross-block context h[24] and h[48] + Residual h[8], invisible to k1!
+        for i in 0..40 {
+            let mut hi = h;
+            hi[24] = if i % 2 == 0 { 1 } else { -1 };
+            hi[48] = if (i / 2) % 2 == 0 { 1 } else { -1 };
+            let y = match (hi[24], hi[48]) {
+                (1, 1) => 3,
+                (1, -1) => 5,
+                (-1, 1) => 7,
+                _ => 11,
+            };
+            bank.observe(1, k1, &hi, y);
+        }
+        let (_tbl, _mask, _fb, mats64) = acc.export_gpu_compositional_f3(&[], &bank, 2048);
+        assert!(!mats64.is_empty());
+        let mut h_test = h;
+        h_test[24] = -1;
+        h_test[48] = 1;
+        assert_eq!(acc.predict_compositional_f3(&h_test, 1, &mats64, 2048), 7);
+    }
+}
+
+/// 64-feature compositional F3 basis over all 3x8 lanes, retained Residual (8..15), and 27-term trialectic faces.
+#[inline]
+pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
+    let mut phi = [0u8; 64];
+    for d in 0..7 {
+        phi[d] = to_f3(h[24 + d]);
+        phi[7 + d] = to_f3(h[48 + d]);
+        phi[14 + d] = to_f3(h[72 + d]);
+        phi[21 + d] = to_f3(h[d] * h[24 + d]);
+        phi[28 + d] = to_f3(h[8 + d]);              // Retained Residual lane (sites 8..14)
+        phi[35 + d] = to_f3(h[8 + d] * h[24 + d]);  // Residual x Context interaction
+        phi[42 + d] = to_f3(h[96 + d]);             // Block 4 coarse history
+    }
+    phi[49] = to_f3(h[15]);                         // Residual lane bit 15
+    phi[50] = to_f3(h[0] * h[8] * h[16]);           // Intra-block triadic face
+    phi[51] = to_f3(h[24] * h[32] * h[40]);         // Block-1 triadic face
+    phi[52] = to_f3(h[0] * h[24] * h[48]);          // 3-step temporal triadic face d=0
+    phi[53] = to_f3(h[1] * h[25] * h[49]);          // 3-step temporal triadic face d=1
+    phi[54] = to_f3(h[2] * h[26] * h[50]);          // 3-step temporal triadic face d=2
+    phi[55] = to_f3(h[0] * h[48]);
+    phi[56] = to_f3(h[1] * h[49]);
+    phi[57] = to_f3(h[8] * h[48]);
+    phi[58] = to_f3(h[9] * h[49]);
+    phi[59] = to_f3(h[24] * h[48]);
+    phi[60] = to_f3(bal(h[0] - h[1]));
+    phi[61] = to_f3(bal(h[24] - h[25]));
+    phi[62] = to_f3(bal(h[8] - h[9]));
+    phi[63] = 1;
+    phi
+}
+
+#[inline]
+pub fn eval_packed_f3_mat64(phi: &[u8; 64], packed: &[u32], _vocab: u32) -> u32 {
+    // packed[0..2]: 4 candidate u16 token IDs (packed[0] low/high, packed[1] low/high)
+    // packed[2..18]: 4 x 64 ternary weights {-1, 0, +1} encoded as 2-bit (0->0, 1->+1, 2->-1)
+    let mut best_tok = u32::MAX;
+    let mut best_score = i32::MIN;
+    for m in 0..4usize {
+        let cand = (packed[m / 2] >> ((m % 2) * 16)) & 0xffff;
+        if cand == 0xffff {
+            continue;
+        }
+        let mut score = 0i32;
+        for f in 0..64usize {
+            let idx = m * 64 + f;
+            let w_code = (packed[2 + idx / 16] >> ((idx % 16) * 2)) & 3;
+            let w = if w_code == 1 { 1i32 } else if w_code == 2 { -1i32 } else { 0i32 };
+            let pv = from_f3(phi[f]) as i32;
+            score += w * pv;
+        }
+        if score > best_score {
+            best_score = score;
+            best_tok = cand;
+        }
+    }
+    best_tok
+}
+
+/// Compositional QuotientCode ternary classifier bank (phi64_f3, split-half validated, handles noisy text).
+pub struct F3QuotientReadoutBank {
+    pub samples: HashMap<(u32, u32, u32), Vec<([u8; 64], u32)>>,
+    pub max_fibres: usize,
+    pub max_per_fibre: usize,
+    pub min_samples: usize,
+    pub min_margin: usize,
+}
+
+impl F3QuotientReadoutBank {
+    pub fn new(max_fibres: usize, max_per_fibre: usize, min_samples: usize, min_margin: usize) -> Self {
+        Self {
+            samples: HashMap::new(),
+            max_fibres,
+            max_per_fibre,
+            min_samples,
+            min_margin,
+        }
+    }
+
+    #[inline]
+    pub fn observe(&mut self, domain_id: u32, k1: (u32, u32), h: &[i32; STATE_WIDTH], y: u32) {
+        let key = (domain_id, k1.0, k1.1);
+        if let Some(v) = self.samples.get_mut(&key) {
+            if v.len() < self.max_per_fibre {
+                v.push((phi64_f3(h), y));
+            }
+        } else if self.samples.len() < self.max_fibres {
+            let mut v = Vec::with_capacity(self.max_per_fibre.min(16));
+            v.push((phi64_f3(h), y));
+            self.samples.insert(key, v);
+        }
+    }
+
+    pub fn fit_and_pack(&self, base_offset: u32, vocab: u32) -> (HashMap<(u32, u32, u32), [u32; 18]>, Vec<((u32, u32), u32, u32)>, Vec<u32>) {
+        let mut mats_map = HashMap::new();
+        let mut slots = Vec::new();
+        let mut packed_buf = Vec::new();
+        for (&(did, klo, khi), rows) in &self.samples {
+            if rows.len() < self.min_samples {
+                continue;
+            }
+            let mid = rows.len() / 2;
+            let (train_rows, val_rows) = rows.split_at(mid);
+            let mut tr_counts: HashMap<u32, usize> = HashMap::new();
+            for &(_, y) in train_rows {
+                *tr_counts.entry(y).or_insert(0) += 1;
+            }
+            if tr_counts.len() < 2 {
+                continue;
+            }
+            let mut top_cands: Vec<(u32, usize)> = tr_counts.into_iter().collect();
+            top_cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            top_cands.truncate(4);
+
+            let mut val_counts: HashMap<u32, usize> = HashMap::new();
+            for &(_, y) in val_rows {
+                *val_counts.entry(y).or_insert(0) += 1;
+            }
+            let uni_hits = val_counts.values().copied().max().unwrap_or(0);
+
+            let mut mat = [0u32; 18];
+            mat[0] = 0xFFFF_FFFF;
+            mat[1] = 0xFFFF_FFFF;
+            for (m, &(cand, _)) in top_cands.iter().enumerate() {
+                let shift = (m % 2) * 16;
+                mat[m / 2] = (mat[m / 2] & !(0xFFFFu32 << shift)) | ((cand & 0xFFFFu32) << shift);
+                for f in 0..64usize {
+                    let mut corr = 0i32;
+                    for (phi, y) in train_rows {
+                        let pv = from_f3(phi[f]) as i32;
+                        if pv != 0 {
+                            corr += if *y == cand { pv } else { -pv };
+                        }
+                    }
+                    let w_code = if corr > 1 { 1u32 } else if corr < -1 { 2u32 } else { 0u32 };
+                    let idx = m * 64 + f;
+                    mat[2 + idx / 16] |= w_code << ((idx % 16) * 2);
+                }
+            }
+
+            let f3_hits = val_rows.iter().filter(|(p, y)| eval_packed_f3_mat64(p, &mat, vocab) == *y).count();
+            if f3_hits >= uni_hits + self.min_margin {
+                let mat_off = base_offset + (packed_buf.len() as u32);
+                packed_buf.extend_from_slice(&mat);
+                mats_map.insert((did, klo, khi), mat);
+                slots.push(((klo, khi), did, mat_off));
+            }
+        }
+        (mats_map, slots, packed_buf)
+    }
+}
+
+impl FibreSplitCounts {
+    #[inline]
+    pub fn predict_compositional_f3(
+        &self,
+        h: &[i32; STATE_WIDTH],
+        domain_id: u32,
+        mats64: &HashMap<(u32, u32, u32), [u32; 18]>,
+        vocab: u32,
+    ) -> u32 {
+        let ks = Self::keys_u32(h);
+        let phi = phi64_f3(h);
+        if domain_id != 0 {
+            if let Some(mat) = mats64.get(&(domain_id, ks[0].0, ks[0].1)) {
+                let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
+            if let Some(dm) = self.domain_maps.get(&domain_id) {
+                if let Some(entry) = dm[0].get(&ks[0]) {
+                    return entry.counts.argmax();
+                }
+            }
+        }
+        if let Some(mat) = mats64.get(&(0, ks[0].0, ks[0].1)) {
+            let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
+            }
+        }
+        if let Some(entry) = self.maps[0].get(&ks[0]) {
+            return entry.counts.argmax();
+        }
+        Self::argmax_map(&self.mg)
+    }
+
+    pub fn export_gpu_compositional_f3(
+        &self,
+        overrides: &[((u32, u32), u32)],
+        f3_bank: &F3QuotientReadoutBank,
+        vocab: u32,
+    ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 18]>) {
+        let dom_masks = self.domain_vocab_masks(vocab);
+        let mask_entries: usize = dom_masks.values().map(|v| v.len()).sum();
+        let k1_entries = self.maps[0].len() + self.domain_maps.values().map(|dm| dm[0].len()).sum::<usize>();
+        let total_entries = k1_entries + overrides.len() + f3_bank.max_fibres + mask_entries;
+        let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
+        let mask = (cap - 1) as u32;
+        let (mats64, slots64, buf64) = f3_bank.fit_and_pack((cap * 4) as u32, vocab);
+        let mut table = vec![0u32; cap * 4 + buf64.len()];
+        table[cap * 4..].copy_from_slice(&buf64);
+        let mut insert_raw = |klo: u32, khi: u32, raw_v: u32, tag: u32| {
+            let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
+            for _ in 0..32 {
+                let base = (slot as usize) * 4;
+                if table[base + 2] == 0 {
+                    table[base] = klo;
+                    table[base + 1] = khi;
+                    table[base + 2] = raw_v;
+                    table[base + 3] = tag;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        };
+        for &((klo, khi), val) in overrides {
+            insert_raw(klo, khi, val + 1, 7u32);
+        }
+        for &((klo, khi), did, mat_off) in &slots64 {
+            insert_raw(klo, khi, mat_off, 144u32 + did);
+        }
+        for (&did, mvec) in &dom_masks {
+            for (widx, &bits) in mvec.iter().enumerate() {
+                insert_raw(widx as u32, did, (bits as u32) | 0x10000u32, 192u32);
+            }
+        }
+        for (&(klo, khi), entry) in &self.maps[0] {
+            let (v1, v2) = entry.counts.top2();
+            insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), 1u32);
+        }
+        for (&did, dm) in &self.domain_maps {
+            let tag = did * 8 + 1u32;
+            for (&(klo, khi), entry) in &dm[0] {
+                let (v1, v2) = entry.counts.top2();
+                insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
+            }
+        }
+        (table, mask, Self::argmax_map(&self.mg), mats64)
+    }
 }
