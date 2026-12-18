@@ -1866,10 +1866,11 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
         phi[28 + d] = to_f3(h[8 + d]);              // Retained Residual lane (sites 8..14)
         phi[35 + d] = to_f3(h[8 + d] * h[24 + d]);  // Residual x Context interaction
     }
-    // Dynamic ternary content-addressed block attention over blocks 4..15
-    let mut best_blk = 4usize;
+    // Dynamic ternary Key-Value induction attention over blocks 5..15:
+    // Match Query h[0..6] against Key h[blk*24..], read Value h[(best_blk - 1)*24..]
+    let mut best_blk = 5usize;
     let mut best_attn = i32::MIN;
-    for blk in 4..16usize {
+    for blk in 5..16usize {
         let b = blk * 24;
         let mut nz = 0i32;
         let mut sc = 0i32;
@@ -1887,9 +1888,9 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
             best_blk = blk;
         }
     }
-    let ab = best_blk * 24;
+    let ab = (best_blk - 1) * 24;
     for d in 0..7usize {
-        phi[42 + d] = to_f3(h[ab + d]);             // Attended block lexical/state trits
+        phi[42 + d] = to_f3(h[ab + d]);             // Value block lexical trits (following matched Key)
     }
     phi[49] = to_f3(h[15]);                         // Residual lane bit 15
     phi[50] = to_f3(h[0] * h[8] * h[16]);           // Intra-block triadic face
@@ -2112,17 +2113,17 @@ impl F3QuotientReadoutBank {
             mat[1] = 0xFFFF_FFFF;
             mat[2] = 0xFFFF_FFFF;
             mat[3] = 0xFFFF_FFFF;
-            for m in 0..8usize {
-                let cand = fibre.cands[m];
-                if cand == u32::MAX {
-                    continue;
-                }
-                let shift = (m % 2) * 16;
-                mat[m / 2] = (mat[m / 2] & !(0xFFFFu32 << shift)) | ((cand & 0xFFFFu32) << shift);
+            // Sort candidates by frequency descending so tie-breaking always favors unigram argmax
+            let mut order: Vec<usize> = (0..8usize).filter(|&m| fibre.cands[m] != u32::MAX).collect();
+            order.sort_unstable_by(|&a, &b| fibre.cand_counts[b].cmp(&fibre.cand_counts[a]).then_with(|| a.cmp(&b)));
+            for (out_m, &src_m) in order.iter().enumerate() {
+                let cand = fibre.cands[src_m];
+                let shift = (out_m % 2) * 16;
+                mat[out_m / 2] = (mat[out_m / 2] & !(0xFFFFu32 << shift)) | ((cand & 0xFFFFu32) << shift);
                 for f in 0..64usize {
-                    let w = fibre.weights[m * 64 + f];
+                    let w = fibre.weights[src_m * 64 + f];
                     let w_code = if w > 1 { 1u32 } else if w < -1 { 2u32 } else { 0u32 };
-                    let idx = m * 64 + f;
+                    let idx = out_m * 64 + f;
                     mat[4 + idx / 16] |= w_code << ((idx % 16) * 2);
                 }
             }

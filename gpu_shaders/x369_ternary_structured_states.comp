@@ -57,10 +57,15 @@ void main() {
         uint x_pos = 0u;
         int xr = 0;
         uint r_idx = rsite1 % lex_w;
+        int xr2[4];
+        xr2[0] = 0; xr2[1] = 0; xr2[2] = 0; xr2[3] = 0;
         for (uint d = 0u; d < lex_w; d++) {
             int t = int(tx % 3u) - 1;
             tx /= 3u;
             if (d == r_idx) xr = t;
+            for (uint k = 1u; k < 4u; k++) {
+                if (d == ((rsite1 + k) % lex_w)) xr2[k] = t;
+            }
             if (t != 0) x_nz |= (1u << d);
             if (t > 0) x_pos |= (1u << d);
         }
@@ -77,9 +82,9 @@ void main() {
             if (s == 0) continue;
 
             if (e > 0u) {
-                // Content-gated Residual entity/goal latch: when s > 0, latch x0_w0 into h[e][0];
-                // when s < 0, hold existing latched Residual without washing it out.
-                if (s > 0) {
+                // Selective 2-trit gated Residual entity/goal latch: opens when s > 0 && xr2[e] > 0 (~1/9 tokens),
+                // otherwise holds latched entity/goal across 15+ steps.
+                if (s > 0 && xr2[e] > 0) {
                     h[e][0] = x0_w0;
                 }
                 continue;

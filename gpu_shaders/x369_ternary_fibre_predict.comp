@@ -92,9 +92,9 @@ uint eval_f3_mat64_packed(uint row, uint mat_off) {
         pv[28u + d] = h8;
         pv[35u + d] = h8 * h24;
     }
-    uint best_blk = 4u;
+    uint best_blk = 5u;
     int best_attn = -2147483647;
-    for (uint blk = 4u; blk < 16u; blk++) {
+    for (uint blk = 5u; blk < 16u; blk++) {
         uint b = blk * 24u;
         int nz = 0;
         int sc = 0;
@@ -110,7 +110,7 @@ uint eval_f3_mat64_packed(uint row, uint mat_off) {
             best_blk = blk;
         }
     }
-    uint ab = best_blk * 24u;
+    uint ab = (best_blk - 1u) * 24u;
     for (uint d = 0u; d < 7u; d++) {
         pv[42u + d] = read_trit(row, ab + d);
     }
