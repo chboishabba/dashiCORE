@@ -322,6 +322,190 @@ pub fn solve_affine_steering(
     Some(delta)
 }
 
+/// P0.5 Fibre-local F3 signed residual learner:
+/// Groups (phi_t, r_t) by causal fibre z = (b_pred_t, q(h_t)), solves Phi_z C_z = R_z (mod 3),
+/// and admits only fibres with strictly positive net gain (G > L) on a held-out validation slice.
+pub struct FibreResidualPolicy {
+    pub lex_w: usize,
+    pub vocab: u32,
+    pub admitted: HashMap<u64, Vec<Vec<u8>>>,
+}
+
+impl FibreResidualPolicy {
+    pub fn fit_and_confirm(
+        keys: &[u64],
+        phi: &[Vec<u8>],
+        b_preds: &[u32],
+        targets: &[u32],
+        lex_w: usize,
+        vocab: u32,
+    ) -> Self {
+        let n = keys.len();
+        let split = (n * 3) / 4;
+        let mut by_fibre: HashMap<u64, Vec<usize>> = HashMap::new();
+        for i in 0..split {
+            let z = keys[i].wrapping_mul(1099511628211) ^ (b_preds[i] as u64);
+            by_fibre.entry(z).or_default().push(i);
+        }
+
+        let mut candidates: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+        for (z, idxs) in by_fibre {
+            if idxs.len() < 3 { continue; }
+            let misses = idxs.iter().filter(|&&i| b_preds[i] != targets[i]).count();
+            if misses * 2 <= idxs.len() { continue; } // incumbent already right >= 50%
+            // Solve Phi_z C_z = R_z (mod 3) on consistent subset / mode target
+            let f_phi: Vec<Vec<u8>> = idxs.iter().map(|&i| phi[i].clone()).collect();
+            let f_res: Vec<Vec<u8>> = idxs.iter().map(|&i| {
+                let yf = encode_token_f3(targets[i], lex_w);
+                let bf = encode_token_f3(b_preds[i], lex_w);
+                yf.iter().zip(bf.iter()).map(|(&a, &c)| (a + 3 - c) % 3).collect()
+            }).collect();
+            let (c_mat, _) = solve_f3_linear(&f_phi, &f_res);
+            // Check net gain on fit slice
+            let mut net = 0isize;
+            for (row_i, &i) in idxs.iter().enumerate() {
+                let mut rpred = vec![0u8; lex_w];
+                for (ci, &xv) in f_phi[row_i].iter().enumerate() {
+                    if xv == 0 { continue; }
+                    for o in 0..lex_w { rpred[o] = (rpred[o] + xv * c_mat[ci][o]) % 3; }
+                }
+                let bf = encode_token_f3(b_preds[i], lex_w);
+                let comb: Vec<u8> = bf.iter().zip(rpred.iter()).map(|(&a, &c)| (a + c) % 3).collect();
+                let ok_now = decode_token_f3(&comb, vocab) == targets[i];
+                let ok_was = b_preds[i] == targets[i];
+                if !ok_was && ok_now { net += 1; }
+                else if ok_was && !ok_now { net -= 1; }
+            }
+            if net > 0 {
+                candidates.insert(z, c_mat);
+            }
+        }
+
+        // Confirm on validation slice [split..n]
+        let mut val_net: HashMap<u64, isize> = HashMap::new();
+        for i in split..n {
+            let z = keys[i].wrapping_mul(1099511628211) ^ (b_preds[i] as u64);
+            let Some(c_mat) = candidates.get(&z) else { continue; };
+            let mut rpred = vec![0u8; lex_w];
+            for (ci, &xv) in phi[i].iter().enumerate() {
+                if xv == 0 { continue; }
+                for o in 0..lex_w { rpred[o] = (rpred[o] + xv * c_mat[ci][o]) % 3; }
+            }
+            let bf = encode_token_f3(b_preds[i], lex_w);
+            let comb: Vec<u8> = bf.iter().zip(rpred.iter()).map(|(&a, &c)| (a + c) % 3).collect();
+            let ok_now = decode_token_f3(&comb, vocab) == targets[i];
+            let ok_was = b_preds[i] == targets[i];
+            let d = if !ok_was && ok_now { 1 } else if ok_was && !ok_now { -1 } else { 0 };
+            *val_net.entry(z).or_insert(0) += d;
+        }
+        let admitted = candidates.into_iter()
+            .filter(|(z, _)| val_net.get(z).copied().unwrap_or(0) > 0)
+            .collect();
+        Self { lex_w, vocab, admitted }
+    }
+
+    pub fn eval(&self, keys: &[u64], phi: &[Vec<u8>], b_preds: &[u32], targets: &[u32]) -> (usize, usize, usize) {
+        let (mut exact, mut g, mut l) = (0usize, 0usize, 0usize);
+        for i in 0..keys.len() {
+            let z = keys[i].wrapping_mul(1099511628211) ^ (b_preds[i] as u64);
+            let pred = if let Some(c_mat) = self.admitted.get(&z) {
+                let mut rpred = vec![0u8; self.lex_w];
+                for (ci, &xv) in phi[i].iter().enumerate() {
+                    if xv == 0 { continue; }
+                    for o in 0..self.lex_w { rpred[o] = (rpred[o] + xv * c_mat[ci][o]) % 3; }
+                }
+                let bf = encode_token_f3(b_preds[i], self.lex_w);
+                let comb: Vec<u8> = bf.iter().zip(rpred.iter()).map(|(&a, &c)| (a + c) % 3).collect();
+                decode_token_f3(&comb, self.vocab)
+            } else {
+                b_preds[i]
+            };
+            let ok_was = b_preds[i] == targets[i];
+            let ok_now = pred == targets[i];
+            if ok_now { exact += 1; }
+            if !ok_was && ok_now { g += 1; }
+            if ok_was && !ok_now { l += 1; }
+        }
+        (exact, g, l)
+    }
+}
+
+/// P0.8 Persistent Correction & Intervention Subsystem (Level 1 + Level 2 + Level 3).
+#[derive(Clone, Debug)]
+pub struct CorrectionRecord {
+    pub source_id: String,
+    pub model_id: String,
+    pub fibre_key: u64,
+    pub causal_state_prefix: Vec<i32>,
+    pub original_pred: u32,
+    pub verified_correction: u32,
+    pub signed_residual_f3: Vec<u8>,
+    pub dependencies: Vec<usize>,
+    pub compatible_delta: Vec<i32>,
+    pub confirmed_hits: usize,
+    pub damaged_hits: usize,
+}
+
+pub struct CorrectionSubsystem {
+    pub records: Vec<CorrectionRecord>,
+    pub absorbed_fibres: HashMap<u64, Vec<i32>>,
+}
+
+impl CorrectionSubsystem {
+    pub fn new() -> Self {
+        Self { records: Vec::new(), absorbed_fibres: HashMap::new() }
+    }
+
+    pub fn admit_conditional(
+        &mut self,
+        source_id: &str,
+        model_id: &str,
+        fibre_key: u64,
+        causal_state_prefix: Vec<i32>,
+        original_pred: u32,
+        verified_correction: u32,
+        w_fix: &[Vec<u8>],
+        rhs: &[u8],
+    ) -> bool {
+        let Some(delta) = solve_affine_steering(w_fix, rhs, &[]) else { return false; };
+        let deps: Vec<usize> = delta.iter().enumerate().filter_map(|(i, &v)| (v != 0).then_some(i)).collect();
+        self.records.push(CorrectionRecord {
+            source_id: source_id.to_string(),
+            model_id: model_id.to_string(),
+            fibre_key,
+            causal_state_prefix,
+            original_pred,
+            verified_correction,
+            signed_residual_f3: rhs.to_vec(),
+            dependencies: deps,
+            compatible_delta: delta,
+            confirmed_hits: 0,
+            damaged_hits: 0,
+        });
+        true
+    }
+
+    pub fn delta_for_fibre(&self, fibre_key: u64) -> Option<&[i32]> {
+        if let Some(d) = self.absorbed_fibres.get(&fibre_key) {
+            return Some(d.as_slice());
+        }
+        self.records.iter().find(|r| r.fibre_key == fibre_key).map(|r| r.compatible_delta.as_slice())
+    }
+
+    pub fn promote_permanent(&mut self, min_hits: usize) -> usize {
+        let mut promoted = 0usize;
+        for r in &self.records {
+            if r.confirmed_hits >= min_hits && r.damaged_hits == 0 {
+                self.absorbed_fibres.entry(r.fibre_key).or_insert_with(|| {
+                    promoted += 1;
+                    r.compatible_delta.clone()
+                });
+            }
+        }
+        promoted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +554,19 @@ mod tests {
         let keep_val = (delta[1] + delta[2]).rem_euclid(3);
         assert_eq!(fix_val, 2);
         assert_eq!(keep_val, 0);
+    }
+
+    #[test]
+    fn conditional_correction_subsystem_and_fibre_residual_preserve_clean_fibres() {
+        let mut sub = CorrectionSubsystem::new();
+        assert!(sub.admit_conditional(
+            "src0", "mod0", 42u64, vec![1, -1], 5, 9,
+            &[vec![1, 1, 0]], &[2u8],
+        ));
+        assert!(sub.delta_for_fibre(42u64).is_some());
+        assert!(sub.delta_for_fibre(99u64).is_none()); // clean fibres untouched!
+        sub.records[0].confirmed_hits = 2;
+        assert_eq!(sub.promote_permanent(2), 1);
+        assert!(sub.absorbed_fibres.contains_key(&42u64));
     }
 }

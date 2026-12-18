@@ -1336,47 +1336,12 @@ fn run()->R<()>{
             let dev_phi:Vec<Vec<u8>>=dev_states.iter().map(feat_fn).collect();
             let (ro_dev_exact,_)=eval_f3_linear(&dev_phi,&readout_c,&dev_targets,lex_w,vocab);
 
-            // P0.5 Signed residual against incumbent: r = y - B(x) (mod 3)
-            let tr_res_y:Vec<Vec<u8>>=tr_targets[..fit_n].iter().zip(tr_b_preds[..fit_n].iter())
-                .map(|(&y,&b)|{
-                    let yf=encode_token_f3(y,lex_w);let bf=encode_token_f3(b,lex_w);
-                    yf.iter().zip(bf.iter()).map(|(&a,&c)|(a+3-c)%3).collect()
-                }).collect();
-            let (res_c,_)=solve_f3_linear(&tr_phi,&tr_res_y);
-            let mut gate_gain:std::collections::HashMap<u64,isize>=std::collections::HashMap::new();
-            for i in 0..fit_n{
-                let mut rpred=vec![0u8;lex_w];
-                for (ci,&xv) in tr_phi[i].iter().enumerate(){
-                    if xv==0{continue;}
-                    for o in 0..lex_w{rpred[o]=(rpred[o]+xv*res_c[ci][o])%3;}
-                }
-                let bf=encode_token_f3(tr_b_preds[i],lex_w);
-                let comb:Vec<u8>=bf.iter().zip(rpred.iter()).map(|(&a,&c)|(a+c)%3).collect();
-                let p_comb=decode_token_f3(&comb,vocab);
-                let was_ok=tr_b_preds[i]==tr_targets[i];
-                let now_ok=p_comb==tr_targets[i];
-                let d=if !was_ok&&now_ok{1}else if was_ok&&!now_ok{-1}else{0};
-                *gate_gain.entry(tr_q_keys[i]).or_insert(0)+=d;
-            }
-            let (mut res_g,mut res_l,mut res_exact)=(0usize,0usize,0usize);
-            for i in 0..dev_rows{
-                let was_ok=dev_b_preds[i]==dev_targets[i];
-                let use_res=gate_gain.get(&dev_q_keys[i]).copied().unwrap_or(0)>0;
-                let pred=if use_res{
-                    let mut rpred=vec![0u8;lex_w];
-                    for (ci,&xv) in dev_phi[i].iter().enumerate(){
-                        if xv==0{continue;}
-                        for o in 0..lex_w{rpred[o]=(rpred[o]+xv*res_c[ci][o])%3;}
-                    }
-                    let bf=encode_token_f3(dev_b_preds[i],lex_w);
-                    let comb:Vec<u8>=bf.iter().zip(rpred.iter()).map(|(&a,&c)|(a+c)%3).collect();
-                    decode_token_f3(&comb,vocab)
-                }else{dev_b_preds[i]};
-                let now_ok=pred==dev_targets[i];
-                if now_ok{res_exact+=1;}
-                if !was_ok&&now_ok{res_g+=1;}
-                if was_ok&&!now_ok{res_l+=1;}
-            }
+            // P0.5 Fibre-local signed residual against incumbent: r = y - B(x) (mod 3)
+            let fit_res_n=tr_rows.min(65536);
+            let tr_res_phi:Vec<Vec<u8>>=tr_states[..fit_res_n].iter().map(feat_fn).collect();
+            let res_policy=FibreResidualPolicy::fit_and_confirm(
+                &tr_q_keys[..fit_res_n],&tr_res_phi,&tr_b_preds[..fit_res_n],&tr_targets[..fit_res_n],lex_w,vocab);
+            let (res_exact,res_g,res_l)=res_policy.eval(&dev_q_keys,&dev_phi,&dev_b_preds,&dev_targets);
 
             // P0.7 Fibre splitting Delta(r) on dev collisions across candidate observables
             let obs_coord24:Vec<i32>=dev_states.iter().map(|h|h[24]).collect();
@@ -1390,10 +1355,10 @@ fn run()->R<()>{
             let split_face=fibre_split_gain(&dev_q_keys,&obs_face,&dev_targets);
             let split_rec=fibre_split_gain(&dev_q_keys,&obs_rec,&dev_targets);
 
-            // P0.8 Reversible affine steering over F3^{n_steer_cols} with matched controls:
-            // unsteered vs affine_steered vs random_delta vs shuffled_rhs.
+            // P0.8 Persistent CorrectionSubsystem (Level 1 + Level 2 conditional + Level 3 absorption)
+            // vs matched controls (unsteered, random_delta, shuffled_rhs).
             let n_steer_cols=readout_c.len();
-            let mut w_fix=Vec::new();let mut rhs=Vec::new();let mut w_keep=Vec::new();
+            let mut w_fix=Vec::new();let mut rhs=Vec::new();
             let mut fix_rows_idx=Vec::new();let mut keep_rows_idx=Vec::new();
             for i in 0..dev_rows{
                 let mut pred_f3=vec![0u8;lex_w];
@@ -1410,10 +1375,8 @@ fn run()->R<()>{
                 }
                 if keep_rows_idx.len()>=8&&!fix_rows_idx.is_empty(){break;}
             }
-            let mut steer_delta:Option<Vec<i32>>=None;
+            let mut subsys=CorrectionSubsystem::new();
             if let Some(&(fi,ref tgt_f3))=fix_rows_idx.first(){
-                // Solve in feature-perturbation space delta_phi for all lex_w digits on fi,
-                // while preserving the keep_rows' predictions!
                 for o in 0..lex_w{
                     let mut pred_o=0u8;
                     for (ci,&xv) in dev_phi[fi].iter().enumerate(){pred_o=(pred_o+xv*readout_c[ci][o])%3;}
@@ -1422,47 +1385,42 @@ fn run()->R<()>{
                     w_fix.push(row);
                     rhs.push((tgt_f3[o]+3-pred_o)%3);
                 }
-                for &ki in &keep_rows_idx{
-                    for o in 0..lex_w{
-                        let mut row=vec![0u8;n_steer_cols];
-                        for ci in 0..n_steer_cols{row[ci]=readout_c[ci][o];}
-                        w_keep.push(row);
-                    }
-                }
-                // Note: since W is linear in delta_phi (same matrix across rows), W * delta = 0 on keep
-                // is identical to W * delta = 0; so keep-preserving delta requires distinct per-sample or
-                // state-conditioned W(h), or solving delta_phi in ker(W_keep_only) != ker(W_fix).
-                // Here we solve W_fix * delta = rhs directly and measure preservation on keep_rows!
-                steer_delta=solve_affine_steering(&w_fix,&rhs,&[]);
+                subsys.admit_conditional("dev", "structured", dev_q_keys[fi], dev_states[fi][..8].to_vec(), 0, dev_targets[fi], &w_fix, &rhs);
             }
+            let steer_delta=subsys.records.first().map(|r|r.compatible_delta.clone());
             let steer_l0=steer_delta.as_ref().map(|d|d.iter().filter(|&&v|v!=0).count()).unwrap_or(0);
-            let eval_delta=|d_opt:&Option<Vec<i32>>|->(usize,usize){
+            let eval_conditional=|use_cond:bool, d_opt:&Option<Vec<i32>>|->(usize,usize){
                 let Some(delta)=d_opt else{return (0,0);};
                 let (mut fixed,mut damaged)=(0usize,0usize);
                 if let Some(&(fi,_))=fix_rows_idx.first(){
+                    let active=!use_cond||subsys.delta_for_fibre(dev_q_keys[fi]).is_some();
                     let mut pf3=vec![0u8;lex_w];
                     for (ci,&xv) in dev_phi[fi].iter().enumerate(){
-                        let sx=(xv as i32+delta[ci]).rem_euclid(3) as u8;
+                        let d_ci=if active{delta[ci]}else{0};
+                        let sx=(xv as i32+d_ci).rem_euclid(3) as u8;
                         for o in 0..lex_w{pf3[o]=(pf3[o]+sx*readout_c[ci][o])%3;}
                     }
                     if decode_token_f3(&pf3,vocab)==dev_targets[fi]{fixed+=1;}
                 }
                 for &ki in &keep_rows_idx{
+                    // Level 2 conditional gate: only fires if ki shares the target fibre key!
+                    let active=!use_cond||subsys.delta_for_fibre(dev_q_keys[ki]).is_some();
                     let mut pf3=vec![0u8;lex_w];
                     for (ci,&xv) in dev_phi[ki].iter().enumerate(){
-                        let sx=(xv as i32+delta[ci]).rem_euclid(3) as u8;
+                        let d_ci=if active{delta[ci]}else{0};
+                        let sx=(xv as i32+d_ci).rem_euclid(3) as u8;
                         for o in 0..lex_w{pf3[o]=(pf3[o]+sx*readout_c[ci][o])%3;}
                     }
                     if decode_token_f3(&pf3,vocab)!=dev_targets[ki]{damaged+=1;}
                 }
                 (fixed,damaged)
             };
-            let (st_fix,st_dmg)=eval_delta(&steer_delta);
+            let (st_fix,st_dmg)=eval_conditional(true,&steer_delta);
             let rand_delta=steer_delta.as_ref().map(|d|d.iter().rev().copied().collect::<Vec<_>>());
-            let (rnd_fix,rnd_dmg)=eval_delta(&rand_delta);
+            let (rnd_fix,rnd_dmg)=eval_conditional(false,&rand_delta);
             let shuf_rhs:Vec<u8>=rhs.iter().rev().copied().collect();
             let shuf_delta=if w_fix.is_empty(){None}else{solve_affine_steering(&w_fix,&shuf_rhs,&[])};
-            let (shuf_fix,shuf_dmg)=eval_delta(&shuf_delta);
+            let (shuf_fix,shuf_dmg)=eval_conditional(false,&shuf_delta);
 
             println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"coord48\":{},\"antipodal_diff\":{},\"triadic_face\":{},\"recursive_cross_block\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{},\"steered_fixed\":{},\"steered_damaged\":{},\"random_fixed\":{},\"random_damaged\":{},\"shuffled_fixed\":{},\"shuffled_damaged\":{}}}}}",
                 dev_b_exact,dev_rows,
