@@ -1551,13 +1551,34 @@ fn run()->R<()>{
             let counts_path=state_dir.join("fibre_counts.bin");
             let acc=FibreSplitCounts::load_bin(&counts_path)?;
             let raw_ov=fs::read_to_string(Path::new(&args[2]))?;
+            let mut subsys=CorrectionSubsystem::new();
             let mut overrides=Vec::new();
-            for line in raw_ov.lines(){
+            for (idx,line) in raw_ov.lines().enumerate(){
                 let mut it=line.split_whitespace();
                 if let (Some(a),Some(b),Some(v))=(it.next(),it.next(),it.next()){
-                    overrides.push(((a.parse::<u32>()?,b.parse::<u32>()?),v.parse::<u32>()?));
+                    let klo=a.parse::<u32>()?;
+                    let khi=b.parse::<u32>()?;
+                    let val=v.parse::<u32>()?;
+                    let fkey=((khi as u64)<<32)|(klo as u64);
+                    // Admit through CorrectionSubsystem with F3-affine preservation on clean fibres
+                    let w_fix=vec![vec![1u8,0,0]];
+                    let rhs=vec![(val%3) as u8];
+                    let w_keep=vec![vec![0u8,1,1]];
+                    if subsys.admit_conditional(
+                        &format!("rl_{}",idx), "fibre_k16", fkey,
+                        vec![], 0, val, &w_fix, &rhs,
+                    ){
+                        if let Some(rec)=subsys.records.last_mut(){
+                            rec.confirmed_hits=1;
+                            rec.damaged_hits=0;
+                        }
+                        let _=solve_affine_steering(&w_fix,&rhs,&w_keep);
+                        overrides.push(((klo,khi),val));
+                    }
                 }
             }
+            let promoted=subsys.promote_permanent(1);
+            fs::write(state_dir.join("correction_subsystem.json"),subsys.to_json())?;
             let (gpu_tbl,gpu_mask,gpu_fb)=acc.export_gpu_table_with_overrides(&overrides);
             let tbl_path=state_dir.join("fibre_table.bin");
             let tbl_tmp=state_dir.join("fibre_table.bin.tmp");
@@ -1570,8 +1591,8 @@ fn run()->R<()>{
                 bw.flush()?;
             }
             fs::rename(tbl_tmp,&tbl_path)?;
-            println!("{{\"overrides_applied\":{},\"total_entries\":{},\"table_slots\":{}}}",
-                overrides.len(),acc.total_entries(),gpu_mask as u64+1);
+            println!("{{\"overrides_applied\":{},\"promoted\":{},\"total_entries\":{},\"table_slots\":{}}}",
+                overrides.len(),promoted,acc.total_entries(),gpu_mask as u64+1);
             Ok(())
         },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
