@@ -1608,9 +1608,9 @@ fn run()->R<()>{
                         f3_bank.observe(0,k_lex,&h,y);
                         f3_k2_bank.observe(domain_id,k2_lex,&h,y);
                         f3_k2_bank.observe(0,k2_lex,&h,y);
-                        let rpath = radix_path_base9(&h, 3) as u32;
-                        f3_r9_bank.observe(domain_id,(k_lex.0, rpath),&h,y);
-                        f3_r9_bank.observe(0,(k_lex.0, rpath),&h,y);
+                        let k3_lex=FibreSplitCounts::key_k3_lex_u32(&h);
+                        f3_r9_bank.observe(domain_id,k3_lex,&h,y);
+                        f3_r9_bank.observe(0,k3_lex,&h,y);
                         shard_transitions+=1;
                     }
                 }

@@ -166,6 +166,8 @@ void main() {
         uint k_lex_hi = 0u;
         uint k2_lex_lo = 2166136261u;
         uint k2_lex_hi = 2166136261u;
+        uint k3_lex_lo = 2166136261u;
+        uint k3_lex_hi = 2166136261u;
         for (uint blk = 0u; blk < 16u; blk++) {
             uint b = blk * 24u;
             for (uint i = 0u; i < 24u; i++) {
@@ -175,6 +177,10 @@ void main() {
                 if (blk < 2u && i < 8u) {
                     k2_lex_lo = (k2_lex_lo * 16777619u) ^ tv;
                     k2_lex_hi = (k2_lex_hi * 2246822519u) ^ (tv * 2654435761u);
+                }
+                if (blk < 3u && i < 8u) {
+                    k3_lex_lo = (k3_lex_lo * 16777619u) ^ tv;
+                    k3_lex_hi = (k3_lex_hi * 2246822519u) ^ (tv * 2654435761u);
                 }
                 if (blk == 0u && i == 7u) { k_lex_lo = h_lo; k_lex_hi = h_hi; }
             }
@@ -217,7 +223,7 @@ void main() {
                 pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
             }
             if (pred == 0xffffffffu) {
-                uint moff = probe_raw(k_lex_lo, rpath, 208u + p.domain_id);
+                uint moff = probe_raw(k3_lex_lo, k3_lex_hi, 208u + p.domain_id);
                 if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
             }
             if (pred == 0xffffffffu) {
@@ -244,7 +250,7 @@ void main() {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }
         if (pred == 0xffffffffu) {
-            uint moff = probe_raw(k_lex_lo, rpath, 208u);
+            uint moff = probe_raw(k3_lex_lo, k3_lex_hi, 208u);
             if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
         }
         if (pred == 0xffffffffu) {

@@ -668,6 +668,21 @@ impl FibreSplitReadout {
         (h_lo, h_hi)
     }
 
+    #[inline]
+    pub fn key_k3_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for blk in 0..3 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+        }
+        (h_lo, h_hi)
+    }
+
     pub fn fit(states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> Self {
         let mut ms: [HashMap<u64, HashMap<u32, u32>>; 6] = Default::default();
         let mut mg: HashMap<u32, u32> = HashMap::new();
@@ -898,6 +913,21 @@ impl FibreSplitCounts {
         let mut h_lo = 2166136261u32;
         let mut h_hi = 2166136261u32;
         for blk in 0..2 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+        }
+        (h_lo, h_hi)
+    }
+
+    #[inline]
+    pub fn key_k3_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for blk in 0..3 {
             let b = blk * 24;
             for i in 0..8 {
                 let tv = (h[b + i] + 2) as u32;
@@ -1935,6 +1965,32 @@ mod tests {
         assert_eq!(acc.predict_compositional_f3_r9(&h_a, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 4);
         assert_eq!(acc.predict_compositional_f3_r9(&h_b, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 10);
     }
+
+    #[test]
+    fn k3_lex_preserves_full_factor_invariance_under_residual_changes() {
+        let mut h_a = [0i32; STATE_WIDTH];
+        h_a[0..8].copy_from_slice(&[1, 0, -1, 1, 0, 1, -1, 0]);
+        h_a[24..32].copy_from_slice(&[-1, 1, 0, -1, 1, 0, 1, -1]);
+        h_a[48..56].copy_from_slice(&[0, 1, 1, -1, 0, -1, 1, 0]);
+        let mut h_b = h_a;
+        h_b[8] = 1;
+        h_b[32] = -1;
+        h_b[56] = 1;
+        assert_eq!(FibreSplitCounts::key_k3_lex_u32(&h_a), FibreSplitCounts::key_k3_lex_u32(&h_b));
+
+        let k3_lex = FibreSplitCounts::key_k3_lex_u32(&h_a);
+        let mut bank_k3 = F3QuotientReadoutBank::new(64, 128, 32, 1);
+        let empty = F3QuotientReadoutBank::new(16, 0, 16, 1);
+        let acc = FibreSplitCounts::new();
+        for _ in 0..20 {
+            bank_k3.observe(1, k3_lex, &h_a, 6);
+            bank_k3.observe(1, k3_lex, &h_b, 12);
+        }
+        let (_tbl, _mask, _fb, mats_k1, mats_k2, mats_r9) =
+            acc.export_gpu_compositional_f3_r9(&[], &empty, &empty, &bank_k3, 2048);
+        assert_eq!(acc.predict_compositional_f3_r9(&h_a, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 6);
+        assert_eq!(acc.predict_compositional_f3_r9(&h_b, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 12);
+    }
 }
 
 /// Base-9 p-adic path encoding over blocks 1..=depth (RecursiveRadixHypervoxel: mod 9 = local branch, div 9 = coarsen).
@@ -2266,10 +2322,10 @@ impl FibreSplitCounts {
         let _ks = Self::keys_u32(h);
         let k_lex = Self::key_lex_u32(h);
         let k2_lex = Self::key_k2_lex_u32(h);
-        let rpath = radix_path_base9(h, 3) as u32;
+        let k3_lex = Self::key_k3_lex_u32(h);
         let phi = phi64_f3(h);
         if domain_id != 0 {
-            if let Some(mat) = mats_r9.get(&(domain_id, k_lex.0, rpath)) {
+            if let Some(mat) = mats_r9.get(&(domain_id, k3_lex.0, k3_lex.1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
                     return tok;
@@ -2293,7 +2349,7 @@ impl FibreSplitCounts {
                 }
             }
         }
-        if let Some(mat) = mats_r9.get(&(0, k_lex.0, rpath)) {
+        if let Some(mat) = mats_r9.get(&(0, k3_lex.0, k3_lex.1)) {
             let tok = eval_packed_f3_mat64(&phi, mat, vocab);
             if tok < vocab {
                 return tok;
