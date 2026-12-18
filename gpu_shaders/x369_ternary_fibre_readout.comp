@@ -23,7 +23,7 @@ uint probe(uint klo, uint khi, uint want_tag) {
         uint v1 = table[base + 2u];
         if (v1 == 0u) return 0xffffffffu;
         if (table[base + 0u] == klo && table[base + 1u] == khi && table[base + 3u] == want_tag) {
-            return v1 - 1u;
+            return (v1 & 0xfffu) - 1u;
         }
         slot = (slot + 1u) & p.mask;
     }

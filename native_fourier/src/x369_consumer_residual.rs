@@ -738,6 +738,34 @@ impl InlineCounts {
     }
 
     #[inline]
+    pub fn top2(&self) -> (u32, Option<u32>) {
+        match self {
+            InlineCounts::Single(y0, _) => (*y0, None),
+            InlineCounts::Multi(v) => {
+                let mut best = (0u32, 0u32);
+                let mut second = (0u32, 0u32);
+                let mut has_best = false;
+                let mut has_second = false;
+                for &(y, c) in v.iter() {
+                    let better_best = !has_best || c > best.1 || (c == best.1 && y < best.0);
+                    if better_best {
+                        if has_best {
+                            second = best;
+                            has_second = true;
+                        }
+                        best = (y, c);
+                        has_best = true;
+                    } else if !has_second || c > second.1 || (c == second.1 && y < second.0) {
+                        second = (y, c);
+                        has_second = true;
+                    }
+                }
+                (best.0, if has_second { Some(second.0) } else { None })
+            }
+        }
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         match self {
             InlineCounts::Single(_, _) => 1,
@@ -924,14 +952,15 @@ impl FibreSplitCounts {
         let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
         let mut table = vec![0u32; cap * 4];
-        let mut insert = |klo: u32, khi: u32, val: u32, tag: u32| {
+        let mut insert = |klo: u32, khi: u32, val: u32, val2: Option<u32>, tag: u32| {
             let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
+            let packed_v = (val + 1) | (val2.map(|v| (v + 1) << 12).unwrap_or(0));
             for _ in 0..32 {
                 let base = (slot as usize) * 4;
                 if table[base + 2] == 0 {
                     table[base] = klo;
                     table[base + 1] = khi;
-                    table[base + 2] = val + 1;
+                    table[base + 2] = packed_v;
                     table[base + 3] = tag;
                     break;
                 }
@@ -940,19 +969,21 @@ impl FibreSplitCounts {
         };
         // Tag 7 CorrectionSubsystem overrides (keyed on full 384-D k16) inserted first.
         for &((klo, khi), val) in overrides {
-            insert(klo, khi, val, 7u32);
+            insert(klo, khi, val, None, 7u32);
         }
         for (lvl, m) in self.maps.iter().enumerate() {
             let tag = (lvl + 1) as u32;
             for (&(klo, khi), entry) in m {
-                insert(klo, khi, entry.counts.argmax(), tag);
+                let (v1, v2) = entry.counts.top2();
+                insert(klo, khi, v1, v2, tag);
             }
         }
         for (&did, dm) in &self.domain_maps {
             for (lvl, m) in dm.iter().enumerate() {
                 let tag = did * 8 + (lvl + 1) as u32;
                 for (&(klo, khi), entry) in m {
-                    insert(klo, khi, entry.counts.argmax(), tag);
+                    let (v1, v2) = entry.counts.top2();
+                    insert(klo, khi, v1, v2, tag);
                 }
             }
         }

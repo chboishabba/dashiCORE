@@ -12,14 +12,17 @@ int read_trit(uint row, uint site) {
     return ((w.x & bit) == 0u) ? 0 : (((w.y & bit) != 0u) ? 1 : -1);
 }
 
-uint probe(uint klo, uint khi, uint want_tag) {
+uint probe_packed(uint klo, uint khi, uint want_tag) {
     uint slot = (klo ^ (khi * 2654435761u)) & p.mask;
     for (uint step = 0u; step < 32u; step++) {
         uint base = slot * 4u;
         uint v1 = table[base + 2u];
         if (v1 == 0u) return 0xffffffffu;
         if (table[base + 0u] == klo && table[base + 1u] == khi && table[base + 3u] == want_tag) {
-            return v1 - 1u;
+            uint p1 = (v1 & 0xfffu) - 1u;
+            uint p2 = ((v1 >> 12u) & 0xfffu);
+            uint p2_tok = (p2 == 0u) ? p1 : (p2 - 1u);
+            return (p1 & 0xffffu) | ((p2_tok & 0xffffu) << 16u);
         }
         slot = (slot + 1u) & p.mask;
     }
@@ -49,17 +52,17 @@ void main() {
             else if (blk == 15u) { k_lo[5] = h_lo; k_hi[5] = h_hi; }
         }
 
-        uint pred = probe(k_lo[5], k_hi[5], 7u);
+        uint pred = probe_packed(k_lo[5], k_hi[5], 7u);
         if (p.domain_id != 0u) {
             uint dbase = p.domain_id * 8u;
             for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
-                pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
+                pred = probe_packed(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
             }
         }
         for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
-            pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
+            pred = probe_packed(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }
-        if (pred == 0xffffffffu) pred = p.fallback_tok;
+        if (pred == 0xffffffffu) pred = (p.fallback_tok & 0xffffu) | ((p.fallback_tok & 0xffffu) << 16u);
         out_preds[row] = pred;
     }
 }
