@@ -794,6 +794,8 @@ pub struct FibreEntry {
 pub struct FibreSplitCounts {
     pub maps: [HashMap<(u32, u32), FibreEntry>; 6],
     pub domain_maps: HashMap<u32, [HashMap<(u32, u32), FibreEntry>; 6]>,
+    pub face_maps: HashMap<(u32, u32), InlineCounts>,
+    pub domain_face_maps: HashMap<u32, HashMap<(u32, u32), InlineCounts>>,
     pub mg: HashMap<u32, u32>,
     pub total_transitions: u64,
 }
@@ -803,9 +805,27 @@ impl FibreSplitCounts {
         Self {
             maps: Default::default(),
             domain_maps: HashMap::new(),
+            face_maps: HashMap::new(),
+            domain_face_maps: HashMap::new(),
             mg: HashMap::new(),
             total_transitions: 0,
         }
+    }
+
+    #[inline]
+    pub fn face_key_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut flo = 2166136261u32;
+        let mut fhi = 2166136261u32;
+        for blk in 0..4 {
+            let b = blk * 24;
+            for pt in 0..8 {
+                let fval = h[b + pt] * h[b + 8 + pt] * h[b + 16 + pt];
+                let tv = (fval + 2) as u32;
+                flo = flo.wrapping_mul(16777619u32) ^ tv;
+                fhi = fhi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+        }
+        (flo, fhi)
     }
 
     #[inline]
@@ -853,6 +873,13 @@ impl FibreSplitCounts {
                 }
             }
         }
+        let fk = Self::face_key_u32(h);
+        match self.face_maps.entry(fk) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(y, 1),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(InlineCounts::Single(y, 1));
+            }
+        }
         if domain_id != 0 {
             let dm = self.domain_maps.entry(domain_id).or_default();
             for lvl in 0..6 {
@@ -865,6 +892,13 @@ impl FibreSplitCounts {
                             counts: InlineCounts::Single(y, 1),
                         });
                     }
+                }
+            }
+            let dfm = self.domain_face_maps.entry(domain_id).or_default();
+            match dfm.entry(fk) {
+                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(y, 1),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(InlineCounts::Single(y, 1));
                 }
             }
         }
@@ -888,6 +922,7 @@ impl FibreSplitCounts {
     #[inline]
     pub fn predict_indexed(&self, h: &[i32; STATE_WIDTH], domain_id: u32) -> u32 {
         let ks = Self::keys_u32(h);
+        let fk = Self::face_key_u32(h);
         if domain_id != 0 {
             if let Some(dm) = self.domain_maps.get(&domain_id) {
                 for lvl in (0..6).rev() {
@@ -896,11 +931,19 @@ impl FibreSplitCounts {
                     }
                 }
             }
+            if let Some(dfm) = self.domain_face_maps.get(&domain_id) {
+                if let Some(c) = dfm.get(&fk) {
+                    return c.argmax();
+                }
+            }
         }
         for lvl in (0..6).rev() {
             if let Some(entry) = self.maps[lvl].get(&ks[lvl]) {
                 return entry.counts.argmax();
             }
+        }
+        if let Some(c) = self.face_maps.get(&fk) {
+            return c.argmax();
         }
         Self::argmax_map(&self.mg)
     }
@@ -913,7 +956,8 @@ impl FibreSplitCounts {
     pub fn total_entries(&self) -> usize {
         let base: usize = self.maps.iter().map(|m| m.len()).sum();
         let dom: usize = self.domain_maps.values().map(|dm| dm.iter().map(|m| m.len()).sum::<usize>()).sum();
-        base + dom
+        let f_dom: usize = self.domain_face_maps.values().map(|m| m.len()).sum();
+        base + dom + self.face_maps.len() + f_dom
     }
 
     fn quotient_levels(maps: &mut [HashMap<(u32, u32), FibreEntry>; 6]) -> usize {
@@ -987,6 +1031,17 @@ impl FibreSplitCounts {
                 }
             }
         }
+        for (&(klo, khi), counts) in &self.face_maps {
+            let (v1, v2) = counts.top2();
+            insert(klo, khi, v1, v2, 8u32);
+        }
+        for (&did, dfm) in &self.domain_face_maps {
+            let tag = did * 8 + 7u32;
+            for (&(klo, khi), counts) in dfm {
+                let (v1, v2) = counts.top2();
+                insert(klo, khi, v1, v2, tag);
+            }
+        }
         (table, mask, Self::argmax_map(&self.mg))
     }
 
@@ -994,7 +1049,7 @@ impl FibreSplitCounts {
         use std::io::Write;
         let tmp = path.with_extension("bin.tmp");
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        w.write_all(b"X369FC03")?;
+        w.write_all(b"X369FC04")?;
         w.write_all(&self.total_transitions.to_le_bytes())?;
         w.write_all(&(self.mg.len() as u32).to_le_bytes())?;
         for (&y, &cnt) in &self.mg {
@@ -1032,6 +1087,33 @@ impl FibreSplitCounts {
             w.write_all(&did.to_le_bytes())?;
             write_levels(&mut w, dm)?;
         }
+        let write_face = |w: &mut std::io::BufWriter<std::fs::File>, fm: &HashMap<(u32, u32), InlineCounts>| -> std::io::Result<()> {
+            w.write_all(&(fm.len() as u32).to_le_bytes())?;
+            for (&(klo, khi), counts) in fm {
+                w.write_all(&klo.to_le_bytes())?;
+                w.write_all(&khi.to_le_bytes())?;
+                w.write_all(&(counts.len() as u32).to_le_bytes())?;
+                match counts {
+                    InlineCounts::Single(y, cnt) => {
+                        w.write_all(&y.to_le_bytes())?;
+                        w.write_all(&cnt.to_le_bytes())?;
+                    }
+                    InlineCounts::Multi(v) => {
+                        for &(y, cnt) in v.iter() {
+                            w.write_all(&y.to_le_bytes())?;
+                            w.write_all(&cnt.to_le_bytes())?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        write_face(&mut w, &self.face_maps)?;
+        w.write_all(&(self.domain_face_maps.len() as u32).to_le_bytes())?;
+        for (&did, dfm) in &self.domain_face_maps {
+            w.write_all(&did.to_le_bytes())?;
+            write_face(&mut w, dfm)?;
+        }
         w.flush()?;
         std::fs::rename(tmp, path)?;
         Ok(())
@@ -1042,7 +1124,7 @@ impl FibreSplitCounts {
         let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != b"X369FC03" {
+        if &magic != b"X369FC04" {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad magic"));
         }
         let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> std::io::Result<u32> {
@@ -1097,7 +1179,39 @@ impl FibreSplitCounts {
             let dm = read_levels(&mut r)?;
             domain_maps.insert(did, dm);
         }
-        Ok(Self { maps, domain_maps, mg, total_transitions })
+        let read_face = |r: &mut std::io::BufReader<std::fs::File>| -> std::io::Result<HashMap<(u32, u32), InlineCounts>> {
+            let fm_len = read_u32(r)? as usize;
+            let mut fm = HashMap::with_capacity(fm_len);
+            for _ in 0..fm_len {
+                let klo = read_u32(r)?;
+                let khi = read_u32(r)?;
+                let n_tgt = read_u32(r)? as usize;
+                let ic = if n_tgt == 1 {
+                    let y = read_u32(r)?;
+                    let cnt = read_u32(r)?;
+                    InlineCounts::Single(y, cnt)
+                } else {
+                    let mut v = Vec::with_capacity(n_tgt);
+                    for _ in 0..n_tgt {
+                        let y = read_u32(r)?;
+                        let cnt = read_u32(r)?;
+                        v.push((y, cnt));
+                    }
+                    InlineCounts::Multi(Box::new(v))
+                };
+                fm.insert((klo, khi), ic);
+            }
+            Ok(fm)
+        };
+        let face_maps = read_face(&mut r)?;
+        let n_fdom = read_u32(&mut r)? as usize;
+        let mut domain_face_maps = HashMap::with_capacity(n_fdom);
+        for _ in 0..n_fdom {
+            let did = read_u32(&mut r)?;
+            let dfm = read_face(&mut r)?;
+            domain_face_maps.insert(did, dfm);
+        }
+        Ok(Self { maps, domain_maps, face_maps, domain_face_maps, mg, total_transitions })
     }
 }
 

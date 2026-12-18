@@ -56,18 +56,32 @@ void main() {
             else if (blk == 15u) { k_lo[5] = h_lo; k_hi[5] = h_hi; }
         }
 
+        uint flo = 2166136261u;
+        uint fhi = 2166136261u;
+        for (uint blk = 0u; blk < 4u; blk++) {
+            uint b = blk * 24u;
+            for (uint pt = 0u; pt < 8u; pt++) {
+                int fval = read_trit(row, b + pt) * read_trit(row, b + 8u + pt) * read_trit(row, b + 16u + pt);
+                uint tv = uint(fval + 2);
+                flo = (flo * 16777619u) ^ tv;
+                fhi = (fhi * 2246822519u) ^ (tv * 2654435761u);
+            }
+        }
+
         uint pred = 0xffffffffu;
-        // Priority: Tag 7 (k16) -> Domain-indexed (domain_id * 8 + lvl + 1) -> Shared (lvl + 1)
+        // Priority: Tag 7 (k16) -> Domain (k16..k3 -> face_k4 -> k2..k1) -> Shared (k16..k3 -> face_k4 -> k2..k1)
         pred = probe(k_lo[5], k_hi[5], 7u);
         if (p.domain_id != 0u) {
             uint dbase = p.domain_id * 8u;
             for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
                 pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
             }
+            if (pred == 0xffffffffu) pred = probe(flo, fhi, dbase + 7u);
         }
         for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }
+        if (pred == 0xffffffffu) pred = probe(flo, fhi, 8u);
         if (pred == 0xffffffffu) pred = p.fallback_tok;
         if (pred == targets[row]) exact += 1u;
     }
