@@ -59,6 +59,7 @@ void main() {
             int f5 = int(model_words[eb + 5u]);
             int t0 = int(model_words[eb + 6u]);
             int t1 = int(model_words[eb + 7u]);
+            int t2 = int(model_words[eb + 8u]);
 
             int y_vec[WIDTH];
             for (uint i = 0u; i < WIDTH; i++) {
@@ -77,7 +78,8 @@ void main() {
             int next_h[WIDTH];
             for (uint i = 0u; i < WIDTH; i++) {
                 int h_anti = s * h[e][i ^ 1u];
-                next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+                int h_cross = s * h[e][i >= 24u ? (i - 24u) : i];
+                next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i] + t2 * h_cross);
             }
             for (uint i = 0u; i < WIDTH; i++) h[e][i] = next_h[i];
         }

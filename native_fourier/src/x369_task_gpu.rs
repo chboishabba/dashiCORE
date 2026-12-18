@@ -219,6 +219,7 @@ impl TaskGpuModel {
                 ];
                 let t0 = self.words[eb + 6] as i32;
                 let t1 = self.words[eb + 7] as i32;
+                let t2 = self.words[eb + 8] as i32;
 
                 let mut y_vec = [0i32; TASK_MAX_WIDTH];
                 for i in 0..width {
@@ -236,7 +237,8 @@ impl TaskGpuModel {
                 let mut next_h = [0i32; TASK_MAX_WIDTH];
                 for i in 0..width {
                     let h_anti = s * h[e][i ^ 1];
-                    next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+                    let h_cross = s * h[e][if i >= 24 { i - 24 } else { i }];
+                    next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i] + t2 * h_cross);
                 }
                 h[e][..width].copy_from_slice(&next_h[..width]);
             }
@@ -305,7 +307,11 @@ pub fn lower_structured_task_model(model: &TaskGpuModel) -> Result<(crate::x369_
         let eb = 6 + e * 10;
         let f = (0..6).map(|j| (model.words[eb + j] as i32).clamp(-1, 1) as i8).collect::<Vec<_>>();
         for _ in 0..width { coeffs.push(f.clone()); }
-        let t = vec![(model.words[eb + 6] as i32).clamp(-1, 1) as i8, (model.words[eb + 7] as i32).clamp(-1, 1) as i8];
+        let t = vec![
+            (model.words[eb + 6] as i32).clamp(-1, 1) as i8,
+            (model.words[eb + 7] as i32).clamp(-1, 1) as i8,
+            (model.words[eb + 8] as i32).clamp(-1, 1) as i8,
+        ];
         for _ in 0..width { coeffs.push(t.clone()); }
     }
     for e in 0..experts {
@@ -425,6 +431,7 @@ mod tests {
             words[eb + 1] = (-1i32) as u32; // f1 = -1
             words[eb + 6] = 1u32; // t0 = +1
             words[eb + 7] = 1u32; // t1 = +1
+            words[eb + 8] = 1u32; // t2 = +1 (cross-block i-24 transport)
         }
         words[42] = 1u32; // e=0 always +1
         words[43] = (-1i32) as u32; // e=1 signed

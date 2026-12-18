@@ -1240,8 +1240,9 @@ fn run()->R<()>{
             println!("{{\"steps\":{},\"packet_bytes\":{},\"expected_bytes\":{}}}",steps.len(),packet.len(),expected.len());
             Ok(())
         },
-        Some("consumer-residual-audit") if args.len()==5||args.len()==6=>{
+        Some("consumer-residual-audit") if args.len()>=5&&args.len()<=8=>{
             use dashi_native_fourier::x369_consumer_residual::*;
+            use dashi_native_fourier::x369_task_gpu::load_task_gpu_checkpoint;
             let read_toks=|p:&Path|->R<(u32,usize,usize,Vec<Vec<u32>>)> {
                 let mut f=fs::File::open(p)?;
                 let mut hdr_bytes=Vec::new();let mut b=[0u8;1];
@@ -1259,7 +1260,9 @@ fn run()->R<()>{
             };
             let (vocab,tr_win,win_len,tr_wins)=read_toks(Path::new(&args[1]))?;
             let (_,dev_win,_,dev_wins)=read_toks(Path::new(&args[2]))?;
-            let full_tr_wins=if args.len()==6{Some(read_toks(Path::new(&args[5]))?.3)}else{None};
+            let full_tr_wins=if args.len()>=6{Some(read_toks(Path::new(&args[5]))?.3)}else{None};
+            let corr_out=if args.len()>=7{Some(Path::new(&args[6]))}else{None};
+            let ckpt_for_gen=if args.len()>=8{Some(Path::new(&args[7]))}else{None};
             let mut lex_w=1usize;while 3u32.pow(lex_w as u32)<vocab{lex_w+=1;}
 
             let read_states=|p:&Path,expected_rows:usize|->R<Vec<[i32;STATE_WIDTH]>> {
@@ -1421,15 +1424,27 @@ fn run()->R<()>{
             let shuf_rhs:Vec<u8>=rhs.iter().rev().copied().collect();
             let shuf_delta=if w_fix.is_empty(){None}else{solve_affine_steering(&w_fix,&shuf_rhs,&[])};
             let (shuf_fix,shuf_dmg)=eval_conditional(false,&shuf_delta);
+            if let Some(p)=corr_out{
+                fs::write(p,subsys.to_json())?;
+            }
+            let (gen_uniq,gen_rep8)=if let Some(cp)=ckpt_for_gen{
+                let raw=fs::read_to_string(cp)?;
+                let hdr=raw.lines().next().unwrap_or("");
+                let cid=hdr.split_whitespace().nth(1).unwrap_or("");
+                let (m,_)=load_task_gpu_checkpoint(cp,cid)?;
+                let (_,u,r8)=generate_teacher_free_structured(&m,&readout_c,&dev_wins[0][..16],256);
+                (u,r8)
+            }else{(0,0)};
 
-            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"coord48\":{},\"antipodal_diff\":{},\"triadic_face\":{},\"recursive_cross_block\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{},\"steered_fixed\":{},\"steered_damaged\":{},\"random_fixed\":{},\"random_damaged\":{},\"shuffled_fixed\":{},\"shuffled_damaged\":{}}}}}",
+            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"coord48\":{},\"antipodal_diff\":{},\"triadic_face\":{},\"recursive_cross_block\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{},\"steered_fixed\":{},\"steered_damaged\":{},\"random_fixed\":{},\"random_damaged\":{},\"shuffled_fixed\":{},\"shuffled_damaged\":{}}},\"teacher_free_gen_256\":{{\"unique_tokens\":{},\"repeated_8grams\":{}}}}}",
                 dev_b_exact,dev_rows,
                 tr_ceil.unique_states,tr_ceil.colliding_states,tr_ceil.a_max,
                 dev_ceil.unique_states,dev_ceil.colliding_states,dev_ceil.a_max,
                 readout_rank,ro_tr_exact,fit_n,ro_dev_exact,dev_rows,
                 res_exact,res_g,res_l,(res_g as isize)-(res_l as isize),
                 split_coord24,split_coord48,split_anti,split_face,split_rec,
-                steer_delta.is_some(),steer_l0,st_fix,st_dmg,rnd_fix,rnd_dmg,shuf_fix,shuf_dmg);
+                steer_delta.is_some(),steer_l0,st_fix,st_dmg,rnd_fix,rnd_dmg,shuf_fix,shuf_dmg,
+                gen_uniq,gen_rep8);
             Ok(())
         },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{

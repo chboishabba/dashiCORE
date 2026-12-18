@@ -504,6 +504,106 @@ impl CorrectionSubsystem {
         }
         promoted
     }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"schema\":\"x369.correction-subsystem.v1\",\"records\":[");
+        for (i, r) in self.records.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!(
+                "{{\"source_id\":\"{}\",\"model_id\":\"{}\",\"fibre_key\":{},\"original_pred\":{},\"verified_correction\":{},\"confirmed_hits\":{},\"damaged_hits\":{},\"l0_norm\":{}}}",
+                r.source_id, r.model_id, r.fibre_key, r.original_pred, r.verified_correction,
+                r.confirmed_hits, r.damaged_hits, r.dependencies.len()
+            ));
+        }
+        out.push_str(&format!("],\"absorbed_count\":{}}}", self.absorbed_fibres.len()));
+        out
+    }
+}
+
+/// P0.9 Teacher-free autoregressive generation from the 384-D cross-block TaskModel
+/// + reverse-solved F3 geometric readout (with incumbent B(x) completely removed).
+pub fn generate_teacher_free_structured(
+    model: &crate::x369_task_gpu::TaskGpuModel,
+    readout_c: &[Vec<u8>],
+    prompt: &[u32],
+    steps: usize,
+) -> (Vec<u32>, usize, usize) {
+    let width = model.width().min(STATE_WIDTH);
+    let lex_w = model.lexical_width();
+    let vocab = model.vocab();
+    let experts = model.experts();
+    let rsite1 = model.words[5] as usize;
+    let rc_route = [
+        model.words[42] as i32, model.words[43] as i32,
+        model.words[44] as i32, model.words[45] as i32,
+    ];
+    let mut h = [[0i32; STATE_WIDTH]; 4];
+    let step_h = |tok: u32, h: &mut [[i32; STATE_WIDTH]; 4]| {
+        let mut lex_x = [0i32; 16];
+        let mut tx = tok;
+        for d in 0..lex_w { lex_x[d] = (tx % 3) as i32 - 1; tx /= 3; }
+        let xr = lex_x[rsite1 % lex_w];
+        for e in 0..experts {
+            let s = if e == 0 { bal(rc_route[0]) } else { bal(rc_route[e] * xr) };
+            if s == 0 { continue; }
+            let eb = 6 + e * 10;
+            let f = [
+                model.words[eb] as i32, model.words[eb + 1] as i32, model.words[eb + 2] as i32,
+                model.words[eb + 3] as i32, model.words[eb + 4] as i32, model.words[eb + 5] as i32,
+            ];
+            let t0 = model.words[eb + 6] as i32;
+            let t1 = model.words[eb + 7] as i32;
+            let t2 = model.words[eb + 8] as i32;
+            let mut y_vec = [0i32; STATE_WIDTH];
+            for i in 0..width {
+                let blk = (i / 24) * 24; let lane = i / 8; let pt = i % 8;
+                let i_g1 = blk + 8 * ((lane + 1) % 3) + pt;
+                let i_g2 = blk + 8 * ((lane + 2) % 3) + pt;
+                let x0 = if i < lex_w { s * lex_x[i] } else { 0 };
+                let x1 = if i_g1 < lex_w { s * lex_x[i_g1] } else { 0 };
+                let x2 = if i_g2 < lex_w { s * lex_x[i_g2] } else { 0 };
+                let hi = s * h[e][i];
+                y_vec[i] = bal(f[0] * x0 + f[1] * x1 + f[2] * x2 + f[3] * (x0 * hi) + f[4] * (x1 * hi) + f[5] * (x2 * hi));
+            }
+            let mut next_h = [0i32; STATE_WIDTH];
+            for i in 0..width {
+                let h_anti = s * h[e][i ^ 1];
+                let h_cross = s * h[e][if i >= 24 { i - 24 } else { i }];
+                next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i] + t2 * h_cross);
+            }
+            h[e][..width].copy_from_slice(&next_h[..width]);
+        }
+    };
+    for &tok in prompt.iter().take(prompt.len().saturating_sub(1)) {
+        step_h(tok, &mut h);
+    }
+    let mut cur = prompt.last().copied().unwrap_or(0);
+    let mut out = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        step_h(cur, &mut h);
+        let h0 = &h[0];
+        let mut phi = trialectic_27_features(h0[0], h0[8], h0[16]).to_vec();
+        for &s in &[1usize,2,3,4,5,6,24,25,26,27,28,29,30,48,49,50,51,52,53,54,72,73,74,75,76,77,78] {
+            phi.push(to_f3(h0[s]));
+        }
+        for d in 0..7 { phi.push(to_f3(h0[d] * h0[24 + d])); }
+        for d in 0..7 { phi.push(to_f3(bal(h0[d] - h0[d ^ 1]))); }
+        let mut pred_f3 = vec![0u8; lex_w];
+        for (ci, &xv) in phi.iter().enumerate() {
+            if xv == 0 || ci >= readout_c.len() { continue; }
+            for o in 0..lex_w { pred_f3[o] = (pred_f3[o] + xv * readout_c[ci][o]) % 3; }
+        }
+        let tok = decode_token_f3(&pred_f3, vocab);
+        out.push(tok);
+        cur = tok;
+    }
+    let uniq: std::collections::HashSet<u32> = out.iter().copied().collect();
+    let mut seen_8 = std::collections::HashSet::new();
+    let mut rep_8 = 0usize;
+    for w in out.windows(8) {
+        if !seen_8.insert(w.to_vec()) { rep_8 += 1; }
+    }
+    (out, uniq.len(), rep_8)
 }
 
 #[cfg(test)]

@@ -85,7 +85,9 @@ pub fn structured_task(input:TokenCodebook,output:TokenCodebook,
     let f=Basis{variables:vec![Variable::Input(0),gather(1),gather(2),Variable::Input(1)],
         terms:vec![vec![0],vec![1],vec![2],vec![0,3],vec![1,3],vec![2,3]]};
     let t=Basis{variables:vec![Variable::Gather{input:0,map:(0..WIDTH).map(|i|i^1).collect()},
-        Variable::Input(2)],terms:vec![vec![0],vec![1]]};
+        Variable::Input(2),
+        Variable::Gather{input:0,map:(0..WIDTH).map(|i|if i>=24{i-24}else{i}).collect()}],
+        terms:vec![vec![0],vec![1],vec![2]]};
     let head=|arity:usize|Basis{variables:(0..arity).map(Variable::Input).collect(),
         terms:(0..arity).map(|i|vec![i]).collect()};
     let a=TaskArchitecture{network:Network{width:WIDTH,experts:vec![Expert{f,t};n]},
