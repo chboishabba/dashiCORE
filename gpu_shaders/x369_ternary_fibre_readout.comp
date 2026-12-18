@@ -79,11 +79,19 @@ uint eval_f3_mat(uint row, uint mat_off) {
     return tok < 2048u ? tok : 0xffffffffu;
 }
 
-uint eval_f3_mat64(uint row, uint mat_off) {
+int read_res(uint row, uint idx, uint res_steer) {
+    int base = read_trit(row, idx);
+    if (res_steer == 0u || idx < 8u || idx >= 24u) return base;
+    uint c = (res_steer >> ((idx - 8u) * 2u)) & 3u;
+    int d = (c == 1u) ? 1 : ((c == 2u) ? -1 : 0);
+    return clamp(base + d, -1, 1);
+}
+
+uint eval_f3_mat64(uint row, uint mat_off, uint res_steer) {
     int pv[64];
     for (uint d = 0u; d < 7u; d++) {
         int h0 = read_trit(row, d);
-        int h8 = read_trit(row, 8u + d);
+        int h8 = read_res(row, 8u + d, res_steer);
         int h24 = read_trit(row, 24u + d);
         int h48 = read_trit(row, 48u + d);
         int h72 = read_trit(row, 72u + d);
@@ -104,7 +112,7 @@ uint eval_f3_mat64(uint row, uint mat_off) {
             int hb = read_trit(row, b + d);
             int hr = read_trit(row, b + 8u + d);
             if (hb != 0 || hr != 0) nz += 1;
-            sc += read_trit(row, d) * hb + read_trit(row, 8u + d) * hr;
+            sc += read_trit(row, d) * hb + read_res(row, 8u + d, res_steer) * hr;
         }
         int total = (nz > 0) ? (sc * 2 + nz) : -1000;
         if (total > best_attn) {
@@ -116,16 +124,16 @@ uint eval_f3_mat64(uint row, uint mat_off) {
     for (uint d = 0u; d < 7u; d++) {
         pv[42u + d] = read_trit(row, ab + d);
     }
-    pv[49] = read_trit(row, 15u);
-    pv[50] = read_trit(row, 0u) * read_trit(row, 8u) * read_trit(row, 16u);
+    pv[49] = read_res(row, 15u, res_steer);
+    pv[50] = read_trit(row, 0u) * read_res(row, 8u, res_steer) * read_res(row, 16u, res_steer);
     pv[51] = read_trit(row, 24u) * read_trit(row, 32u) * read_trit(row, 40u);
     pv[52] = read_trit(row, 0u) * read_trit(row, 24u) * read_trit(row, 48u);
     pv[53] = read_trit(row, 1u) * read_trit(row, 25u) * read_trit(row, 49u);
     pv[54] = read_trit(row, 2u) * read_trit(row, 26u) * read_trit(row, 50u);
-    pv[55] = read_trit(row, 1u) * read_trit(row, 9u) * read_trit(row, 17u);
-    pv[56] = read_trit(row, 2u) * read_trit(row, 10u) * read_trit(row, 18u);
-    pv[57] = read_trit(row, 3u) * read_trit(row, 11u) * read_trit(row, 19u);
-    pv[58] = read_trit(row, 4u) * read_trit(row, 12u) * read_trit(row, 20u);
+    pv[55] = read_trit(row, 1u) * read_res(row, 9u, res_steer) * read_res(row, 17u, res_steer);
+    pv[56] = read_trit(row, 2u) * read_res(row, 10u, res_steer) * read_res(row, 18u, res_steer);
+    pv[57] = read_trit(row, 3u) * read_res(row, 11u, res_steer) * read_res(row, 19u, res_steer);
+    pv[58] = read_trit(row, 4u) * read_res(row, 12u, res_steer) * read_res(row, 20u, res_steer);
     pv[59] = read_trit(row, ab + 8u);
     pv[60] = read_trit(row, ab + 9u);
     pv[61] = read_trit(row, ab + 10u);
@@ -214,6 +222,11 @@ void main() {
             rpath = rpath * 9u + (d0 * 3u + d1);
         }
 
+        uint res_steer = probe_raw(k3_lex_lo, k3_lex_hi, 6u);
+        if (res_steer == 0xffffffffu) res_steer = probe_raw(k2_lex_lo, k2_lex_hi, 6u);
+        if (res_steer == 0xffffffffu) res_steer = probe_raw(k_lex_lo, k_lex_hi, 6u);
+        if (res_steer == 0xffffffffu) res_steer = 0u;
+
         uint pred = 0xffffffffu;
         // Priority: Tag 7 (k16) -> Domain (k16..k2 -> res9 -> k2_F3 -> k1_F3 -> k1 -> face_k4) -> Shared
         pred = probe(k_lo[5], k_hi[5], 7u);
@@ -224,7 +237,7 @@ void main() {
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k3_lex_lo, k3_lex_hi, 208u + p.domain_id);
-                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lo[1], k_hi[1], 160u + p.domain_id);
@@ -232,11 +245,11 @@ void main() {
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 176u + p.domain_id);
-                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lex_lo, k_lex_hi, 144u + p.domain_id);
-                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lo[0], k_hi[0], 128u + p.domain_id);
@@ -251,7 +264,7 @@ void main() {
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k3_lex_lo, k3_lex_hi, 208u);
-            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[1], k_hi[1], 160u);
@@ -259,11 +272,11 @@ void main() {
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 176u);
-            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lex_lo, k_lex_hi, 144u);
-            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[0], k_hi[0], 128u);

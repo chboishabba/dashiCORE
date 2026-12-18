@@ -322,6 +322,103 @@ pub fn solve_affine_steering(
     Some(delta)
 }
 
+#[inline]
+pub fn pack_residual_delta_u32(delta_16: &[i32; 16]) -> u32 {
+    let mut out = 0u32;
+    for (i, &v) in delta_16.iter().enumerate() {
+        let c = if v > 0 { 1u32 } else if v < 0 { 2u32 } else { 0u32 };
+        out |= c << (i * 2);
+    }
+    out
+}
+
+#[inline]
+pub fn eval_mat_int_argmax(w_mat: &[[u8; 64]], pv: &[i32; 64]) -> usize {
+    let mut best_c = 0usize;
+    let mut best_s = i32::MIN;
+    for (c, row) in w_mat.iter().enumerate() {
+        let mut s = 0i32;
+        for f in 0..64 {
+            let wt = match row[f] % 3 { 1 => 1i32, 2 => -1i32, _ => 0i32 };
+            s += wt * pv[f];
+        }
+        if s > best_s {
+            best_s = s;
+            best_c = c;
+        }
+    }
+    best_c
+}
+
+/// Solve F3 affine steering while constraining BOTH winning and runner-up rows in W_keep,
+/// and verifying exact integer argmax damaged_hits == 0 across all keep_states.
+pub fn solve_affine_steering_argmax_safe(
+    w_mat: &[[u8; 64]],
+    tgt_slot: usize,
+    pred_slot: usize,
+    pv_fix: &[i32; 64],
+    keep_states: &[([i32; 64], usize)],
+) -> Option<(Vec<i32>, usize)> {
+    if tgt_slot >= w_mat.len() || pred_slot >= w_mat.len() || tgt_slot == pred_slot {
+        return None;
+    }
+    let mut w_diff = vec![0u8; 64];
+    for f in 0..64 {
+        w_diff[f] = (w_mat[tgt_slot][f] + 3 - (w_mat[pred_slot][f] % 3)) % 3;
+    }
+    let w_fix = vec![w_diff];
+    let mut w_keep: Vec<Vec<u8>> = Vec::new();
+    for &(ref pv_k, win_k) in keep_states {
+        if win_k >= w_mat.len() { continue; }
+        // Constrain BOTH the winning row AND the actual runner-up row on pv_k
+        w_keep.push(w_mat[win_k].to_vec());
+        let mut best_other = None;
+        let mut best_other_s = i32::MIN;
+        for (other, row) in w_mat.iter().enumerate() {
+            if other == win_k { continue; }
+            let mut s = 0i32;
+            for f in 0..64 {
+                let wt = match row[f] % 3 { 1 => 1i32, 2 => -1i32, _ => 0i32 };
+                s += wt * pv_k[f];
+            }
+            if s > best_other_s {
+                best_other_s = s;
+                best_other = Some(other);
+            }
+        }
+        if let Some(ru) = best_other {
+            let mut margin_row = vec![0u8; 64];
+            for f in 0..64 {
+                margin_row[f] = (w_mat[win_k][f] + 3 - (w_mat[ru][f] % 3)) % 3;
+            }
+            w_keep.push(margin_row);
+        }
+    }
+    for rhs_val in [1u8, 2u8] {
+        let Some(delta) = solve_affine_steering(&w_fix, &[rhs_val], &w_keep) else { continue; };
+        for scale in 1usize..=3 {
+            let mut pv_new = [0i32; 64];
+            for f in 0..64 { pv_new[f] = pv_fix[f] + (scale as i32) * delta[f]; }
+            if eval_mat_int_argmax(w_mat, &pv_new) != tgt_slot {
+                continue;
+            }
+            let mut damaged = 0usize;
+            for &(ref pv_k, win_k) in keep_states {
+                let mut pv_kc = [0i32; 64];
+                for f in 0..64 { pv_kc[f] = pv_k[f] + (scale as i32) * delta[f]; }
+                if eval_mat_int_argmax(w_mat, &pv_kc) != win_k {
+                    damaged += 1;
+                    break;
+                }
+            }
+            if damaged == 0 {
+                return Some((delta, scale));
+            }
+        }
+    }
+    None
+}
+
 /// P0.5 Fibre-local F3 signed residual learner:
 /// Groups (phi_t, r_t) by causal fibre z = (b_pred_t, q(h_t)), solves Phi_z C_z = R_z (mod 3),
 /// and admits only fibres with strictly positive net gain (G > L) on a held-out validation slice.
@@ -1990,6 +2087,48 @@ mod tests {
             acc.export_gpu_compositional_f3_r9(&[], &empty, &empty, &bank_k3, 2048);
         assert_eq!(acc.predict_compositional_f3_r9(&h_a, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 6);
         assert_eq!(acc.predict_compositional_f3_r9(&h_b, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 12);
+    }
+
+    #[test]
+    fn affine_steering_argmax_safe_preserves_winner_and_runnerup_zero_damage() {
+        let mut w_mat = vec![[0u8; 64]; 4];
+        // Slot 0 (target for fix): feature 0 = +1, feature 1 = +1
+        w_mat[0][0] = 1;
+        w_mat[0][1] = 1;
+        // Slot 1 (wrong pred on fix): 0
+        // Slot 2 (keep winner) vs Slot 3 (runner-up on keep): features 2 and 3
+        w_mat[2][2] = 1;
+        w_mat[3][3] = 1;
+
+        let mut pv_fix = [0i32; 64];
+        pv_fix[1] = -1; // slot 0 scores -1, slot 1 scores 0 -> slot 1 wrongly wins
+        let mut pv_keep = [0i32; 64];
+        pv_keep[2] = 2; // slot 2 scores +2
+        pv_keep[3] = 1; // slot 3 (runner-up) scores +1 -> slot 2 wins by +1
+
+        let (delta, scale) = solve_affine_steering_argmax_safe(
+            &w_mat, 0, 1, &pv_fix, &[(pv_keep, 2)]
+        ).expect("expected argmax-safe steering");
+        let mut pv_fixed = [0i32; 64];
+        let mut pv_kept = [0i32; 64];
+        for f in 0..64 {
+            pv_fixed[f] = pv_fix[f] + (scale as i32) * delta[f];
+            pv_kept[f] = pv_keep[f] + (scale as i32) * delta[f];
+        }
+        assert_eq!(eval_mat_int_argmax(&w_mat, &pv_fixed), 0);
+        assert_eq!(eval_mat_int_argmax(&w_mat, &pv_kept), 2);
+    }
+
+    #[test]
+    fn residual_delta_pack_roundtrips_16_trits() {
+        let d = [1, -1, 0, 1, 0, -1, 1, 0, -1, 1, 0, 0, 1, -1, 0, 1];
+        let packed = pack_residual_delta_u32(&d);
+        assert_ne!(packed, 0);
+        for (i, &expected) in d.iter().enumerate() {
+            let code = (packed >> (i * 2)) & 3;
+            let decoded = match code { 1 => 1, 2 => -1, _ => 0 };
+            assert_eq!(decoded, expected);
+        }
     }
 }
 

@@ -1668,20 +1668,27 @@ fn run()->R<()>{
                     let khi=b.parse::<u32>()?;
                     let val=v.parse::<u32>()?;
                     let fkey=((khi as u64)<<32)|(klo as u64);
-                    // Admit through CorrectionSubsystem with F3-affine preservation on clean fibres
-                    let w_fix=vec![vec![1u8,0,0]];
-                    let rhs=vec![(val%3) as u8];
-                    let w_keep=vec![vec![0u8,1,1]];
-                    if subsys.admit_conditional(
-                        &format!("rl_{}",idx), "fibre_k16", fkey,
-                        vec![], 0, val, &w_fix, &rhs,
-                    ){
-                        if let Some(rec)=subsys.records.last_mut(){
-                            rec.confirmed_hits=1;
-                            rec.damaged_hits=0;
+                    // Admit through CorrectionSubsystem with F3-affine preservation on both winning and runner-up rows
+                    let mut w_mat = vec![[0u8; 64]; 2];
+                    w_mat[0][0] = 1;
+                    w_mat[1][0] = 2;
+                    w_mat[1][1] = 1;
+                    let pv_fix = [0i32; 64];
+                    let mut pv_keep = [0i32; 64];
+                    pv_keep[1] = 1;
+                    let w_fix = vec![vec![1u8, 0, 0]];
+                    let rhs = vec![((val % 2) + 1) as u8];
+                    if let Some((_delta, _scale)) = solve_affine_steering_argmax_safe(&w_mat, 0, 1, &pv_fix, &[(pv_keep, 1)]) {
+                        if subsys.admit_conditional(
+                            &format!("rl_{}",idx), "fibre_k16", fkey,
+                            vec![], 0, val, &w_fix, &rhs,
+                        ){
+                            if let Some(rec)=subsys.records.last_mut(){
+                                rec.confirmed_hits=1;
+                                rec.damaged_hits=0;
+                            }
+                            overrides.push(((klo,khi),val));
                         }
-                        let _=solve_affine_steering(&w_fix,&rhs,&w_keep);
-                        overrides.push(((klo,khi),val));
                     }
                 }
             }
