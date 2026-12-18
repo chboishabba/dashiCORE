@@ -100,11 +100,14 @@ void main() {
             );
 
             uvec2 next_h[WORDS];
-            // Lane 0: bits 0..23 have h_cross = oh0[0..23], bits 24..31 have h_cross = oh0[0..7]
+            // Lane 0: bits 0..23 (block 0) = t1 * y0 (collision-free lexical+trialectic),
+            // bits 24..31 (block 1 start) = t0 * h_anti + t2 * h_cross
             uvec2 h_anti0 = swapPairsWord(oh0);
-            uvec2 h_cross0 = uvec2((oh0.x & 0x00FFFFFFu) | ((oh0.x & 0xFFu) << 24u),
-                                   (oh0.y & 0x00FFFFFFu) | ((oh0.y & 0xFFu) << 24u));
-            next_h[0] = orientWord(addWord(scaleWord(h_anti0, t0), addWord(scaleWord(y0, t1), scaleWord(h_cross0, t2))), s);
+            uvec2 h_cross0 = uvec2((oh0.x & 0xFFu) << 24u, (oh0.y & 0xFFu) << 24u);
+            uvec2 b0 = scaleWord(y0, t1);
+            uvec2 b1_head = addWord(scaleWord(h_anti0, t0), scaleWord(h_cross0, t2));
+            next_h[0] = orientWord(uvec2((b0.x & 0x00FFFFFFu) | (b1_head.x & 0xFF000000u),
+                                         (b0.y & 0x00FFFFFFu) | (b1_head.y & 0xFF000000u)), s);
 
             uvec2 prev_oh = oh0;
             for (uint l = 1u; l < WORDS; l++) {

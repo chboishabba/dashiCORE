@@ -1436,13 +1436,16 @@ fn run()->R<()>{
                 (u,r8)
             }else{(0,0)};
 
-            // P0.4+P0.7 Native fibre-split readout using coord24/coord48 splits (teacher-free!)
+            // P0.4+P0.7 Native fibre-split readout using 16 -> 8 -> 4 -> 3 -> 2 -> 1 blocks (teacher-free!)
             let split_readout=FibreSplitReadout::fit(&tr_states,&tr_targets);
             let (split_ro_dev_exact,_)=split_readout.eval(&dev_states,&dev_targets);
+            let tr_16_keys:Vec<u64>=tr_states.iter().map(|h|FibreSplitReadout::keys(h)[5]).collect();
+            let tr_16_ceil=measure_consumer_ceiling(&tr_16_keys,&tr_targets);
 
-            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{},\"fibre_split_dev_exact\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"coord48\":{},\"antipodal_diff\":{},\"triadic_face\":{},\"recursive_cross_block\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{},\"steered_fixed\":{},\"steered_damaged\":{},\"random_fixed\":{},\"random_damaged\":{},\"shuffled_fixed\":{},\"shuffled_damaged\":{}}},\"teacher_free_gen_256\":{{\"unique_tokens\":{},\"repeated_8grams\":{}}}}}",
+            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"train_16block_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{},\"fibre_split_dev_exact\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"coord48\":{},\"antipodal_diff\":{},\"triadic_face\":{},\"recursive_cross_block\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{},\"steered_fixed\":{},\"steered_damaged\":{},\"random_fixed\":{},\"random_damaged\":{},\"shuffled_fixed\":{},\"shuffled_damaged\":{}}},\"teacher_free_gen_256\":{{\"unique_tokens\":{},\"repeated_8grams\":{}}}}}",
                 dev_b_exact,dev_rows,
                 tr_ceil.unique_states,tr_ceil.colliding_states,tr_ceil.a_max,
+                tr_16_ceil.unique_states,tr_16_ceil.colliding_states,tr_16_ceil.a_max,
                 dev_ceil.unique_states,dev_ceil.colliding_states,dev_ceil.a_max,
                 readout_rank,ro_tr_exact,fit_n,ro_dev_exact,dev_rows,split_ro_dev_exact,
                 res_exact,res_g,res_l,(res_g as isize)-(res_l as isize),

@@ -606,10 +606,11 @@ pub fn generate_teacher_free_structured(
     (out, uniq.len(), rep_8)
 }
 
-/// P0.4+P0.7 Fibre-split F3 readout using the +4,381 coord24 / +4,365 coord48 splits:
-/// Maps 4-block -> 3-block -> 2-block -> 1-block hierarchical keys over the 384-D
-/// cross-block state (h[0..24], h[24..32], h[48..56], h[72..80]) -> modal target token.
+/// P0.4+P0.7 Fibre-split F3 readout using demand-driven 16 -> 8 -> 4 -> 3 -> 2 -> 1
+/// block hierarchical backoff over the 384-D cross-block state.
 pub struct FibreSplitReadout {
+    pub k16: HashMap<u64, u32>,
+    pub k8: HashMap<u64, u32>,
     pub k4: HashMap<u64, u32>,
     pub k3: HashMap<u64, u32>,
     pub k2: HashMap<u64, u32>,
@@ -619,51 +620,61 @@ pub struct FibreSplitReadout {
 
 impl FibreSplitReadout {
     #[inline]
-    pub fn keys(h: &[i32; STATE_WIDTH]) -> (u64, u64, u64, u64) {
-        let mut h1 = 14695981039346656037u64;
-        for &v in &h[..24] { h1 = h1.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
-        let mut h2 = h1;
-        for &v in &h[24..32] { h2 = h2.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
-        let mut h3 = h2;
-        for &v in &h[48..56] { h3 = h3.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
-        let mut h4 = h3;
-        for &v in &h[72..80] { h4 = h4.wrapping_mul(1099511628211) ^ ((v + 2) as u64); }
-        (h4, h3, h2, h1)
+    pub fn keys(h: &[i32; STATE_WIDTH]) -> [u64; 6] {
+        let mut acc = 14695981039346656037u64;
+        let mut ks = [0u64; 6]; // [k1, k2, k3, k4, k8, k16]
+        for blk in 0..16 {
+            let base = blk * 24;
+            for &v in &h[base..base + 8] {
+                acc = acc.wrapping_mul(1099511628211) ^ ((v + 2) as u64);
+            }
+            match blk {
+                0 => ks[0] = acc,
+                1 => ks[1] = acc,
+                2 => ks[2] = acc,
+                3 => ks[3] = acc,
+                7 => ks[4] = acc,
+                15 => ks[5] = acc,
+                _ => {}
+            }
+        }
+        ks
     }
 
     pub fn fit(states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> Self {
-        let mut m4: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
-        let mut m3: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
-        let mut m2: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
-        let mut m1: HashMap<u64, HashMap<u32, u32>> = HashMap::new();
+        let mut ms: [HashMap<u64, HashMap<u32, u32>>; 6] = Default::default();
         let mut mg: HashMap<u32, u32> = HashMap::new();
         for (h, &y) in states.iter().zip(targets.iter()) {
-            let (z4, z3, z2, z1) = Self::keys(h);
-            *m4.entry(z4).or_default().entry(y).or_insert(0) += 1;
-            *m3.entry(z3).or_default().entry(y).or_insert(0) += 1;
-            *m2.entry(z2).or_default().entry(y).or_insert(0) += 1;
-            *m1.entry(z1).or_default().entry(y).or_insert(0) += 1;
+            let ks = Self::keys(h);
+            for lvl in 0..6 {
+                *ms[lvl].entry(ks[lvl]).or_default().entry(y).or_insert(0) += 1;
+            }
             *mg.entry(y).or_insert(0) += 1;
         }
         let argmax = |m: HashMap<u32, u32>| -> u32 {
             m.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0).unwrap_or(0)
         };
+        let [m1, m2, m3, m4, m8, m16] = ms;
         Self {
-            k4: m4.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
-            k3: m3.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
-            k2: m2.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
             k1: m1.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k2: m2.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k3: m3.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k4: m4.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k8: m8.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
+            k16: m16.into_iter().map(|(k, m)| (k, argmax(m))).collect(),
             fallback: argmax(mg),
         }
     }
 
     #[inline]
     pub fn predict(&self, h: &[i32; STATE_WIDTH]) -> u32 {
-        let (z4, z3, z2, z1) = Self::keys(h);
-        self.k4.get(&z4).copied()
-            .or_else(|| self.k3.get(&z3).copied())
-            .or_else(|| self.k2.get(&z2).copied())
-            .or_else(|| self.k1.get(&z1).copied())
+        let ks = Self::keys(h);
+        self.k16.get(&ks[5]).copied()
+            .or_else(|| self.k8.get(&ks[4]).copied())
+            .or_else(|| self.k4.get(&ks[3]).copied())
+            .or_else(|| self.k3.get(&ks[2]).copied())
+            .or_else(|| self.k2.get(&ks[1]).copied())
+            .or_else(|| self.k1.get(&ks[0]).copied())
             .unwrap_or(self.fallback)
     }
 
