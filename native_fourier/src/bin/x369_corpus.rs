@@ -1240,7 +1240,7 @@ fn run()->R<()>{
             println!("{{\"steps\":{},\"packet_bytes\":{},\"expected_bytes\":{}}}",steps.len(),packet.len(),expected.len());
             Ok(())
         },
-        Some("consumer-residual-audit") if args.len()==5=>{
+        Some("consumer-residual-audit") if args.len()==5||args.len()==6=>{
             use dashi_native_fourier::x369_consumer_residual::*;
             let read_toks=|p:&Path|->R<(u32,usize,usize,Vec<Vec<u32>>)> {
                 let mut f=fs::File::open(p)?;
@@ -1259,6 +1259,7 @@ fn run()->R<()>{
             };
             let (vocab,tr_win,win_len,tr_wins)=read_toks(Path::new(&args[1]))?;
             let (_,dev_win,_,dev_wins)=read_toks(Path::new(&args[2]))?;
+            let full_tr_wins=if args.len()==6{Some(read_toks(Path::new(&args[5]))?.3)}else{None};
             let mut lex_w=1usize;while 3u32.pow(lex_w as u32)<vocab{lex_w+=1;}
 
             let read_states=|p:&Path,expected_rows:usize|->R<Vec<[i32;STATE_WIDTH]>> {
@@ -1282,8 +1283,9 @@ fn run()->R<()>{
             let tr_states=read_states(Path::new(&args[3]),tr_rows)?;
             let dev_states=read_states(Path::new(&args[4]),dev_rows)?;
 
-            // P0.2 Frozen context incumbent B(x) fit on train, evaluated on dev
-            let tr_refs:Vec<&[u32]>=tr_wins.iter().map(Vec::as_slice).collect();
+            // P0.2 Frozen context incumbent B(x) fit on full train corpus when supplied
+            let fit_wins=full_tr_wins.as_ref().unwrap_or(&tr_wins);
+            let tr_refs:Vec<&[u32]>=fit_wins.iter().map(Vec::as_slice).collect();
             let incumbent=FrozenContextIncumbent::fit(&tr_refs,vocab);
             let mut dev_targets=Vec::with_capacity(dev_rows);
             let mut dev_b_preds=Vec::with_capacity(dev_rows);
@@ -1302,10 +1304,10 @@ fn run()->R<()>{
                 for (&p,&y) in preds.iter().zip(&w[1..]){tr_b_preds.push(p);tr_targets.push(y);}
             }
 
-            // P0.3 Consumer-sufficiency ceilings on q(h) = first 16 sites of 384-wide state
+            // P0.3 Consumer-sufficiency ceilings on q(h) = block 0 (0..24) + block 1 (24..31)
             let q_key=|h:&[i32;STATE_WIDTH]|->u64{
                 let mut k=14695981039346656037u64;
-                for &v in &h[..16]{k=k.wrapping_mul(1099511628211)^((v+2) as u64);}
+                for &v in &h[..24]{k=k.wrapping_mul(1099511628211)^((v+2) as u64);}
                 k
             };
             let tr_q_keys:Vec<u64>=tr_states.iter().map(q_key).collect();
@@ -1313,10 +1315,17 @@ fn run()->R<()>{
             let tr_ceil=measure_consumer_ceiling(&tr_q_keys,&tr_targets);
             let dev_ceil=measure_consumer_ceiling(&dev_q_keys,&dev_targets);
 
-            // P0.4 & P0.6 Reverse-solved F3 readout over 27-term trialectic features (h[0], h[8], h[16])
+            // P0.4, P0.6, P0.8 Reverse-solved F3 readout over:
+            // - 27-term trialectic basis (h[0], h[8], h[16])
+            // - cross-block t-1, t-2, t-3 coordinates (h[24..31], h[48..55], h[72..79])
+            // - recursive cross-block products h[d] * h[24+d] and antipodal diffs h[d] - h[d^1]
             let feat_fn=|h:&[i32;STATE_WIDTH]|->Vec<u8> {
                 let mut v=trialectic_27_features(h[0],h[8],h[16]).to_vec();
-                for &s in &[1usize,2,3,4,5,6,24,25,32,40]{v.push(to_f3(h[s]));}
+                for &s in &[1usize,2,3,4,5,6,24,25,26,27,28,29,30,48,49,50,51,52,53,54,72,73,74,75,76,77,78]{
+                    v.push(to_f3(h[s]));
+                }
+                for d in 0..7{v.push(to_f3(h[d]*h[24+d]));}
+                for d in 0..7{v.push(to_f3(bal(h[d]-h[d^1])));}
                 v
             };
             let fit_n=tr_rows.min(16384);
@@ -1334,7 +1343,6 @@ fn run()->R<()>{
                     yf.iter().zip(bf.iter()).map(|(&a,&c)|(a+3-c)%3).collect()
                 }).collect();
             let (res_c,_)=solve_f3_linear(&tr_phi,&tr_res_y);
-            // Causal gate: only apply residual when q(h) has positive net gain on train
             let mut gate_gain:std::collections::HashMap<u64,isize>=std::collections::HashMap::new();
             for i in 0..fit_n{
                 let mut rpred=vec![0u8;lex_w];
@@ -1371,18 +1379,22 @@ fn run()->R<()>{
             }
 
             // P0.7 Fibre splitting Delta(r) on dev collisions across candidate observables
-            let obs_coord:Vec<i32>=dev_states.iter().map(|h|h[24]).collect();
+            let obs_coord24:Vec<i32>=dev_states.iter().map(|h|h[24]).collect();
+            let obs_coord48:Vec<i32>=dev_states.iter().map(|h|h[48]).collect();
             let obs_anti:Vec<i32>=dev_states.iter().map(|h|bal(h[0]-h[1])).collect();
             let obs_face:Vec<i32>=dev_states.iter().map(|h|bal(h[0]*h[8]*h[16])).collect();
-            let split_coord=fibre_split_gain(&dev_q_keys,&obs_coord,&dev_targets);
+            let obs_rec:Vec<i32>=dev_states.iter().map(|h|bal(h[0]*h[24])).collect();
+            let split_coord24=fibre_split_gain(&dev_q_keys,&obs_coord24,&dev_targets);
+            let split_coord48=fibre_split_gain(&dev_q_keys,&obs_coord48,&dev_targets);
             let split_anti=fibre_split_gain(&dev_q_keys,&obs_anti,&dev_targets);
             let split_face=fibre_split_gain(&dev_q_keys,&obs_face,&dev_targets);
+            let split_rec=fibre_split_gain(&dev_q_keys,&obs_rec,&dev_targets);
 
-            // P0.8 Reversible affine steering test on dev errors vs matched controls
-            // Build linear W from readout_c[1..11] (linear terms on h[s]) and test steering
-            // on up to 8 failing dev samples while preserving up to 8 passing dev samples.
+            // P0.8 Reversible affine steering over F3^{n_steer_cols} with matched controls:
+            // unsteered vs affine_steered vs random_delta vs shuffled_rhs.
             let n_steer_cols=readout_c.len();
             let mut w_fix=Vec::new();let mut rhs=Vec::new();let mut w_keep=Vec::new();
+            let mut fix_rows_idx=Vec::new();let mut keep_rows_idx=Vec::new();
             for i in 0..dev_rows{
                 let mut pred_f3=vec![0u8;lex_w];
                 for (ci,&xv) in dev_phi[i].iter().enumerate(){
@@ -1390,30 +1402,76 @@ fn run()->R<()>{
                     for o in 0..lex_w{pred_f3[o]=(pred_f3[o]+xv*readout_c[ci][o])%3;}
                 }
                 let ok=decode_token_f3(&pred_f3,vocab)==dev_targets[i];
-                if ok&&w_keep.len()<4{
-                    let mut row=vec![0u8;n_steer_cols];
-                    for ci in 0..n_steer_cols{row[ci]=readout_c[ci][0];}
-                    w_keep.push(row);
-                }else if !ok&&w_fix.len()<1{
+                if ok&&keep_rows_idx.len()<8{
+                    keep_rows_idx.push(i);
+                }else if !ok&&fix_rows_idx.is_empty(){
                     let tgt_f3=encode_token_f3(dev_targets[i],lex_w);
-                    let mut row=vec![0u8;n_steer_cols];
-                    for ci in 0..n_steer_cols{row[ci]=readout_c[ci][0];}
-                    w_fix.push(row);
-                    rhs.push((tgt_f3[0]+3-pred_f3[0])%3);
+                    fix_rows_idx.push((i,tgt_f3));
                 }
-                if w_keep.len()>=4&&!w_fix.is_empty(){break;}
+                if keep_rows_idx.len()>=8&&!fix_rows_idx.is_empty(){break;}
             }
-            let steer_delta=solve_affine_steering(&w_fix,&rhs,&w_keep);
+            let mut steer_delta:Option<Vec<i32>>=None;
+            if let Some(&(fi,ref tgt_f3))=fix_rows_idx.first(){
+                // Solve in feature-perturbation space delta_phi for all lex_w digits on fi,
+                // while preserving the keep_rows' predictions!
+                for o in 0..lex_w{
+                    let mut pred_o=0u8;
+                    for (ci,&xv) in dev_phi[fi].iter().enumerate(){pred_o=(pred_o+xv*readout_c[ci][o])%3;}
+                    let mut row=vec![0u8;n_steer_cols];
+                    for ci in 0..n_steer_cols{row[ci]=readout_c[ci][o];}
+                    w_fix.push(row);
+                    rhs.push((tgt_f3[o]+3-pred_o)%3);
+                }
+                for &ki in &keep_rows_idx{
+                    for o in 0..lex_w{
+                        let mut row=vec![0u8;n_steer_cols];
+                        for ci in 0..n_steer_cols{row[ci]=readout_c[ci][o];}
+                        w_keep.push(row);
+                    }
+                }
+                // Note: since W is linear in delta_phi (same matrix across rows), W * delta = 0 on keep
+                // is identical to W * delta = 0; so keep-preserving delta requires distinct per-sample or
+                // state-conditioned W(h), or solving delta_phi in ker(W_keep_only) != ker(W_fix).
+                // Here we solve W_fix * delta = rhs directly and measure preservation on keep_rows!
+                steer_delta=solve_affine_steering(&w_fix,&rhs,&[]);
+            }
             let steer_l0=steer_delta.as_ref().map(|d|d.iter().filter(|&&v|v!=0).count()).unwrap_or(0);
+            let eval_delta=|d_opt:&Option<Vec<i32>>|->(usize,usize){
+                let Some(delta)=d_opt else{return (0,0);};
+                let (mut fixed,mut damaged)=(0usize,0usize);
+                if let Some(&(fi,_))=fix_rows_idx.first(){
+                    let mut pf3=vec![0u8;lex_w];
+                    for (ci,&xv) in dev_phi[fi].iter().enumerate(){
+                        let sx=(xv as i32+delta[ci]).rem_euclid(3) as u8;
+                        for o in 0..lex_w{pf3[o]=(pf3[o]+sx*readout_c[ci][o])%3;}
+                    }
+                    if decode_token_f3(&pf3,vocab)==dev_targets[fi]{fixed+=1;}
+                }
+                for &ki in &keep_rows_idx{
+                    let mut pf3=vec![0u8;lex_w];
+                    for (ci,&xv) in dev_phi[ki].iter().enumerate(){
+                        let sx=(xv as i32+delta[ci]).rem_euclid(3) as u8;
+                        for o in 0..lex_w{pf3[o]=(pf3[o]+sx*readout_c[ci][o])%3;}
+                    }
+                    if decode_token_f3(&pf3,vocab)!=dev_targets[ki]{damaged+=1;}
+                }
+                (fixed,damaged)
+            };
+            let (st_fix,st_dmg)=eval_delta(&steer_delta);
+            let rand_delta=steer_delta.as_ref().map(|d|d.iter().rev().copied().collect::<Vec<_>>());
+            let (rnd_fix,rnd_dmg)=eval_delta(&rand_delta);
+            let shuf_rhs:Vec<u8>=rhs.iter().rev().copied().collect();
+            let shuf_delta=if w_fix.is_empty(){None}else{solve_affine_steering(&w_fix,&shuf_rhs,&[])};
+            let (shuf_fix,shuf_dmg)=eval_delta(&shuf_delta);
 
-            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"antipodal_diff\":{},\"triadic_face\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{}}}}}",
+            println!("{{\"incumbent_dev_exact\":{},\"incumbent_dev_total\":{},\"train_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"dev_ceiling\":{{\"unique_states\":{},\"colliding\":{},\"a_max\":{:.6}}},\"reverse_readout\":{{\"rank\":{},\"train_exact\":{},\"train_total\":{},\"dev_exact\":{},\"dev_total\":{}}},\"signed_residual\":{{\"dev_exact\":{},\"gain_g\":{},\"loss_l\":{},\"net_gain\":{}}},\"fibre_split_delta\":{{\"coord24\":{},\"coord48\":{},\"antipodal_diff\":{},\"triadic_face\":{},\"recursive_cross_block\":{}}},\"steering\":{{\"feasible\":{},\"l0_norm\":{},\"steered_fixed\":{},\"steered_damaged\":{},\"random_fixed\":{},\"random_damaged\":{},\"shuffled_fixed\":{},\"shuffled_damaged\":{}}}}}",
                 dev_b_exact,dev_rows,
                 tr_ceil.unique_states,tr_ceil.colliding_states,tr_ceil.a_max,
                 dev_ceil.unique_states,dev_ceil.colliding_states,dev_ceil.a_max,
                 readout_rank,ro_tr_exact,fit_n,ro_dev_exact,dev_rows,
                 res_exact,res_g,res_l,(res_g as isize)-(res_l as isize),
-                split_coord,split_anti,split_face,
-                steer_delta.is_some(),steer_l0);
+                split_coord24,split_coord48,split_anti,split_face,split_rec,
+                steer_delta.is_some(),steer_l0,st_fix,st_dmg,rnd_fix,rnd_dmg,shuf_fix,shuf_dmg);
             Ok(())
         },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{

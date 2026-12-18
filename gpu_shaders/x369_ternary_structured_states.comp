@@ -77,7 +77,12 @@ void main() {
             int next_h[WIDTH];
             for (uint i = 0u; i < WIDTH; i++) {
                 int h_anti = s * h[e][i ^ 1u];
-                next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+                if (i < 24u) {
+                    next_h[i] = s * bal(t0 * h_anti + t1 * y_vec[i]);
+                } else {
+                    // Cross-block temporal/geometric transport: block b receives block b-1's antipodal state
+                    next_h[i] = s * bal(t0 * h_anti + t1 * (s * h[e][i - 24u]));
+                }
             }
             for (uint i = 0u; i < WIDTH; i++) h[e][i] = next_h[i];
         }
