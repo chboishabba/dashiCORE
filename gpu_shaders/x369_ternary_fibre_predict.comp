@@ -54,11 +54,13 @@ void main() {
 
         uint flo = 2166136261u;
         uint fhi = 2166136261u;
-        for (uint blk = 0u; blk < 4u; blk++) {
+        for (uint blk = 0u; blk < 3u; blk++) {
             uint b = blk * 24u;
-            for (uint pt = 0u; pt < 8u; pt++) {
-                int fval = read_trit(row, b + pt) * read_trit(row, b + 8u + pt) * read_trit(row, b + 16u + pt);
-                uint tv = uint(fval + 2);
+            for (uint d = 0u; d < 7u; d++) {
+                int rec = read_trit(row, b + d) * read_trit(row, b + 24u + d);
+                int diff = read_trit(row, b + d) - read_trit(row, b + (d ^ 1u));
+                int anti = ((diff + 3001) % 3) - 1;
+                uint tv = uint(rec + 2) ^ (uint(anti + 2) << 3u);
                 flo = (flo * 16777619u) ^ tv;
                 fhi = (fhi * 2246822519u) ^ (tv * 2654435761u);
             }

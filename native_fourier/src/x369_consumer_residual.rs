@@ -816,11 +816,12 @@ impl FibreSplitCounts {
     pub fn face_key_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
         let mut flo = 2166136261u32;
         let mut fhi = 2166136261u32;
-        for blk in 0..4 {
+        for blk in 0..3 {
             let b = blk * 24;
-            for pt in 0..8 {
-                let fval = h[b + pt] * h[b + 8 + pt] * h[b + 16 + pt];
-                let tv = (fval + 2) as u32;
+            for d in 0..7 {
+                let rec = h[b + d] * h[b + 24 + d];
+                let anti = bal(h[b + d] - h[b + (d ^ 1)]);
+                let tv = ((rec + 2) as u32) ^ (((anti + 2) as u32) << 3);
                 flo = flo.wrapping_mul(16777619u32) ^ tv;
                 fhi = fhi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
             }
