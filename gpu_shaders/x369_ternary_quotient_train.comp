@@ -57,14 +57,10 @@ void main() {
 
         uint mats[2];
         uint n_mats = 0u;
-        uint m_k2 = 0xffffffffu;
-        if (p.domain_id != 0u) m_k2 = probe_raw(k2_lo, k2_hi, 176u + p.domain_id);
-        if (m_k2 == 0xffffffffu) m_k2 = probe_raw(k2_lo, k2_hi, 176u);
+        uint m_k2 = probe_raw(k2_lo, k2_hi, 176u + p.domain_id);
         if (m_k2 != 0xffffffffu && m_k2 >= p.table_cap_u32) mats[n_mats++] = m_k2;
 
-        uint m_k1 = 0xffffffffu;
-        if (p.domain_id != 0u) m_k1 = probe_raw(k1_lo, k1_hi, 144u + p.domain_id);
-        if (m_k1 == 0xffffffffu) m_k1 = probe_raw(k1_lo, k1_hi, 144u);
+        uint m_k1 = probe_raw(k1_lo, k1_hi, 144u + p.domain_id);
         if (m_k1 != 0xffffffffu && m_k1 >= p.table_cap_u32) mats[n_mats++] = m_k1;
         if (n_mats == 0u) continue;
         int pv[64];

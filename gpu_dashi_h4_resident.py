@@ -1156,8 +1156,12 @@ class ResidentQuotientTrain(ResidentFourier):
         self._ctx_ap = (layout_ap, pipe_ap, ds_ap)
 
     def zero_grads(self, num_mats):
-        gbytes = max(1, int(num_mats)) * 512 * 4
-        _write_buffer(self.d, self._g_stage[1], np.zeros((max(1, int(num_mats)) * 512,), dtype=np.int32))
+        self.upload_grads(np.zeros((max(1, int(num_mats)) * 512,), dtype=np.int32))
+
+    def upload_grads(self, grads_i32):
+        arr = np.ascontiguousarray(grads_i32, dtype=np.int32).reshape(-1)
+        gbytes = arr.size * 4
+        _write_buffer(self.d, self._g_stage[1], arr)
         cmd = self._command(); self._begin(cmd)
         self._copy(cmd, self._g_stage[0], self._g_dev[0], gbytes)
         self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -2157,8 +2161,12 @@ class ResidentQuotientTrain(ResidentFourier):
         self._ctx_ap = (layout_ap, pipe_ap, ds_ap)
 
     def zero_grads(self, num_mats):
-        gbytes = max(1, int(num_mats)) * 512 * 4
-        _write_buffer(self.d, self._g_stage[1], np.zeros((max(1, int(num_mats)) * 512,), dtype=np.int32))
+        self.upload_grads(np.zeros((max(1, int(num_mats)) * 512,), dtype=np.int32))
+
+    def upload_grads(self, grads_i32):
+        arr = np.ascontiguousarray(grads_i32, dtype=np.int32).reshape(-1)
+        gbytes = arr.size * 4
+        _write_buffer(self.d, self._g_stage[1], arr)
         cmd = self._command(); self._begin(cmd)
         self._copy(cmd, self._g_stage[0], self._g_dev[0], gbytes)
         self._barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
