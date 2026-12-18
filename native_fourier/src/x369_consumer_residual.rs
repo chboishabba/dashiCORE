@@ -2173,6 +2173,43 @@ mod tests {
         h_b[80] = -1;
         assert_eq!(FibreSplitCounts::key_k4_lex_u32(&h_a), FibreSplitCounts::key_k4_lex_u32(&h_b));
     }
+
+    #[test]
+    fn f3_ternary_address_bank_learns_rare_tokens_beyond_top8_and_pulls_back_domain() {
+        let mut addr_bank = F3TernaryAddressBank::new(64, 16, 1);
+        let mut acc = FibreSplitCounts::new();
+        // Register 12 distinct domain-1 tokens (exceeding top-8 truncation!)
+        let rare_toks: [u32; 12] = [17, 139, 251, 389, 512, 677, 811, 997, 1153, 1409, 1723, 1999];
+        let mut states = Vec::new();
+        // 21 coordinates (h[48..55], h[72..79], h[8..15]) are invisible to k2_lex: give each of 12 tokens 2 dedicated orthogonal features
+        let feat_pool: [usize; 24] = [
+            48, 49, 50, 51, 52, 53, 54,
+            72, 73, 74, 75, 76, 77, 78,
+            8, 9, 10, 11, 12, 13, 14, 15,
+            120, 121,
+        ];
+        for (idx, &tok) in rare_toks.iter().enumerate() {
+            let mut h = [0i32; STATE_WIDTH];
+            h[0] = 1;
+            h[24] = -1;
+            h[feat_pool[2 * idx]] = 1;
+            h[feat_pool[2 * idx + 1]] = 1;
+            acc.observe_indexed(&h, 1, tok);
+            states.push((h, tok));
+        }
+        let k2 = FibreSplitCounts::key_k2_lex_u32(&states[0].0);
+        for round in 0..240 {
+            let (ref h, tok) = states[(round * 5) % 12];
+            addr_bank.observe(1, k2, h, tok);
+        }
+        let empty_q = F3QuotientReadoutBank::new(0, 0, 16, 1);
+        let (_tbl, _mask, _fb, mk1, mk2, mr9, mk4, maddr, dmasks) =
+            acc.export_gpu_compositional_f3_addr(&[], &empty_q, &empty_q, &empty_q, &empty_q, &addr_bank, 2048);
+        assert!(!maddr.is_empty(), "expected 7-trit TernaryAddress matrix emitted");
+        // Verify prediction on the 11th token (index 10 = 1723, outside top-8!)
+        let pred = acc.predict_compositional_f3_addr(&states[10].0, 1, &mk4, &mr9, &mk2, &maddr, &mk1, &dmasks, 2048);
+        assert_eq!(pred, 1723);
+    }
 }
 
 /// Base-9 p-adic path encoding over blocks 1..=depth (RecursiveRadixHypervoxel: mod 9 = local branch, div 9 = coarsen).
@@ -2275,7 +2312,232 @@ pub fn eval_packed_f3_mat64(phi: &[u8; 64], packed: &[u32], _vocab: u32) -> u32 
             best_tok = cand;
         }
     }
+    if best_score <= -6 {
+        return u32::MAX;
+    }
     best_tok
+}
+
+#[inline]
+pub fn eval_packed_f3_addr64(
+    phi: &[u8; 64],
+    packed: &[u32],
+    vocab: u32,
+    dom_mask: Option<&[u16]>,
+) -> u32 {
+    let is_adm = |t: u32| -> bool {
+        if t >= vocab {
+            return false;
+        }
+        if let Some(m) = dom_mask {
+            let w = (t as usize) >> 4;
+            if w < m.len() {
+                return (m[w] & (1u16 << (t & 15))) != 0;
+            }
+        }
+        true
+    };
+    let mut s = [0i32; 7];
+    let mut d = [1u32; 7];
+    let mut tok0 = 0u32;
+    let mut pow3 = 1u32;
+    for j in 0..7usize {
+        let mut sc = 0i32;
+        for f in 0..64usize {
+            let idx = j * 64 + f;
+            let wc = (packed[4 + idx / 16] >> ((idx % 16) * 2)) & 3;
+            let w = if wc == 1 { 1i32 } else if wc == 2 { -1i32 } else { 0i32 };
+            sc += w * (from_f3(phi[f]) as i32);
+        }
+        s[j] = sc;
+        let dj = if sc >= 2 { 2u32 } else if sc <= -2 { 0u32 } else { 1u32 };
+        d[j] = dj;
+        tok0 += dj * pow3;
+        pow3 *= 3;
+    }
+    if is_adm(tok0) {
+        return tok0;
+    }
+    // RankedBlockPullback: paid high-margin digits stay locked; reopen single lowest-margin digit
+    let mut best_j = 0usize;
+    let mut best_dist = i32::MAX;
+    for j in 0..7usize {
+        let dist = (2 * s[j].abs() - 3).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_j = j;
+        }
+    }
+    d[best_j] = match d[best_j] {
+        2 => 1,
+        0 => 1,
+        _ => if s[best_j] >= 0 { 2 } else { 0 },
+    };
+    let mut tok1 = 0u32;
+    let mut p3 = 1u32;
+    for j in 0..7usize {
+        tok1 += d[j] * p3;
+        p3 *= 3;
+    }
+    if is_adm(tok1) {
+        tok1
+    } else {
+        u32::MAX
+    }
+}
+
+pub struct StreamingTernaryAddressFibre {
+    pub weights: [i32; 512], // 7 x 64 digit weights (row 7 unused, 36-u32 stride aligned)
+    pub uni_tok: u32,
+    pub uni_cnt: u32,
+    pub total_seen: u32,
+    pub val_addr_hits: u32,
+    pub val_uni_hits: u32,
+}
+
+impl Default for StreamingTernaryAddressFibre {
+    fn default() -> Self {
+        Self {
+            weights: [0; 512],
+            uni_tok: u32::MAX,
+            uni_cnt: 0,
+            total_seen: 0,
+            val_addr_hits: 0,
+            val_uni_hits: 0,
+        }
+    }
+}
+
+impl StreamingTernaryAddressFibre {
+    #[inline]
+    pub fn update(&mut self, phi: &[u8; 64], y: u32) {
+        if y >= 2187 {
+            return;
+        }
+        if self.uni_tok == y {
+            self.uni_cnt = self.uni_cnt.saturating_add(1);
+        } else if self.uni_cnt == 0 {
+            self.uni_tok = y;
+            self.uni_cnt = 1;
+        } else {
+            self.uni_cnt -= 1;
+        }
+        let mut s = [0i32; 7];
+        let mut pred_tok = 0u32;
+        let mut pow3 = 1u32;
+        for j in 0..7usize {
+            let mut sc = 0i32;
+            let base = j * 64;
+            for f in 0..64usize {
+                let w = self.weights[base + f];
+                let ws = if w > 1 { 1i32 } else if w < -1 { -1i32 } else { 0i32 };
+                sc += ws * (from_f3(phi[f]) as i32);
+            }
+            s[j] = sc;
+            let dj = if sc >= 2 { 2u32 } else if sc <= -2 { 0u32 } else { 1u32 };
+            pred_tok += dj * pow3;
+            pow3 *= 3;
+        }
+        self.total_seen = self.total_seen.saturating_add(1);
+        if self.total_seen % 8 == 0 && self.total_seen >= 16 {
+            if pred_tok == y {
+                self.val_addr_hits += 1;
+            }
+            if self.uni_tok == y {
+                self.val_uni_hits += 1;
+            }
+        } else {
+            let mut rem = y;
+            for j in 0..7usize {
+                let dj = (rem % 3) as i32; // 0, 1, 2 -> balanced -1, 0, +1
+                rem /= 3;
+                let tj = dj - 1;
+                let dir = if tj == 1 && s[j] < 2 {
+                    1
+                } else if tj == -1 && s[j] > -2 {
+                    -1
+                } else if tj == 0 && s[j] >= 2 {
+                    -1
+                } else if tj == 0 && s[j] <= -2 {
+                    1
+                } else {
+                    0
+                };
+                if dir != 0 {
+                    let base = j * 64;
+                    for f in 0..64usize {
+                        let pv = from_f3(phi[f]) as i32;
+                        if pv != 0 {
+                            self.weights[base + f] = self.weights[base + f].saturating_add(dir * pv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct F3TernaryAddressBank {
+    pub samples: HashMap<(u32, u32, u32), StreamingTernaryAddressFibre>,
+    pub max_fibres: usize,
+    pub min_samples: usize,
+    pub min_margin: usize,
+}
+
+impl F3TernaryAddressBank {
+    pub fn new(max_fibres: usize, min_samples: usize, min_margin: usize) -> Self {
+        Self {
+            samples: HashMap::new(),
+            max_fibres,
+            min_samples,
+            min_margin,
+        }
+    }
+
+    #[inline]
+    pub fn observe(&mut self, domain_id: u32, k: (u32, u32), h: &[i32; STATE_WIDTH], y: u32) {
+        let key = (domain_id, k.0, k.1);
+        let phi = phi64_f3(h);
+        if let Some(f) = self.samples.get_mut(&key) {
+            f.update(&phi, y);
+        } else if self.samples.len() < self.max_fibres {
+            let mut f = StreamingTernaryAddressFibre::default();
+            f.update(&phi, y);
+            self.samples.insert(key, f);
+        }
+    }
+
+    pub fn fit_and_pack(&self, base_offset: u32) -> (HashMap<(u32, u32, u32), [u32; 36]>, Vec<((u32, u32), u32, u32)>, Vec<u32>) {
+        let mut mats_map = HashMap::new();
+        let mut slots = Vec::new();
+        let mut packed_buf = Vec::new();
+        for (&(did, klo, khi), fibre) in &self.samples {
+            if (fibre.total_seen as usize) < self.min_samples {
+                continue;
+            }
+            if (fibre.val_addr_hits as usize) < (fibre.val_uni_hits as usize) + self.min_margin {
+                continue;
+            }
+            let mut mat = [0u32; 36];
+            mat[0] = 0xFFFF_FFFF;
+            mat[1] = 0xFFFF_FFFF;
+            mat[2] = 0xFFFF_FFFF;
+            mat[3] = 0xFFFF_FFFF;
+            for j in 0..7usize {
+                for f in 0..64usize {
+                    let w = fibre.weights[j * 64 + f];
+                    let wc = if w > 1 { 1u32 } else if w < -1 { 2u32 } else { 0u32 };
+                    let idx = j * 64 + f;
+                    mat[4 + idx / 16] |= wc << ((idx % 16) * 2);
+                }
+            }
+            let mat_off = base_offset + (packed_buf.len() as u32);
+            packed_buf.extend_from_slice(&mat);
+            mats_map.insert((did, klo, khi), mat);
+            slots.push(((klo, khi), did, mat_off));
+        }
+        (mats_map, slots, packed_buf)
+    }
 }
 
 /// Streaming mistake-driven ternary perceptron fibre (no 128-sample cap; trains across all 27.5M+ transitions).
@@ -2516,12 +2778,31 @@ impl FibreSplitCounts {
         mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
         vocab: u32,
     ) -> u32 {
+        let empty_addr = HashMap::new();
+        let empty_masks = HashMap::new();
+        self.predict_compositional_f3_addr(h, domain_id, mats_k4, mats_r9, mats_k2, &empty_addr, mats_k1, &empty_masks, vocab)
+    }
+
+    #[inline]
+    pub fn predict_compositional_f3_addr(
+        &self,
+        h: &[i32; STATE_WIDTH],
+        domain_id: u32,
+        mats_k4: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_r9: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k2: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_addr: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
+        dom_masks: &HashMap<u32, Vec<u16>>,
+        vocab: u32,
+    ) -> u32 {
         let _ks = Self::keys_u32(h);
         let k_lex = Self::key_lex_u32(h);
         let k2_lex = Self::key_k2_lex_u32(h);
         let k3_lex = Self::key_k3_lex_u32(h);
         let k4_lex = Self::key_k4_lex_u32(h);
         let phi = phi64_f3(h);
+        let dm_slice = if domain_id != 0 { dom_masks.get(&domain_id).map(|v| v.as_slice()) } else { None };
         if domain_id != 0 {
             if let Some(mat) = mats_k4.get(&(domain_id, k4_lex.0, k4_lex.1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
@@ -2537,6 +2818,12 @@ impl FibreSplitCounts {
             }
             if let Some(mat) = mats_k2.get(&(domain_id, k2_lex.0, k2_lex.1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
+            if let Some(mat) = mats_addr.get(&(domain_id, k2_lex.0, k2_lex.1)) {
+                let tok = eval_packed_f3_addr64(&phi, mat, vocab, dm_slice);
                 if tok < vocab {
                     return tok;
                 }
@@ -2567,6 +2854,12 @@ impl FibreSplitCounts {
         }
         if let Some(mat) = mats_k2.get(&(0, k2_lex.0, k2_lex.1)) {
             let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
+            }
+        }
+        if let Some(mat) = mats_addr.get(&(0, k2_lex.0, k2_lex.1)) {
+            let tok = eval_packed_f3_addr64(&phi, mat, vocab, dm_slice);
             if tok < vocab {
                 return tok;
             }
@@ -2617,21 +2910,50 @@ impl FibreSplitCounts {
         f3_k4: &F3QuotientReadoutBank,
         vocab: u32,
     ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>) {
+        let addr_empty = F3TernaryAddressBank::new(0, 16, 1);
+        let (t, m, fb, mk1, mk2, mr9, mk4, _maddr, _dmasks) =
+            self.export_gpu_compositional_f3_addr(overrides, f3_k1, f3_k2, f3_r9, f3_k4, &addr_empty, vocab);
+        (t, m, fb, mk1, mk2, mr9, mk4)
+    }
+
+    pub fn export_gpu_compositional_f3_addr(
+        &self,
+        overrides: &[((u32, u32), u32)],
+        f3_k1: &F3QuotientReadoutBank,
+        f3_k2: &F3QuotientReadoutBank,
+        f3_r9: &F3QuotientReadoutBank,
+        f3_k4: &F3QuotientReadoutBank,
+        f3_addr: &F3TernaryAddressBank,
+        vocab: u32,
+    ) -> (
+        Vec<u32>,
+        u32,
+        u32,
+        HashMap<(u32, u32, u32), [u32; 36]>,
+        HashMap<(u32, u32, u32), [u32; 36]>,
+        HashMap<(u32, u32, u32), [u32; 36]>,
+        HashMap<(u32, u32, u32), [u32; 36]>,
+        HashMap<(u32, u32, u32), [u32; 36]>,
+        HashMap<u32, Vec<u16>>,
+    ) {
         let dom_masks = self.domain_vocab_masks(vocab);
         let mask_entries: usize = dom_masks.values().map(|v| v.len()).sum();
         let k1_entries = self.maps[0].len() + self.domain_maps.values().map(|dm| dm[0].len()).sum::<usize>();
-        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + f3_r9.max_fibres + f3_k4.max_fibres + mask_entries;
+        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + f3_r9.max_fibres + f3_k4.max_fibres + f3_addr.max_fibres + mask_entries;
         let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
         let (mats_k1, slots_k1, buf_k1) = f3_k1.fit_and_pack((cap * 4) as u32, vocab);
         let (mats_k2, slots_k2, buf_k2) = f3_k2.fit_and_pack((cap * 4 + buf_k1.len()) as u32, vocab);
         let (mats_r9, slots_r9, buf_r9) = f3_r9.fit_and_pack((cap * 4 + buf_k1.len() + buf_k2.len()) as u32, vocab);
         let (mats_k4, slots_k4, buf_k4) = f3_k4.fit_and_pack((cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()) as u32, vocab);
-        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len() + buf_k4.len()];
+        let (mats_addr, slots_addr, buf_addr) = f3_addr.fit_and_pack((cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len() + buf_k4.len()) as u32);
+        let off_addr = cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len() + buf_k4.len();
+        let mut table = vec![0u32; off_addr + buf_addr.len()];
         table[cap * 4..cap * 4 + buf_k1.len()].copy_from_slice(&buf_k1);
         table[cap * 4 + buf_k1.len()..cap * 4 + buf_k1.len() + buf_k2.len()].copy_from_slice(&buf_k2);
         table[cap * 4 + buf_k1.len() + buf_k2.len()..cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()].copy_from_slice(&buf_r9);
-        table[cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()..].copy_from_slice(&buf_k4);
+        table[cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()..off_addr].copy_from_slice(&buf_k4);
+        table[off_addr..].copy_from_slice(&buf_addr);
         let mut insert_raw = |klo: u32, khi: u32, raw_v: u32, tag: u32| {
             let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
             for _ in 0..32 {
@@ -2661,6 +2983,9 @@ impl FibreSplitCounts {
         for &((klo, khi), did, mat_off) in &slots_k4 {
             insert_raw(klo, khi, mat_off, 224u32 + did);
         }
+        for &((klo, khi), did, mat_off) in &slots_addr {
+            insert_raw(klo, khi, mat_off, 240u32 + did);
+        }
         for (&did, mvec) in &dom_masks {
             for (widx, &bits) in mvec.iter().enumerate() {
                 insert_raw(widx as u32, did, (bits as u32) | 0x10000u32, 192u32);
@@ -2677,6 +3002,6 @@ impl FibreSplitCounts {
                 insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
             }
         }
-        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2, mats_r9, mats_k4)
+        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2, mats_r9, mats_k4, mats_addr, dom_masks)
     }
 }

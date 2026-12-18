@@ -1577,6 +1577,7 @@ fn run()->R<()>{
             let mut f3_k2_bank=F3QuotientReadoutBank::new(32768,0,16,1);
             let mut f3_r9_bank=F3QuotientReadoutBank::new(65536,0,16,1);
             let mut f3_k4_bank=F3QuotientReadoutBank::new(65536,0,16,1);
+            let mut f3_addr_bank=F3TernaryAddressBank::new(32768,16,1);
             for tok_arg in &args[4..]{
                 let (_,tr_win,win_len,mut tr_f)=read_tok_hdr(Path::new(tok_arg))?;
                 let mut tok_row=vec![0u8;4+2*win_len];
@@ -1615,13 +1616,15 @@ fn run()->R<()>{
                         let k4_lex=FibreSplitCounts::key_k4_lex_u32(&h);
                         f3_k4_bank.observe(domain_id,k4_lex,&h,y);
                         f3_k4_bank.observe(0,k4_lex,&h,y);
+                        f3_addr_bank.observe(domain_id,k2_lex,&h,y);
+                        f3_addr_bank.observe(0,k2_lex,&h,y);
                         shard_transitions+=1;
                     }
                 }
             }
             let counts_path=state_dir.join("fibre_counts.bin");
             acc.save_bin(&counts_path)?;
-            let (gpu_tbl,gpu_mask,gpu_fb,mats64,mats64_k2,mats64_r9,mats64_k4)=acc.export_gpu_compositional_f3_k4(&[],&f3_bank,&f3_k2_bank,&f3_r9_bank,&f3_k4_bank,2048);
+            let (gpu_tbl,gpu_mask,gpu_fb,mats64,mats64_k2,mats64_r9,mats64_k4,mats64_addr,dom_masks)=acc.export_gpu_compositional_f3_addr(&[],&f3_bank,&f3_k2_bank,&f3_r9_bank,&f3_k4_bank,&f3_addr_bank,2048);
             let (_,dev_win,dev_wlen,mut dev_f)=read_tok_hdr(Path::new(&args[2]))?;
             let mut dev_st_f=std::io::BufReader::with_capacity(1<<20, fs::File::open(Path::new(&args[3]))?);
             let mut dev_tok_row=vec![0u8;4+2*dev_wlen];
@@ -1638,7 +1641,7 @@ fn run()->R<()>{
                         words[l][0]=u32::from_le_bytes(st_buf[o..o+4].try_into().unwrap());
                         words[l][1]=u32::from_le_bytes(st_buf[o+4..o+8].try_into().unwrap());
                     }
-                    if acc.predict_compositional_f3_k4(&unpack_swar_384(&words),0,&mats64_k4,&mats64_r9,&mats64_k2,&mats64,2048)==y{dev_exact+=1;}
+                    if acc.predict_compositional_f3_addr(&unpack_swar_384(&words),0,&mats64_k4,&mats64_r9,&mats64_k2,&mats64_addr,&mats64,&dom_masks,2048)==y{dev_exact+=1;}
                     dev_total+=1;
                 }
             }

@@ -44,6 +44,13 @@ uint probe_raw(uint klo, uint khi, uint want_tag) {
     return 0xffffffffu;
 }
 
+bool domain_admissible(uint tok, uint domain_id) {
+    if (domain_id == 0u || tok >= 2048u) return tok < 2048u;
+    uint m = probe_raw(tok >> 4u, domain_id, 192u);
+    if (m == 0xffffffffu) return true;
+    return (m & (1u << (tok & 15u))) != 0u;
+}
+
 uint eval_f3_mat(uint row, uint mat_off) {
     int phi[32];
     for (uint d = 0u; d < 7u; d++) {
@@ -156,7 +163,99 @@ uint eval_f3_mat64(uint row, uint mat_off, uint res_steer) {
             best_tok = cand;
         }
     }
+    if (best_score <= -6) return 0xffffffffu;
     return best_tok;
+}
+
+uint eval_f3_addr64(uint row, uint mat_off, uint res_steer, uint domain_id) {
+    int pv[64];
+    for (uint d = 0u; d < 7u; d++) {
+        int h0 = read_trit(row, d);
+        int h8 = read_res(row, 8u + d, res_steer);
+        int h24 = read_trit(row, 24u + d);
+        int h48 = read_trit(row, 48u + d);
+        int h72 = read_trit(row, 72u + d);
+        pv[d] = h24;
+        pv[7u + d] = h48;
+        pv[14u + d] = h72;
+        pv[21u + d] = h0 * h24;
+        pv[28u + d] = h8;
+        pv[35u + d] = h8 * h24;
+    }
+    uint best_blk = 5u;
+    int best_attn = -2147483647;
+    for (uint blk = 5u; blk < 16u; blk++) {
+        uint b = blk * 24u;
+        int nz = 0;
+        int sc = 0;
+        for (uint d = 0u; d < 7u; d++) {
+            int hb = read_trit(row, b + d);
+            int hr = read_trit(row, b + 8u + d);
+            if (hb != 0 || hr != 0) nz += 1;
+            sc += read_trit(row, d) * hb + read_res(row, 8u + d, res_steer) * hr;
+        }
+        int total = (nz > 0) ? (sc * 2 + nz) : -1000;
+        if (total > best_attn) {
+            best_attn = total;
+            best_blk = blk;
+        }
+    }
+    uint ab = (best_blk - 1u) * 24u;
+    for (uint d = 0u; d < 7u; d++) pv[42u + d] = read_trit(row, ab + d);
+    pv[49] = read_res(row, 15u, res_steer);
+    pv[50] = read_trit(row, 0u) * read_res(row, 8u, res_steer) * read_res(row, 16u, res_steer);
+    pv[51] = read_trit(row, 24u) * read_trit(row, 32u) * read_trit(row, 40u);
+    pv[52] = read_trit(row, 0u) * read_trit(row, 24u) * read_trit(row, 48u);
+    pv[53] = read_trit(row, 1u) * read_trit(row, 25u) * read_trit(row, 49u);
+    pv[54] = read_trit(row, 2u) * read_trit(row, 26u) * read_trit(row, 50u);
+    pv[55] = read_trit(row, 1u) * read_res(row, 9u, res_steer) * read_res(row, 17u, res_steer);
+    pv[56] = read_trit(row, 2u) * read_res(row, 10u, res_steer) * read_res(row, 18u, res_steer);
+    pv[57] = read_trit(row, 3u) * read_res(row, 11u, res_steer) * read_res(row, 19u, res_steer);
+    pv[58] = read_trit(row, 4u) * read_res(row, 12u, res_steer) * read_res(row, 20u, res_steer);
+    pv[59] = read_trit(row, ab + 8u);
+    pv[60] = read_trit(row, ab + 9u);
+    pv[61] = read_trit(row, ab + 10u);
+    pv[62] = ((int(best_blk) - 9 + 3001) % 3) - 1;
+    pv[63] = 1;
+
+    int s[7];
+    uint dg[7];
+    uint tok0 = 0u;
+    uint pow3 = 1u;
+    for (uint j = 0u; j < 7u; j++) {
+        int sc = 0;
+        for (uint f = 0u; f < 64u; f++) {
+            uint idx = j * 64u + f;
+            uint wc = (table[mat_off + 4u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
+            int w = (wc == 1u) ? 1 : ((wc == 2u) ? -1 : 0);
+            sc += w * pv[f];
+        }
+        s[j] = sc;
+        uint dj = (sc >= 2) ? 2u : ((sc <= -2) ? 0u : 1u);
+        dg[j] = dj;
+        tok0 += dj * pow3;
+        pow3 *= 3u;
+    }
+    if (domain_admissible(tok0, domain_id)) return tok0;
+    uint best_j = 0u;
+    int best_dist = 2147483647;
+    for (uint j = 0u; j < 7u; j++) {
+        int dist = abs(2 * abs(s[j]) - 3);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_j = j;
+        }
+    }
+    if (dg[best_j] == 2u) dg[best_j] = 1u;
+    else if (dg[best_j] == 0u) dg[best_j] = 1u;
+    else dg[best_j] = (s[best_j] >= 0) ? 2u : 0u;
+    uint tok1 = 0u;
+    uint p3 = 1u;
+    for (uint j = 0u; j < 7u; j++) {
+        tok1 += dg[j] * p3;
+        p3 *= 3u;
+    }
+    return domain_admissible(tok1, domain_id) ? tok1 : 0xffffffffu;
 }
 
 void main() {
@@ -259,6 +358,10 @@ void main() {
                 if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
             }
             if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 240u + p.domain_id);
+                if (moff != 0xffffffffu) pred = eval_f3_addr64(row, moff, res_steer, p.domain_id);
+            }
+            if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lex_lo, k_lex_hi, 144u + p.domain_id);
                 if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
             }
@@ -288,6 +391,10 @@ void main() {
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 176u);
             if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff, res_steer);
+        }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 240u);
+            if (moff != 0xffffffffu) pred = eval_f3_addr64(row, moff, res_steer, p.domain_id);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lex_lo, k_lex_hi, 144u);
