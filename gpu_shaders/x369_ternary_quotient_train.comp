@@ -42,7 +42,9 @@ void main() {
         uint k2_hi = 0u;
         uint k3_lo = 0u;
         uint k3_hi = 0u;
-        for (uint blk = 0u; blk < 3u; blk++) {
+        uint k4_lo = 0u;
+        uint k4_hi = 0u;
+        for (uint blk = 0u; blk < 4u; blk++) {
             uint b = blk * 24u;
             for (uint i = 0u; i < 8u; i++) {
                 uint tv = uint(read_trit(row, b + i) + 2);
@@ -56,13 +58,20 @@ void main() {
                     k2_lo = h_lo;
                     k2_hi = h_hi;
                 }
+                if (blk == 2u && i == 7u) {
+                    k3_lo = h_lo;
+                    k3_hi = h_hi;
+                }
             }
         }
-        k3_lo = h_lo;
-        k3_hi = h_hi;
+        k4_lo = h_lo;
+        k4_hi = h_hi;
 
-        uint mats[3];
+        uint mats[4];
         uint n_mats = 0u;
+        uint m_k4 = probe_raw(k4_lo, k4_hi, 224u + p.domain_id);
+        if (m_k4 != 0xffffffffu && m_k4 >= p.table_cap_u32) mats[n_mats++] = m_k4;
+
         uint m_k3 = probe_raw(k3_lo, k3_hi, 208u + p.domain_id);
         if (m_k3 != 0xffffffffu && m_k3 >= p.table_cap_u32) mats[n_mats++] = m_k3;
 

@@ -199,6 +199,8 @@ void main() {
         uint k2_lex_hi = 2166136261u;
         uint k3_lex_lo = 2166136261u;
         uint k3_lex_hi = 2166136261u;
+        uint k4_lex_lo = 2166136261u;
+        uint k4_lex_hi = 2166136261u;
         for (uint blk = 0u; blk < 16u; blk++) {
             uint b = blk * 24u;
             for (uint i = 0u; i < 24u; i++) {
@@ -212,6 +214,10 @@ void main() {
                 if (blk < 3u && i < 8u) {
                     k3_lex_lo = (k3_lex_lo * 16777619u) ^ tv;
                     k3_lex_hi = (k3_lex_hi * 2246822519u) ^ (tv * 2654435761u);
+                }
+                if (blk < 4u && i < 8u) {
+                    k4_lex_lo = (k4_lex_lo * 16777619u) ^ tv;
+                    k4_lex_hi = (k4_lex_hi * 2246822519u) ^ (tv * 2654435761u);
                 }
                 if (blk == 0u && i == 7u) { k_lex_lo = h_lo; k_lex_hi = h_hi; }
             }
@@ -245,7 +251,8 @@ void main() {
             rpath = rpath * 9u + (d0 * 3u + d1);
         }
 
-        uint res_steer = probe_raw(k3_lex_lo, k3_lex_hi, 6u);
+        uint res_steer = probe_raw(k4_lex_lo, k4_lex_hi, 6u);
+        if (res_steer == 0xffffffffu) res_steer = probe_raw(k3_lex_lo, k3_lex_hi, 6u);
         if (res_steer == 0xffffffffu) res_steer = probe_raw(k2_lex_lo, k2_lex_hi, 6u);
         if (res_steer == 0xffffffffu) res_steer = probe_raw(k_lex_lo, k_lex_hi, 6u);
         if (res_steer == 0xffffffffu) res_steer = 0u;
@@ -255,6 +262,10 @@ void main() {
             uint dbase = p.domain_id * 8u;
             for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
                 pred = filter_domain_packed(probe_packed(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1)), p.domain_id);
+            }
+            if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k4_lex_lo, k4_lex_hi, 224u + p.domain_id);
+                if (moff != 0xffffffffu) pred = filter_domain_packed(eval_f3_mat64_packed(row, moff, res_steer), p.domain_id);
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k3_lex_lo, k3_lex_hi, 208u + p.domain_id);
@@ -282,6 +293,10 @@ void main() {
         }
         for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
             pred = filter_domain_packed(probe_packed(k_lo[lvl], k_hi[lvl], uint(lvl + 1)), p.domain_id);
+        }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k4_lex_lo, k4_lex_hi, 224u);
+            if (moff != 0xffffffffu) pred = filter_domain_packed(eval_f3_mat64_packed(row, moff, res_steer), p.domain_id);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k3_lex_lo, k3_lex_hi, 208u);

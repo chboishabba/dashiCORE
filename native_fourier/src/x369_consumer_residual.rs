@@ -780,6 +780,21 @@ impl FibreSplitReadout {
         (h_lo, h_hi)
     }
 
+    #[inline]
+    pub fn key_k4_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for blk in 0..4 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+        }
+        (h_lo, h_hi)
+    }
+
     pub fn fit(states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> Self {
         let mut ms: [HashMap<u64, HashMap<u32, u32>>; 6] = Default::default();
         let mut mg: HashMap<u32, u32> = HashMap::new();
@@ -1025,6 +1040,21 @@ impl FibreSplitCounts {
         let mut h_lo = 2166136261u32;
         let mut h_hi = 2166136261u32;
         for blk in 0..3 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+        }
+        (h_lo, h_hi)
+    }
+
+    #[inline]
+    pub fn key_k4_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for blk in 0..4 {
             let b = blk * 24;
             for i in 0..8 {
                 let tv = (h[b + i] + 2) as u32;
@@ -2130,6 +2160,19 @@ mod tests {
             assert_eq!(decoded, expected);
         }
     }
+
+    #[test]
+    fn k4_lex_preserves_full_factor_invariance_under_residual_changes() {
+        let mut h_a = [0i32; STATE_WIDTH];
+        h_a[0..8].copy_from_slice(&[1, 0, -1, 1, 0, 1, -1, 0]);
+        h_a[24..32].copy_from_slice(&[-1, 1, 0, -1, 1, 0, 1, -1]);
+        h_a[48..56].copy_from_slice(&[0, 1, 1, -1, 0, -1, 1, 0]);
+        h_a[72..80].copy_from_slice(&[1, -1, 1, 0, -1, 1, 0, -1]);
+        let mut h_b = h_a;
+        h_b[8] = 1;
+        h_b[80] = -1;
+        assert_eq!(FibreSplitCounts::key_k4_lex_u32(&h_a), FibreSplitCounts::key_k4_lex_u32(&h_b));
+    }
 }
 
 /// Base-9 p-adic path encoding over blocks 1..=depth (RecursiveRadixHypervoxel: mod 9 = local branch, div 9 = coarsen).
@@ -2458,12 +2501,34 @@ impl FibreSplitCounts {
         mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
         vocab: u32,
     ) -> u32 {
+        let empty_k4 = HashMap::new();
+        self.predict_compositional_f3_k4(h, domain_id, &empty_k4, mats_r9, mats_k2, mats_k1, vocab)
+    }
+
+    #[inline]
+    pub fn predict_compositional_f3_k4(
+        &self,
+        h: &[i32; STATE_WIDTH],
+        domain_id: u32,
+        mats_k4: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_r9: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k2: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
+        vocab: u32,
+    ) -> u32 {
         let _ks = Self::keys_u32(h);
         let k_lex = Self::key_lex_u32(h);
         let k2_lex = Self::key_k2_lex_u32(h);
         let k3_lex = Self::key_k3_lex_u32(h);
+        let k4_lex = Self::key_k4_lex_u32(h);
         let phi = phi64_f3(h);
         if domain_id != 0 {
+            if let Some(mat) = mats_k4.get(&(domain_id, k4_lex.0, k4_lex.1)) {
+                let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
             if let Some(mat) = mats_r9.get(&(domain_id, k3_lex.0, k3_lex.1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
@@ -2486,6 +2551,12 @@ impl FibreSplitCounts {
                 if let Some(entry) = dm[0].get(&k_lex) {
                     return entry.counts.argmax();
                 }
+            }
+        }
+        if let Some(mat) = mats_k4.get(&(0, k4_lex.0, k4_lex.1)) {
+            let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
             }
         }
         if let Some(mat) = mats_r9.get(&(0, k3_lex.0, k3_lex.1)) {
@@ -2532,19 +2603,35 @@ impl FibreSplitCounts {
         f3_r9: &F3QuotientReadoutBank,
         vocab: u32,
     ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>) {
+        let k4_empty = F3QuotientReadoutBank::new(0, 0, 16, 1);
+        let (t, m, fb, mk1, mk2, mr9, _mk4) = self.export_gpu_compositional_f3_k4(overrides, f3_k1, f3_k2, f3_r9, &k4_empty, vocab);
+        (t, m, fb, mk1, mk2, mr9)
+    }
+
+    pub fn export_gpu_compositional_f3_k4(
+        &self,
+        overrides: &[((u32, u32), u32)],
+        f3_k1: &F3QuotientReadoutBank,
+        f3_k2: &F3QuotientReadoutBank,
+        f3_r9: &F3QuotientReadoutBank,
+        f3_k4: &F3QuotientReadoutBank,
+        vocab: u32,
+    ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>) {
         let dom_masks = self.domain_vocab_masks(vocab);
         let mask_entries: usize = dom_masks.values().map(|v| v.len()).sum();
         let k1_entries = self.maps[0].len() + self.domain_maps.values().map(|dm| dm[0].len()).sum::<usize>();
-        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + f3_r9.max_fibres + mask_entries;
+        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + f3_r9.max_fibres + f3_k4.max_fibres + mask_entries;
         let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
         let (mats_k1, slots_k1, buf_k1) = f3_k1.fit_and_pack((cap * 4) as u32, vocab);
         let (mats_k2, slots_k2, buf_k2) = f3_k2.fit_and_pack((cap * 4 + buf_k1.len()) as u32, vocab);
         let (mats_r9, slots_r9, buf_r9) = f3_r9.fit_and_pack((cap * 4 + buf_k1.len() + buf_k2.len()) as u32, vocab);
-        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()];
+        let (mats_k4, slots_k4, buf_k4) = f3_k4.fit_and_pack((cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()) as u32, vocab);
+        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len() + buf_k4.len()];
         table[cap * 4..cap * 4 + buf_k1.len()].copy_from_slice(&buf_k1);
         table[cap * 4 + buf_k1.len()..cap * 4 + buf_k1.len() + buf_k2.len()].copy_from_slice(&buf_k2);
-        table[cap * 4 + buf_k1.len() + buf_k2.len()..].copy_from_slice(&buf_r9);
+        table[cap * 4 + buf_k1.len() + buf_k2.len()..cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()].copy_from_slice(&buf_r9);
+        table[cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()..].copy_from_slice(&buf_k4);
         let mut insert_raw = |klo: u32, khi: u32, raw_v: u32, tag: u32| {
             let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
             for _ in 0..32 {
@@ -2571,6 +2658,9 @@ impl FibreSplitCounts {
         for &((klo, khi), did, mat_off) in &slots_r9 {
             insert_raw(klo, khi, mat_off, 208u32 + did);
         }
+        for &((klo, khi), did, mat_off) in &slots_k4 {
+            insert_raw(klo, khi, mat_off, 224u32 + did);
+        }
         for (&did, mvec) in &dom_masks {
             for (widx, &bits) in mvec.iter().enumerate() {
                 insert_raw(widx as u32, did, (bits as u32) | 0x10000u32, 192u32);
@@ -2587,6 +2677,6 @@ impl FibreSplitCounts {
                 insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
             }
         }
-        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2, mats_r9)
+        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2, mats_r9, mats_k4)
     }
 }
