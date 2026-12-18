@@ -42,7 +42,7 @@ void main() {
         uint k2_hi = 0u;
         for (uint blk = 0u; blk < 2u; blk++) {
             uint b = blk * 24u;
-            for (uint i = 0u; i < 24u; i++) {
+            for (uint i = 0u; i < 8u; i++) {
                 uint tv = uint(read_trit(row, b + i) + 2);
                 h_lo = (h_lo * 16777619u) ^ tv;
                 h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);

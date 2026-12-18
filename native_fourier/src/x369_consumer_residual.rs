@@ -653,6 +653,21 @@ impl FibreSplitReadout {
         (h_lo, h_hi)
     }
 
+    #[inline]
+    pub fn key_k2_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for blk in 0..2 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
+        }
+        (h_lo, h_hi)
+    }
+
     pub fn fit(states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> Self {
         let mut ms: [HashMap<u64, HashMap<u32, u32>>; 6] = Default::default();
         let mut mg: HashMap<u32, u32> = HashMap::new();
@@ -874,6 +889,21 @@ impl FibreSplitCounts {
             let tv = (h[i] + 2) as u32;
             h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
             h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+        }
+        (h_lo, h_hi)
+    }
+
+    #[inline]
+    pub fn key_k2_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for blk in 0..2 {
+            let b = blk * 24;
+            for i in 0..8 {
+                let tv = (h[b + i] + 2) as u32;
+                h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+            }
         }
         (h_lo, h_hi)
     }
@@ -1881,6 +1911,30 @@ mod tests {
         assert_eq!(acc.predict_compositional_f3_r9(&h_a, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 3);
         assert_eq!(acc.predict_compositional_f3_r9(&h_b, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 9);
     }
+
+    #[test]
+    fn k2_lex_preserves_full_factor_invariance_under_residual_changes() {
+        let mut h_a = [0i32; STATE_WIDTH];
+        h_a[0..8].copy_from_slice(&[1, 0, -1, 1, 0, 1, -1, 0]);
+        h_a[24..32].copy_from_slice(&[-1, 1, 0, -1, 1, 0, 1, -1]);
+        let mut h_b = h_a;
+        h_b[8] = 1;
+        h_b[32] = -1;
+        assert_eq!(FibreSplitCounts::key_k2_lex_u32(&h_a), FibreSplitCounts::key_k2_lex_u32(&h_b));
+
+        let k2_lex = FibreSplitCounts::key_k2_lex_u32(&h_a);
+        let mut bank_k2 = F3QuotientReadoutBank::new(64, 128, 32, 1);
+        let empty = F3QuotientReadoutBank::new(16, 0, 16, 1);
+        let acc = FibreSplitCounts::new();
+        for _ in 0..20 {
+            bank_k2.observe(1, k2_lex, &h_a, 4);
+            bank_k2.observe(1, k2_lex, &h_b, 10);
+        }
+        let (_tbl, _mask, _fb, mats_k1, mats_k2, mats_r9) =
+            acc.export_gpu_compositional_f3_r9(&[], &empty, &bank_k2, &empty, 2048);
+        assert_eq!(acc.predict_compositional_f3_r9(&h_a, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 4);
+        assert_eq!(acc.predict_compositional_f3_r9(&h_b, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 10);
+    }
 }
 
 /// Base-9 p-adic path encoding over blocks 1..=depth (RecursiveRadixHypervoxel: mod 9 = local branch, div 9 = coarsen).
@@ -2209,8 +2263,9 @@ impl FibreSplitCounts {
         mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
         vocab: u32,
     ) -> u32 {
-        let ks = Self::keys_u32(h);
+        let _ks = Self::keys_u32(h);
         let k_lex = Self::key_lex_u32(h);
+        let k2_lex = Self::key_k2_lex_u32(h);
         let rpath = radix_path_base9(h, 3) as u32;
         let phi = phi64_f3(h);
         if domain_id != 0 {
@@ -2220,7 +2275,7 @@ impl FibreSplitCounts {
                     return tok;
                 }
             }
-            if let Some(mat) = mats_k2.get(&(domain_id, ks[1].0, ks[1].1)) {
+            if let Some(mat) = mats_k2.get(&(domain_id, k2_lex.0, k2_lex.1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
                     return tok;
@@ -2244,7 +2299,7 @@ impl FibreSplitCounts {
                 return tok;
             }
         }
-        if let Some(mat) = mats_k2.get(&(0, ks[1].0, ks[1].1)) {
+        if let Some(mat) = mats_k2.get(&(0, k2_lex.0, k2_lex.1)) {
             let tok = eval_packed_f3_mat64(&phi, mat, vocab);
             if tok < vocab {
                 return tok;

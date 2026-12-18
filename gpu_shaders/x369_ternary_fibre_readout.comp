@@ -164,12 +164,18 @@ void main() {
         uint k_hi[6];
         uint k_lex_lo = 0u;
         uint k_lex_hi = 0u;
+        uint k2_lex_lo = 2166136261u;
+        uint k2_lex_hi = 2166136261u;
         for (uint blk = 0u; blk < 16u; blk++) {
             uint b = blk * 24u;
             for (uint i = 0u; i < 24u; i++) {
                 uint tv = uint(read_trit(row, b + i) + 2);
                 h_lo = (h_lo * 16777619u) ^ tv;
                 h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
+                if (blk < 2u && i < 8u) {
+                    k2_lex_lo = (k2_lex_lo * 16777619u) ^ tv;
+                    k2_lex_hi = (k2_lex_hi * 2246822519u) ^ (tv * 2654435761u);
+                }
                 if (blk == 0u && i == 7u) { k_lex_lo = h_lo; k_lex_hi = h_hi; }
             }
             if (blk == 0u) { k_lo[0] = h_lo; k_hi[0] = h_hi; }
@@ -219,7 +225,7 @@ void main() {
                 if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
             }
             if (pred == 0xffffffffu) {
-                uint moff = probe_raw(k_lo[1], k_hi[1], 176u + p.domain_id);
+                uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 176u + p.domain_id);
                 if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
             }
             if (pred == 0xffffffffu) {
@@ -246,7 +252,7 @@ void main() {
             if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
         }
         if (pred == 0xffffffffu) {
-            uint moff = probe_raw(k_lo[1], k_hi[1], 176u);
+            uint moff = probe_raw(k2_lex_lo, k2_lex_hi, 176u);
             if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
         }
         if (pred == 0xffffffffu) {

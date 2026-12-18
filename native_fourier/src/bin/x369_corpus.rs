@@ -1595,8 +1595,8 @@ fn run()->R<()>{
                             words[l][1]=u32::from_le_bytes(st_buf[o+4..o+8].try_into().unwrap());
                         }
                         let h=unpack_swar_384(&words);
-                        let ks=FibreSplitCounts::keys_u32(&h);
                         let k_lex=FibreSplitCounts::key_lex_u32(&h);
+                        let k2_lex=FibreSplitCounts::key_k2_lex_u32(&h);
                         acc.maps[0].entry(k_lex).or_insert(FibreEntry{parent:(0,0),counts:InlineCounts::Single(y,0)}).counts.add(y,1);
                         if domain_id != 0 {
                             let dm = acc.domain_maps.entry(domain_id).or_default();
@@ -1606,8 +1606,8 @@ fn run()->R<()>{
                         acc.total_transitions+=1;
                         f3_bank.observe(domain_id,k_lex,&h,y);
                         f3_bank.observe(0,k_lex,&h,y);
-                        f3_k2_bank.observe(domain_id,ks[1],&h,y);
-                        f3_k2_bank.observe(0,ks[1],&h,y);
+                        f3_k2_bank.observe(domain_id,k2_lex,&h,y);
+                        f3_k2_bank.observe(0,k2_lex,&h,y);
                         let rpath = radix_path_base9(&h, 3) as u32;
                         f3_r9_bank.observe(domain_id,(k_lex.0, rpath),&h,y);
                         f3_r9_bank.observe(0,(k_lex.0, rpath),&h,y);
