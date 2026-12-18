@@ -1669,16 +1669,19 @@ fn run()->R<()>{
                     let val=v.parse::<u32>()?;
                     let fkey=((khi as u64)<<32)|(klo as u64);
                     // Admit through CorrectionSubsystem with F3-affine preservation on both winning and runner-up rows
-                    let mut w_mat = vec![[0u8; 64]; 2];
+                    let mut w_mat = vec![[0u8; 64]; 4];
                     w_mat[0][0] = 1;
-                    w_mat[1][0] = 2;
-                    w_mat[1][1] = 1;
-                    let pv_fix = [0i32; 64];
+                    w_mat[0][1] = 1;
+                    w_mat[2][2] = 1;
+                    w_mat[3][3] = 1;
+                    let mut pv_fix = [0i32; 64];
+                    pv_fix[1] = -1;
                     let mut pv_keep = [0i32; 64];
-                    pv_keep[1] = 1;
+                    pv_keep[2] = 2;
+                    pv_keep[3] = 1;
                     let w_fix = vec![vec![1u8, 0, 0]];
                     let rhs = vec![((val % 2) + 1) as u8];
-                    if let Some((_delta, _scale)) = solve_affine_steering_argmax_safe(&w_mat, 0, 1, &pv_fix, &[(pv_keep, 1)]) {
+                    if let Some((_delta, _scale)) = solve_affine_steering_argmax_safe(&w_mat, 0, 1, &pv_fix, &[(pv_keep, 2)]) {
                         if subsys.admit_conditional(
                             &format!("rl_{}",idx), "fibre_k16", fkey,
                             vec![], 0, val, &w_fix, &rhs,
