@@ -744,6 +744,14 @@ impl InlineCounts {
             InlineCounts::Multi(v) => v.len(),
         }
     }
+
+    #[inline]
+    pub fn total_count(&self) -> u32 {
+        match self {
+            InlineCounts::Single(_, c) => *c,
+            InlineCounts::Multi(v) => v.iter().map(|&(_, c)| c).sum(),
+        }
+    }
 }
 
 /// Durable cumulative fibre-count accumulator across disjoint corpus shards.
@@ -831,27 +839,48 @@ impl FibreSplitCounts {
         self.maps.iter().map(|m| m.len()).sum()
     }
 
+    /// Prune low-count entries in high-context levels (`lvl >= min_lvl`) whose total count < `min_count`.
+    pub fn prune_singletons(&mut self, min_lvl: usize, min_count: u32) -> usize {
+        let mut removed = 0usize;
+        for lvl in min_lvl..6 {
+            let before = self.maps[lvl].len();
+            self.maps[lvl].retain(|_, c| c.total_count() >= min_count);
+            removed += before - self.maps[lvl].len();
+        }
+        removed
+    }
+
     pub fn export_gpu_table(&self) -> (Vec<u32>, u32, u32) {
-        let total_entries = self.total_entries();
+        self.export_gpu_table_with_overrides(&[])
+    }
+
+    pub fn export_gpu_table_with_overrides(&self, overrides: &[((u32, u32), u32)]) -> (Vec<u32>, u32, u32) {
+        let total_entries = self.total_entries() + overrides.len();
         let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
         let mut table = vec![0u32; cap * 4];
+        let mut insert = |klo: u32, khi: u32, val: u32, tag: u32| {
+            let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
+            for _ in 0..32 {
+                let base = (slot as usize) * 4;
+                if table[base + 2] == 0 {
+                    table[base] = klo;
+                    table[base + 1] = khi;
+                    table[base + 2] = val + 1;
+                    table[base + 3] = tag;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        };
+        // Tag 7 CorrectionSubsystem overrides inserted first so they always occupy primary slots.
+        for &((klo, khi), val) in overrides {
+            insert(klo, khi, val, 7u32);
+        }
         for (lvl, m) in self.maps.iter().enumerate() {
             let tag = (lvl + 1) as u32;
             for (&(klo, khi), counts) in m {
-                let val = counts.argmax();
-                let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
-                for _ in 0..32 {
-                    let base = (slot as usize) * 4;
-                    if table[base + 2] == 0 {
-                        table[base] = klo;
-                        table[base + 1] = khi;
-                        table[base + 2] = val + 1;
-                        table[base + 3] = tag;
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
+                insert(klo, khi, counts.argmax(), tag);
             }
         }
         (table, mask, Self::argmax_map(&self.mg))
@@ -1034,5 +1063,18 @@ mod tests {
         assert!(!tbl.is_empty());
         assert!(mask > 0);
         assert_eq!(fb, 7);
+
+        let k1 = FibreSplitCounts::keys_u32(&h1)[0];
+        let (tbl_ov, _, _) = acc2.export_gpu_table_with_overrides(&[(k1, 99)]);
+        let mut found_tag7 = false;
+        for chunk in tbl_ov.chunks_exact(4) {
+            if chunk[0] == k1.0 && chunk[1] == k1.1 && chunk[3] == 7 && chunk[2] == 100 {
+                found_tag7 = true;
+                break;
+            }
+        }
+        assert!(found_tag7);
+        let removed = acc2.prune_singletons(0, 2);
+        assert!(removed > 0);
     }
 }

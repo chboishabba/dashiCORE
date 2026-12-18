@@ -1507,6 +1507,14 @@ fn run()->R<()>{
                 }
             }
             acc.save_bin(&counts_path)?;
+            let pruned = if acc.total_entries() > 24_000_000 {
+                acc.prune_singletons(4, 2)
+            } else {
+                0
+            };
+            if pruned > 0 {
+                acc.save_bin(&counts_path)?;
+            }
             let (_,dev_win,dev_wlen,mut dev_f)=read_tok_hdr(Path::new(&args[2]))?;
             let mut dev_st_f=std::io::BufReader::with_capacity(1<<20, fs::File::open(Path::new(&args[3]))?);
             let mut dev_tok_row=vec![0u8;4+2*dev_wlen];
@@ -1539,8 +1547,37 @@ fn run()->R<()>{
                 bw.flush()?;
             }
             fs::rename(tbl_tmp,&tbl_path)?;
-            println!("{{\"shard_transitions\":{},\"total_transitions\":{},\"total_entries\":{},\"table_slots\":{},\"dev_exact\":{},\"dev_total\":{}}}",
-                shard_transitions,acc.total_transitions,acc.total_entries(),gpu_mask as u64+1,dev_exact,dev_total);
+            println!("{{\"shard_transitions\":{},\"total_transitions\":{},\"total_entries\":{},\"pruned_entries\":{},\"table_slots\":{},\"dev_exact\":{},\"dev_total\":{}}}",
+                shard_transitions,acc.total_transitions,acc.total_entries(),pruned,gpu_mask as u64+1,dev_exact,dev_total);
+            Ok(())
+        },
+        Some("fibre-export-overrides") if args.len()==3=>{
+            use dashi_native_fourier::x369_consumer_residual::*;
+            let state_dir=Path::new(&args[1]);
+            let counts_path=state_dir.join("fibre_counts.bin");
+            let acc=FibreSplitCounts::load_bin(&counts_path)?;
+            let raw_ov=fs::read_to_string(Path::new(&args[2]))?;
+            let mut overrides=Vec::new();
+            for line in raw_ov.lines(){
+                let mut it=line.split_whitespace();
+                if let (Some(a),Some(b),Some(v))=(it.next(),it.next(),it.next()){
+                    overrides.push(((a.parse::<u32>()?,b.parse::<u32>()?),v.parse::<u32>()?));
+                }
+            }
+            let (gpu_tbl,gpu_mask,gpu_fb)=acc.export_gpu_table_with_overrides(&overrides);
+            let tbl_path=state_dir.join("fibre_table.bin");
+            let tbl_tmp=state_dir.join("fibre_table.bin.tmp");
+            {
+                use std::io::Write;
+                let mut bw=std::io::BufWriter::with_capacity(1<<20, fs::File::create(&tbl_tmp)?);
+                bw.write_all(&gpu_mask.to_le_bytes())?;
+                bw.write_all(&gpu_fb.to_le_bytes())?;
+                for w in &gpu_tbl{bw.write_all(&w.to_le_bytes())?;}
+                bw.flush()?;
+            }
+            fs::rename(tbl_tmp,&tbl_path)?;
+            println!("{{\"overrides_applied\":{},\"total_entries\":{},\"table_slots\":{}}}",
+                overrides.len(),acc.total_entries(),gpu_mask as u64+1);
             Ok(())
         },
         Some("parallel-semantic-future-train") if args.len()==11||args.len()==13=>{
