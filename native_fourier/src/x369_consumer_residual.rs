@@ -682,6 +682,69 @@ impl FibreSplitReadout {
         let exact = states.iter().zip(targets.iter()).filter(|&(h, &y)| self.predict(h) == y).count();
         (exact, targets.len())
     }
+
+    /// Build open-addressed GPU hash table `[key_lo, key_hi, val_plus_1, tag]` matching
+    /// `x369_ternary_fibre_readout.comp` bit-for-bit.
+    pub fn export_gpu_table(&self, states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> (Vec<u32>, u32, u32) {
+        let keys_u32 = |h: &[i32; STATE_WIDTH]| -> [(u32, u32); 6] {
+            let mut h_lo = 2166136261u32;
+            let mut h_hi = 2166136261u32;
+            let mut ks = [(0u32, 0u32); 6];
+            for blk in 0..16 {
+                let b = blk * 24;
+                for i in 0..8 {
+                    let tv = (h[b + i] + 2) as u32;
+                    h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+                    h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+                }
+                match blk {
+                    0 => ks[0] = (h_lo, h_hi),
+                    1 => ks[1] = (h_lo, h_hi),
+                    2 => ks[2] = (h_lo, h_hi),
+                    3 => ks[3] = (h_lo, h_hi),
+                    7 => ks[4] = (h_lo, h_hi),
+                    15 => ks[5] = (h_lo, h_hi),
+                    _ => {}
+                }
+            }
+            ks
+        };
+        let mut maps: [HashMap<(u32, u32), HashMap<u32, u32>>; 6] = Default::default();
+        let mut mg: HashMap<u32, u32> = HashMap::new();
+        for (h, &y) in states.iter().zip(targets.iter()) {
+            let ks = keys_u32(h);
+            for lvl in 0..6 {
+                *maps[lvl].entry(ks[lvl]).or_default().entry(y).or_insert(0) += 1;
+            }
+            *mg.entry(y).or_insert(0) += 1;
+        }
+        let argmax = |m: HashMap<u32, u32>| -> u32 {
+            m.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0).unwrap_or(0)
+        };
+        let total_entries: usize = maps.iter().map(|m| m.len()).sum();
+        let cap = (total_entries * 2).next_power_of_two().max(1 << 20);
+        let mask = (cap - 1) as u32;
+        let mut table = vec![0u32; cap * 4];
+        for (lvl, m) in maps.into_iter().enumerate() {
+            let tag = (lvl + 1) as u32;
+            for ((klo, khi), counts) in m {
+                let val = argmax(counts);
+                let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
+                for _ in 0..32 {
+                    let base = (slot as usize) * 4;
+                    if table[base + 2] == 0 {
+                        table[base] = klo;
+                        table[base + 1] = khi;
+                        table[base + 2] = val + 1;
+                        table[base + 3] = tag;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+        (table, mask, argmax(mg))
+    }
 }
 
 #[cfg(test)]

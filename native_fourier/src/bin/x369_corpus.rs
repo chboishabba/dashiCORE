@@ -1439,6 +1439,15 @@ fn run()->R<()>{
             // P0.4+P0.7 Native fibre-split readout using 16 -> 8 -> 4 -> 3 -> 2 -> 1 blocks (teacher-free!)
             let split_readout=FibreSplitReadout::fit(&tr_states,&tr_targets);
             let (split_ro_dev_exact,_)=split_readout.eval(&dev_states,&dev_targets);
+            if let Some(p)=corr_out{
+                let (gpu_tbl,gpu_mask,gpu_fb)=split_readout.export_gpu_table(&tr_states,&tr_targets);
+                let tbl_path=p.with_file_name("fibre_table.bin");
+                let mut bytes=Vec::with_capacity(8+gpu_tbl.len()*4);
+                bytes.extend_from_slice(&gpu_mask.to_le_bytes());
+                bytes.extend_from_slice(&gpu_fb.to_le_bytes());
+                for w in &gpu_tbl{bytes.extend_from_slice(&w.to_le_bytes());}
+                fs::write(tbl_path,bytes)?;
+            }
             let tr_16_keys:Vec<u64>=tr_states.iter().map(|h|FibreSplitReadout::keys(h)[5]).collect();
             let tr_16_ceil=measure_consumer_ceiling(&tr_16_keys,&tr_targets);
 

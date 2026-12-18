@@ -1,0 +1,79 @@
+#version 450
+// GPU-resident FibreSplitReadout (16 -> 8 -> 4 -> 3 -> 2 -> 1 block backoff) +
+// CorrectionSubsystem conditional override lookup over 12-lane SWAR 384-D states.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer States { uvec2 swar_states[]; };
+layout(std430, binding = 1) readonly buffer Targets { uint targets[]; };
+layout(std430, binding = 2) readonly buffer HashTable { uint table[]; }; // [key_lo, key_hi, val_plus_1, tag]
+layout(std430, binding = 3) buffer Metrics { uint out_metrics[]; };      // [tokens, exact]
+layout(push_constant) uniform Params { uint rows; uint mask; uint fallback_tok; uint pad0; } p;
+
+shared uint s_exact[64];
+
+int read_trit(uint row, uint site) {
+    uvec2 w = swar_states[row * 12u + site / 32u];
+    uint bit = 1u << (site % 32u);
+    return ((w.x & bit) == 0u) ? 0 : (((w.y & bit) != 0u) ? 1 : -1);
+}
+
+uint probe(uint klo, uint khi, uint want_tag) {
+    uint slot = (klo ^ (khi * 2654435761u)) & p.mask;
+    for (uint step = 0u; step < 32u; step++) {
+        uint base = slot * 4u;
+        uint v1 = table[base + 2u];
+        if (v1 == 0u) return 0xffffffffu;
+        if (table[base + 0u] == klo && table[base + 1u] == khi && table[base + 3u] == want_tag) {
+            return v1 - 1u;
+        }
+        slot = (slot + 1u) & p.mask;
+    }
+    return 0xffffffffu;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    uint exact = 0u;
+
+    for (uint row = gid; row < p.rows; row += stride) {
+        uint h_lo = 2166136261u;
+        uint h_hi = 2166136261u;
+        uint k_lo[6];
+        uint k_hi[6];
+        for (uint blk = 0u; blk < 16u; blk++) {
+            uint b = blk * 24u;
+            for (uint i = 0u; i < 8u; i++) {
+                uint tv = uint(read_trit(row, b + i) + 2);
+                h_lo = (h_lo * 16777619u) ^ tv;
+                h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
+            }
+            if (blk == 0u) { k_lo[0] = h_lo; k_hi[0] = h_hi; }
+            else if (blk == 1u) { k_lo[1] = h_lo; k_hi[1] = h_hi; }
+            else if (blk == 2u) { k_lo[2] = h_lo; k_hi[2] = h_hi; }
+            else if (blk == 3u) { k_lo[3] = h_lo; k_hi[3] = h_hi; }
+            else if (blk == 7u) { k_lo[4] = h_lo; k_hi[4] = h_hi; }
+            else if (blk == 15u) { k_lo[5] = h_lo; k_hi[5] = h_hi; }
+        }
+
+        uint pred = 0xffffffffu;
+        // Priority: CorrectionSubsystem override (tag 7 on k1) -> k16 (6) -> k8 (5) -> k4 (4) -> k3 (3) -> k2 (2) -> k1 (1)
+        pred = probe(k_lo[0], k_hi[0], 7u);
+        for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
+            pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
+        }
+        if (pred == 0xffffffffu) pred = p.fallback_tok;
+        if (pred == targets[row]) exact += 1u;
+    }
+
+    s_exact[lid] = exact;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_exact[lid] += s_exact[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        if (gl_WorkGroupID.x == 0u) out_metrics[0] = p.rows;
+        atomicAdd(out_metrics[1], s_exact[0]);
+    }
+}
