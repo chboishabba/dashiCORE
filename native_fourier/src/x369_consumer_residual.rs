@@ -641,6 +641,18 @@ impl FibreSplitReadout {
         ks
     }
 
+    #[inline]
+    pub fn key_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for i in 0..8 {
+            let tv = (h[i] + 2) as u32;
+            h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+            h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+        }
+        (h_lo, h_hi)
+    }
+
     pub fn fit(states: &[[i32; STATE_WIDTH]], targets: &[u32]) -> Self {
         let mut ms: [HashMap<u64, HashMap<u32, u32>>; 6] = Default::default();
         let mut mg: HashMap<u32, u32> = HashMap::new();
@@ -852,6 +864,18 @@ impl FibreSplitCounts {
             }
         }
         ks
+    }
+
+    #[inline]
+    pub fn key_lex_u32(h: &[i32; STATE_WIDTH]) -> (u32, u32) {
+        let mut h_lo = 2166136261u32;
+        let mut h_hi = 2166136261u32;
+        for i in 0..8 {
+            let tv = (h[i] + 2) as u32;
+            h_lo = h_lo.wrapping_mul(16777619u32) ^ tv;
+            h_hi = h_hi.wrapping_mul(2246822519u32) ^ tv.wrapping_mul(2654435761u32);
+        }
+        (h_lo, h_hi)
     }
 
     #[inline]
@@ -1799,7 +1823,7 @@ mod tests {
         let mut h = [0i32; STATE_WIDTH];
         h[0] = 1;
         h[8] = 1;
-        let k1 = FibreSplitCounts::keys_u32(&h)[0];
+        let k1 = FibreSplitCounts::key_lex_u32(&h);
         // Target depends on cross-block context h[24] and h[48] + Residual h[8], invisible to k1!
         for i in 0..40 {
             let mut hi = h;
@@ -1831,6 +1855,31 @@ mod tests {
         let p = radix_path_base9(&h, 2);
         assert_eq!(p % 9, 2);
         assert_eq!(coarsen_base9(p) % 9, 6);
+    }
+
+    #[test]
+    fn k1_lex_preserves_full_factor_invariance_under_residual_changes() {
+        let mut h_a = [0i32; STATE_WIDTH];
+        h_a[0..8].copy_from_slice(&[1, -1, 0, 1, 1, 0, -1, 1]);
+        let mut h_b = h_a;
+        h_b[8] = 1;
+        h_b[15] = -1;
+        h_b[23] = 1;
+        // Full (sites 0..7) quotient key is invariant under Residual (sites 8..23) changes.
+        assert_eq!(FibreSplitCounts::key_lex_u32(&h_a), FibreSplitCounts::key_lex_u32(&h_b));
+
+        let k_lex = FibreSplitCounts::key_lex_u32(&h_a);
+        let mut bank = F3QuotientReadoutBank::new(64, 128, 32, 1);
+        let acc = FibreSplitCounts::new();
+        for _ in 0..20 {
+            bank.observe(1, k_lex, &h_a, 3);
+            bank.observe(1, k_lex, &h_b, 9);
+        }
+        let empty = F3QuotientReadoutBank::new(16, 0, 16, 1);
+        let (_tbl, _mask, _fb, mats_k1, mats_k2, mats_r9) =
+            acc.export_gpu_compositional_f3_r9(&[], &bank, &empty, &empty, 2048);
+        assert_eq!(acc.predict_compositional_f3_r9(&h_a, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 3);
+        assert_eq!(acc.predict_compositional_f3_r9(&h_b, 1, &mats_r9, &mats_k2, &mats_k1, 2048), 9);
     }
 }
 
@@ -2161,10 +2210,11 @@ impl FibreSplitCounts {
         vocab: u32,
     ) -> u32 {
         let ks = Self::keys_u32(h);
+        let k_lex = Self::key_lex_u32(h);
         let rpath = radix_path_base9(h, 3) as u32;
         let phi = phi64_f3(h);
         if domain_id != 0 {
-            if let Some(mat) = mats_r9.get(&(domain_id, ks[0].0, rpath)) {
+            if let Some(mat) = mats_r9.get(&(domain_id, k_lex.0, rpath)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
                     return tok;
@@ -2176,19 +2226,19 @@ impl FibreSplitCounts {
                     return tok;
                 }
             }
-            if let Some(mat) = mats_k1.get(&(domain_id, ks[0].0, ks[0].1)) {
+            if let Some(mat) = mats_k1.get(&(domain_id, k_lex.0, k_lex.1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
                     return tok;
                 }
             }
             if let Some(dm) = self.domain_maps.get(&domain_id) {
-                if let Some(entry) = dm[0].get(&ks[0]) {
+                if let Some(entry) = dm[0].get(&k_lex) {
                     return entry.counts.argmax();
                 }
             }
         }
-        if let Some(mat) = mats_r9.get(&(0, ks[0].0, rpath)) {
+        if let Some(mat) = mats_r9.get(&(0, k_lex.0, rpath)) {
             let tok = eval_packed_f3_mat64(&phi, mat, vocab);
             if tok < vocab {
                 return tok;
@@ -2200,13 +2250,13 @@ impl FibreSplitCounts {
                 return tok;
             }
         }
-        if let Some(mat) = mats_k1.get(&(0, ks[0].0, ks[0].1)) {
+        if let Some(mat) = mats_k1.get(&(0, k_lex.0, k_lex.1)) {
             let tok = eval_packed_f3_mat64(&phi, mat, vocab);
             if tok < vocab {
                 return tok;
             }
         }
-        if let Some(entry) = self.maps[0].get(&ks[0]) {
+        if let Some(entry) = self.maps[0].get(&k_lex) {
             return entry.counts.argmax();
         }
         Self::argmax_map(&self.mg)

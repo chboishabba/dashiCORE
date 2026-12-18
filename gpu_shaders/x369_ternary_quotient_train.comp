@@ -36,6 +36,8 @@ void main() {
         if (y == 0u || y >= 2048u) continue;
         uint h_lo = 2166136261u;
         uint h_hi = 2166136261u;
+        uint k1_lo = 0u;
+        uint k1_hi = 0u;
         uint k2_lo = 0u;
         uint k2_hi = 0u;
         for (uint blk = 0u; blk < 2u; blk++) {
@@ -44,14 +46,12 @@ void main() {
                 uint tv = uint(read_trit(row, b + i) + 2);
                 h_lo = (h_lo * 16777619u) ^ tv;
                 h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
-            }
-            if (blk == 0u) {
-                k2_lo = h_lo;
-                k2_hi = h_hi;
+                if (blk == 0u && i == 7u) {
+                    k1_lo = h_lo;
+                    k1_hi = h_hi;
+                }
             }
         }
-        uint k1_lo = k2_lo;
-        uint k1_hi = k2_hi;
         k2_lo = h_lo;
         k2_hi = h_hi;
 
