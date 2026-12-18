@@ -6,7 +6,7 @@ layout(std430, binding = 0) readonly buffer States { uvec2 swar_states[]; };
 layout(std430, binding = 1) readonly buffer Targets { uint targets[]; };
 layout(std430, binding = 2) readonly buffer HashTable { uint table[]; }; // [key_lo, key_hi, val_plus_1, tag]
 layout(std430, binding = 3) buffer Metrics { uint out_metrics[]; };      // [tokens, exact]
-layout(push_constant) uniform Params { uint rows; uint mask; uint fallback_tok; uint pad0; } p;
+layout(push_constant) uniform Params { uint rows; uint mask; uint fallback_tok; uint domain_id; } p;
 
 shared uint s_exact[64];
 
@@ -57,8 +57,14 @@ void main() {
         }
 
         uint pred = 0xffffffffu;
-        // Priority: CorrectionSubsystem override (tag 7 on full 384-D k16) -> k16 (6) -> k8 (5) -> k4 (4) -> k3 (3) -> k2 (2) -> k1 (1)
+        // Priority: Tag 7 (k16) -> Domain-indexed (domain_id * 8 + lvl + 1) -> Shared (lvl + 1)
         pred = probe(k_lo[5], k_hi[5], 7u);
+        if (p.domain_id != 0u) {
+            uint dbase = p.domain_id * 8u;
+            for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
+                pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
+            }
+        }
         for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }

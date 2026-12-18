@@ -4,7 +4,7 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer States { uvec2 swar_states[]; };
 layout(std430, binding = 1) readonly buffer HashTable { uint table[]; }; // [key_lo, key_hi, val_plus_1, tag]
 layout(std430, binding = 2) writeonly buffer OutPreds { uint out_preds[]; };
-layout(push_constant) uniform Params { uint rows; uint mask; uint fallback_tok; uint pad0; } p;
+layout(push_constant) uniform Params { uint rows; uint mask; uint fallback_tok; uint domain_id; } p;
 
 int read_trit(uint row, uint site) {
     uvec2 w = swar_states[row * 12u + site / 32u];
@@ -50,6 +50,12 @@ void main() {
         }
 
         uint pred = probe(k_lo[5], k_hi[5], 7u);
+        if (p.domain_id != 0u) {
+            uint dbase = p.domain_id * 8u;
+            for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
+                pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
+            }
+        }
         for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }

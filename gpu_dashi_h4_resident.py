@@ -810,7 +810,7 @@ class ResidentFibreReadout(ResidentFourier):
         ], 0, None)
         self._ctx = (layout, pipe, ds)
 
-    def eval_table(self, states_u32, targets_u32, table_u32, mask, fallback_tok):
+    def eval_table(self, states_u32, targets_u32, table_u32, mask, fallback_tok, domain_id=0):
         n_rows = int(targets_u32.shape[0])
         tlen = int(table_u32.shape[0])
         if tlen > self.table_u32_len:
@@ -822,7 +822,7 @@ class ResidentFibreReadout(ResidentFourier):
         _write_buffer(self.d, self._st_stage[1], np.ascontiguousarray(states_u32, dtype=np.uint32))
         _write_buffer(self.d, self._y_stage[1], np.ascontiguousarray(targets_u32, dtype=np.uint32))
         _write_buffer(self.d, self._t_stage[1], np.ascontiguousarray(table_u32, dtype=np.uint32))
-        key = ("fr", n_rows, tlen, int(mask), int(fallback_tok))
+        key = ("fr", n_rows, tlen, int(mask), int(fallback_tok), int(domain_id))
         if key not in self._cmds:
             cmd = self._command(); self._begin(cmd)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -837,7 +837,7 @@ class ResidentFibreReadout(ResidentFourier):
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
             vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
             vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
-            pdata = vk.ffi.new("uint32_t[4]", [n_rows, int(mask), int(fallback_tok), 0])
+            pdata = vk.ffi.new("uint32_t[4]", [n_rows, int(mask), int(fallback_tok), int(domain_id)])
             vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
             vk.vkCmdDispatch(cmd, max(1, (n_rows + 63) // 64), 1, 1)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -960,7 +960,7 @@ class ResidentFibrePredict(ResidentFibreReadout):
         self._fb = int(fallback_tok)
         return ms
 
-    def predict_rows(self, states_u32, n_rows):
+    def predict_rows(self, states_u32, n_rows, domain_id=0):
         if not self._table_uploaded:
             raise RuntimeError("call upload_table() first")
         if n_rows > self.max_rows:
@@ -969,7 +969,7 @@ class ResidentFibrePredict(ResidentFibreReadout):
         sbytes = n_rows * 12 * 8
         obytes = n_rows * 4
         _write_buffer(self.d, self._st_stage[1], np.ascontiguousarray(states_u32, dtype=np.uint32))
-        key = ("fp", n_rows, self._mask, self._fb)
+        key = ("fp", n_rows, self._mask, self._fb, int(domain_id))
         if key not in self._cmds:
             cmd = self._command(); self._begin(cmd)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -981,7 +981,7 @@ class ResidentFibrePredict(ResidentFibreReadout):
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
             vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
             vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
-            pdata = vk.ffi.new("uint32_t[4]", [n_rows, self._mask, self._fb, 0])
+            pdata = vk.ffi.new("uint32_t[4]", [n_rows, self._mask, self._fb, int(domain_id)])
             vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
             vk.vkCmdDispatch(cmd, max(1, (n_rows + 63) // 64), 1, 1)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1515,7 +1515,7 @@ class ResidentFibreReadout(ResidentFourier):
         ], 0, None)
         self._ctx = (layout, pipe, ds)
 
-    def eval_table(self, states_u32, targets_u32, table_u32, mask, fallback_tok):
+    def eval_table(self, states_u32, targets_u32, table_u32, mask, fallback_tok, domain_id=0):
         n_rows = int(targets_u32.shape[0])
         tlen = int(table_u32.shape[0])
         if tlen > self.table_u32_len:
@@ -1527,7 +1527,7 @@ class ResidentFibreReadout(ResidentFourier):
         _write_buffer(self.d, self._st_stage[1], np.ascontiguousarray(states_u32, dtype=np.uint32))
         _write_buffer(self.d, self._y_stage[1], np.ascontiguousarray(targets_u32, dtype=np.uint32))
         _write_buffer(self.d, self._t_stage[1], np.ascontiguousarray(table_u32, dtype=np.uint32))
-        key = ("fr", n_rows, tlen, int(mask), int(fallback_tok))
+        key = ("fr", n_rows, tlen, int(mask), int(fallback_tok), int(domain_id))
         if key not in self._cmds:
             cmd = self._command(); self._begin(cmd)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1542,7 +1542,7 @@ class ResidentFibreReadout(ResidentFourier):
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
             vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
             vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
-            pdata = vk.ffi.new("uint32_t[4]", [n_rows, int(mask), int(fallback_tok), 0])
+            pdata = vk.ffi.new("uint32_t[4]", [n_rows, int(mask), int(fallback_tok), int(domain_id)])
             vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
             vk.vkCmdDispatch(cmd, max(1, (n_rows + 63) // 64), 1, 1)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1665,7 +1665,7 @@ class ResidentFibrePredict(ResidentFibreReadout):
         self._fb = int(fallback_tok)
         return ms
 
-    def predict_rows(self, states_u32, n_rows):
+    def predict_rows(self, states_u32, n_rows, domain_id=0):
         if not self._table_uploaded:
             raise RuntimeError("call upload_table() first")
         if n_rows > self.max_rows:
@@ -1674,7 +1674,7 @@ class ResidentFibrePredict(ResidentFibreReadout):
         sbytes = n_rows * 12 * 8
         obytes = n_rows * 4
         _write_buffer(self.d, self._st_stage[1], np.ascontiguousarray(states_u32, dtype=np.uint32))
-        key = ("fp", n_rows, self._mask, self._fb)
+        key = ("fp", n_rows, self._mask, self._fb, int(domain_id))
         if key not in self._cmds:
             cmd = self._command(); self._begin(cmd)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1686,7 +1686,7 @@ class ResidentFibrePredict(ResidentFibreReadout):
                           vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
             vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
             vk.vkCmdBindDescriptorSets(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, [ds], 0, None)
-            pdata = vk.ffi.new("uint32_t[4]", [n_rows, self._mask, self._fb, 0])
+            pdata = vk.ffi.new("uint32_t[4]", [n_rows, self._mask, self._fb, int(domain_id)])
             vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pdata)
             vk.vkCmdDispatch(cmd, max(1, (n_rows + 63) // 64), 1, 1)
             self._barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,

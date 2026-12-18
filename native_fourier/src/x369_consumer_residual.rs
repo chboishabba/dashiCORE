@@ -760,10 +760,12 @@ pub struct FibreEntry {
     pub counts: InlineCounts,
 }
 
-/// Durable cumulative fibre-count accumulator across disjoint corpus shards.
+/// Durable cumulative fibre-count accumulator across disjoint corpus shards,
+/// preserving both shared and domain-indexed (`Index`) fibres.
 #[derive(Clone, Debug)]
 pub struct FibreSplitCounts {
     pub maps: [HashMap<(u32, u32), FibreEntry>; 6],
+    pub domain_maps: HashMap<u32, [HashMap<(u32, u32), FibreEntry>; 6]>,
     pub mg: HashMap<u32, u32>,
     pub total_transitions: u64,
 }
@@ -772,6 +774,7 @@ impl FibreSplitCounts {
     pub fn new() -> Self {
         Self {
             maps: Default::default(),
+            domain_maps: HashMap::new(),
             mg: HashMap::new(),
             total_transitions: 0,
         }
@@ -804,6 +807,11 @@ impl FibreSplitCounts {
 
     #[inline]
     pub fn observe(&mut self, h: &[i32; STATE_WIDTH], y: u32) {
+        self.observe_indexed(h, 0, y);
+    }
+
+    #[inline]
+    pub fn observe_indexed(&mut self, h: &[i32; STATE_WIDTH], domain_id: u32, y: u32) {
         let ks = Self::keys_u32(h);
         for lvl in 0..6 {
             let parent = if lvl == 0 { (0, 0) } else { ks[lvl - 1] };
@@ -814,6 +822,21 @@ impl FibreSplitCounts {
                         parent,
                         counts: InlineCounts::Single(y, 1),
                     });
+                }
+            }
+        }
+        if domain_id != 0 {
+            let dm = self.domain_maps.entry(domain_id).or_default();
+            for lvl in 0..6 {
+                let parent = if lvl == 0 { (0, 0) } else { ks[lvl - 1] };
+                match dm[lvl].entry(ks[lvl]) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().counts.add(y, 1),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(FibreEntry {
+                            parent,
+                            counts: InlineCounts::Single(y, 1),
+                        });
+                    }
                 }
             }
         }
@@ -831,7 +854,21 @@ impl FibreSplitCounts {
 
     #[inline]
     pub fn predict_u32(&self, h: &[i32; STATE_WIDTH]) -> u32 {
+        self.predict_indexed(h, 0)
+    }
+
+    #[inline]
+    pub fn predict_indexed(&self, h: &[i32; STATE_WIDTH], domain_id: u32) -> u32 {
         let ks = Self::keys_u32(h);
+        if domain_id != 0 {
+            if let Some(dm) = self.domain_maps.get(&domain_id) {
+                for lvl in (0..6).rev() {
+                    if let Some(entry) = dm[lvl].get(&ks[lvl]) {
+                        return entry.counts.argmax();
+                    }
+                }
+            }
+        }
         for lvl in (0..6).rev() {
             if let Some(entry) = self.maps[lvl].get(&ks[lvl]) {
                 return entry.counts.argmax();
@@ -846,15 +883,15 @@ impl FibreSplitCounts {
     }
 
     pub fn total_entries(&self) -> usize {
-        self.maps.iter().map(|m| m.len()).sum()
+        let base: usize = self.maps.iter().map(|m| m.len()).sum();
+        let dom: usize = self.domain_maps.values().map(|dm| dm.iter().map(|m| m.len()).sum::<usize>()).sum();
+        base + dom
     }
 
-    /// Exact lossless ConsumerSufficient quotient: remove any higher-level key whose argmax
-    /// equals its immediate backoff parent's argmax (zero prediction change on all states).
-    pub fn quotient_redundant(&mut self) -> usize {
+    fn quotient_levels(maps: &mut [HashMap<(u32, u32), FibreEntry>; 6]) -> usize {
         let mut removed = 0usize;
         for lvl in (1..6).rev() {
-            let (low, high) = self.maps.split_at_mut(lvl);
+            let (low, high) = maps.split_at_mut(lvl);
             let parent_map = &low[lvl - 1];
             let cur_map = &mut high[0];
             let before = cur_map.len();
@@ -865,6 +902,15 @@ impl FibreSplitCounts {
                 }
             });
             removed += before - cur_map.len();
+        }
+        removed
+    }
+
+    /// Exact lossless ConsumerSufficient quotient across shared and domain-indexed maps.
+    pub fn quotient_redundant(&mut self) -> usize {
+        let mut removed = Self::quotient_levels(&mut self.maps);
+        for dm in self.domain_maps.values_mut() {
+            removed += Self::quotient_levels(dm);
         }
         removed
     }
@@ -902,6 +948,14 @@ impl FibreSplitCounts {
                 insert(klo, khi, entry.counts.argmax(), tag);
             }
         }
+        for (&did, dm) in &self.domain_maps {
+            for (lvl, m) in dm.iter().enumerate() {
+                let tag = did * 8 + (lvl + 1) as u32;
+                for (&(klo, khi), entry) in m {
+                    insert(klo, khi, entry.counts.argmax(), tag);
+                }
+            }
+        }
         (table, mask, Self::argmax_map(&self.mg))
     }
 
@@ -909,34 +963,43 @@ impl FibreSplitCounts {
         use std::io::Write;
         let tmp = path.with_extension("bin.tmp");
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        w.write_all(b"X369FC02")?;
+        w.write_all(b"X369FC03")?;
         w.write_all(&self.total_transitions.to_le_bytes())?;
         w.write_all(&(self.mg.len() as u32).to_le_bytes())?;
         for (&y, &cnt) in &self.mg {
             w.write_all(&y.to_le_bytes())?;
             w.write_all(&cnt.to_le_bytes())?;
         }
-        for m in &self.maps {
-            w.write_all(&(m.len() as u32).to_le_bytes())?;
-            for (&(klo, khi), entry) in m {
-                w.write_all(&klo.to_le_bytes())?;
-                w.write_all(&khi.to_le_bytes())?;
-                w.write_all(&entry.parent.0.to_le_bytes())?;
-                w.write_all(&entry.parent.1.to_le_bytes())?;
-                w.write_all(&(entry.counts.len() as u32).to_le_bytes())?;
-                match &entry.counts {
-                    InlineCounts::Single(y, cnt) => {
-                        w.write_all(&y.to_le_bytes())?;
-                        w.write_all(&cnt.to_le_bytes())?;
-                    }
-                    InlineCounts::Multi(v) => {
-                        for &(y, cnt) in v.iter() {
+        let write_levels = |w: &mut std::io::BufWriter<std::fs::File>, maps: &[HashMap<(u32, u32), FibreEntry>; 6]| -> std::io::Result<()> {
+            for m in maps {
+                w.write_all(&(m.len() as u32).to_le_bytes())?;
+                for (&(klo, khi), entry) in m {
+                    w.write_all(&klo.to_le_bytes())?;
+                    w.write_all(&khi.to_le_bytes())?;
+                    w.write_all(&entry.parent.0.to_le_bytes())?;
+                    w.write_all(&entry.parent.1.to_le_bytes())?;
+                    w.write_all(&(entry.counts.len() as u32).to_le_bytes())?;
+                    match &entry.counts {
+                        InlineCounts::Single(y, cnt) => {
                             w.write_all(&y.to_le_bytes())?;
                             w.write_all(&cnt.to_le_bytes())?;
+                        }
+                        InlineCounts::Multi(v) => {
+                            for &(y, cnt) in v.iter() {
+                                w.write_all(&y.to_le_bytes())?;
+                                w.write_all(&cnt.to_le_bytes())?;
+                            }
                         }
                     }
                 }
             }
+            Ok(())
+        };
+        write_levels(&mut w, &self.maps)?;
+        w.write_all(&(self.domain_maps.len() as u32).to_le_bytes())?;
+        for (&did, dm) in &self.domain_maps {
+            w.write_all(&did.to_le_bytes())?;
+            write_levels(&mut w, dm)?;
         }
         w.flush()?;
         std::fs::rename(tmp, path)?;
@@ -948,7 +1011,7 @@ impl FibreSplitCounts {
         let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != b"X369FC02" {
+        if &magic != b"X369FC03" {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad magic"));
         }
         let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> std::io::Result<u32> {
@@ -966,33 +1029,44 @@ impl FibreSplitCounts {
             let cnt = read_u32(&mut r)?;
             mg.insert(y, cnt);
         }
-        let mut maps: [HashMap<(u32, u32), FibreEntry>; 6] = Default::default();
-        for lvl in 0..6 {
-            let m_len = read_u32(&mut r)? as usize;
-            maps[lvl].reserve(m_len);
-            for _ in 0..m_len {
-                let klo = read_u32(&mut r)?;
-                let khi = read_u32(&mut r)?;
-                let pklo = read_u32(&mut r)?;
-                let pkhi = read_u32(&mut r)?;
-                let n_tgt = read_u32(&mut r)? as usize;
-                let ic = if n_tgt == 1 {
-                    let y = read_u32(&mut r)?;
-                    let cnt = read_u32(&mut r)?;
-                    InlineCounts::Single(y, cnt)
-                } else {
-                    let mut v = Vec::with_capacity(n_tgt);
-                    for _ in 0..n_tgt {
-                        let y = read_u32(&mut r)?;
-                        let cnt = read_u32(&mut r)?;
-                        v.push((y, cnt));
-                    }
-                    InlineCounts::Multi(Box::new(v))
-                };
-                maps[lvl].insert((klo, khi), FibreEntry { parent: (pklo, pkhi), counts: ic });
+        let read_levels = |r: &mut std::io::BufReader<std::fs::File>| -> std::io::Result<[HashMap<(u32, u32), FibreEntry>; 6]> {
+            let mut maps: [HashMap<(u32, u32), FibreEntry>; 6] = Default::default();
+            for lvl in 0..6 {
+                let m_len = read_u32(r)? as usize;
+                maps[lvl].reserve(m_len);
+                for _ in 0..m_len {
+                    let klo = read_u32(r)?;
+                    let khi = read_u32(r)?;
+                    let pklo = read_u32(r)?;
+                    let pkhi = read_u32(r)?;
+                    let n_tgt = read_u32(r)? as usize;
+                    let ic = if n_tgt == 1 {
+                        let y = read_u32(r)?;
+                        let cnt = read_u32(r)?;
+                        InlineCounts::Single(y, cnt)
+                    } else {
+                        let mut v = Vec::with_capacity(n_tgt);
+                        for _ in 0..n_tgt {
+                            let y = read_u32(r)?;
+                            let cnt = read_u32(r)?;
+                            v.push((y, cnt));
+                        }
+                        InlineCounts::Multi(Box::new(v))
+                    };
+                    maps[lvl].insert((klo, khi), FibreEntry { parent: (pklo, pkhi), counts: ic });
+                }
             }
+            Ok(maps)
+        };
+        let maps = read_levels(&mut r)?;
+        let n_dom = read_u32(&mut r)? as usize;
+        let mut domain_maps = HashMap::with_capacity(n_dom);
+        for _ in 0..n_dom {
+            let did = read_u32(&mut r)?;
+            let dm = read_levels(&mut r)?;
+            domain_maps.insert(did, dm);
         }
-        Ok(Self { maps, mg, total_transitions })
+        Ok(Self { maps, domain_maps, mg, total_transitions })
     }
 }
 
@@ -1070,16 +1144,19 @@ mod tests {
         h2[24] = 1;
 
         let mut acc1 = FibreSplitCounts::new();
-        acc1.observe(&h1, 7);
+        acc1.observe_indexed(&h1, 4, 7);
+        acc1.observe_indexed(&h1, 3, 99);
         let p = std::env::temp_dir().join("test_x369_fibre_counts.bin");
         acc1.save_bin(&p).unwrap();
 
         let mut acc2 = FibreSplitCounts::load_bin(&p).unwrap();
         let _ = std::fs::remove_file(&p);
+        assert_eq!(acc2.predict_indexed(&h1, 4), 7);
+        assert_eq!(acc2.predict_indexed(&h1, 3), 99);
         acc2.observe(&h2, 13);
-        acc2.observe(&h1, 7);
+        acc2.observe_indexed(&h1, 4, 7);
 
-        assert_eq!(acc2.total_transitions, 3);
+        assert_eq!(acc2.total_transitions, 4);
         assert_eq!(acc2.predict_u32(&h1), 7);
         assert_eq!(acc2.predict_u32(&h2), 13);
         let (tbl, mask, fb) = acc2.export_gpu_table();

@@ -1492,6 +1492,7 @@ fn run()->R<()>{
                 let mut tok_row=vec![0u8;4+2*win_len];
                 for _ in 0..tr_win{
                     tr_f.read_exact(&mut tok_row)?;
+                    let domain_id = u32::from_le_bytes(tok_row[0..4].try_into().unwrap()) >> 24;
                     for pos in 1..win_len{
                         let y=u16::from_le_bytes(tok_row[4+2*pos..6+2*pos].try_into().unwrap()) as u32;
                         stdin_r.read_exact(&mut st_buf)?;
@@ -1501,7 +1502,7 @@ fn run()->R<()>{
                             words[l][0]=u32::from_le_bytes(st_buf[o..o+4].try_into().unwrap());
                             words[l][1]=u32::from_le_bytes(st_buf[o+4..o+8].try_into().unwrap());
                         }
-                        acc.observe(&unpack_swar_384(&words),y);
+                        acc.observe_indexed(&unpack_swar_384(&words),domain_id,y);
                         shard_transitions+=1;
                     }
                 }
