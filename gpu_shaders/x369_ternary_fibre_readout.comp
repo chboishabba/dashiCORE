@@ -87,14 +87,34 @@ uint eval_f3_mat64(uint row, uint mat_off) {
         int h24 = read_trit(row, 24u + d);
         int h48 = read_trit(row, 48u + d);
         int h72 = read_trit(row, 72u + d);
-        int h144 = read_trit(row, 144u + d);
         pv[d] = h24;
         pv[7u + d] = h48;
         pv[14u + d] = h72;
         pv[21u + d] = h0 * h24;
         pv[28u + d] = h8;
         pv[35u + d] = h8 * h24;
-        pv[42u + d] = h144;
+    }
+    uint best_blk = 4u;
+    int best_attn = -2147483647;
+    for (uint blk = 4u; blk < 16u; blk++) {
+        uint b = blk * 24u;
+        int nz = 0;
+        int sc = 0;
+        for (uint d = 0u; d < 7u; d++) {
+            int hb = read_trit(row, b + d);
+            int hr = read_trit(row, b + 8u + d);
+            if (hb != 0 || hr != 0) nz += 1;
+            sc += read_trit(row, d) * hb + read_trit(row, 8u + d) * hr;
+        }
+        int total = (nz > 0) ? (sc * 2 + nz) : -1000;
+        if (total > best_attn) {
+            best_attn = total;
+            best_blk = blk;
+        }
+    }
+    uint ab = best_blk * 24u;
+    for (uint d = 0u; d < 7u; d++) {
+        pv[42u + d] = read_trit(row, ab + d);
     }
     pv[49] = read_trit(row, 15u);
     pv[50] = read_trit(row, 0u) * read_trit(row, 8u) * read_trit(row, 16u);
@@ -106,10 +126,10 @@ uint eval_f3_mat64(uint row, uint mat_off) {
     pv[56] = read_trit(row, 2u) * read_trit(row, 10u) * read_trit(row, 18u);
     pv[57] = read_trit(row, 3u) * read_trit(row, 11u) * read_trit(row, 19u);
     pv[58] = read_trit(row, 4u) * read_trit(row, 12u) * read_trit(row, 20u);
-    pv[59] = read_trit(row, 192u);
-    pv[60] = read_trit(row, 240u);
-    pv[61] = read_trit(row, 288u);
-    pv[62] = read_trit(row, 336u);
+    pv[59] = read_trit(row, ab + 8u);
+    pv[60] = read_trit(row, ab + 9u);
+    pv[61] = read_trit(row, ab + 10u);
+    pv[62] = ((int(best_blk) - 9 + 3001) % 3) - 1;
     pv[63] = 1;
     uint best_tok = 0xffffffffu;
     int best_score = -2147483647;

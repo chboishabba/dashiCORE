@@ -76,6 +76,15 @@ void main() {
             int s = (e == 0u) ? bal(rc_route[0]) : bal(rc_route[e] * xr);
             if (s == 0) continue;
 
+            if (e > 0u) {
+                // Content-gated Residual entity/goal latch: when s > 0, latch x0_w0 into h[e][0];
+                // when s < 0, hold existing latched Residual without washing it out.
+                if (s > 0) {
+                    h[e][0] = x0_w0;
+                }
+                continue;
+            }
+
             uint eb = 6u + e * 10u;
             int f0 = int(model_words[eb + 0u]);
             int f1 = int(model_words[eb + 1u]);

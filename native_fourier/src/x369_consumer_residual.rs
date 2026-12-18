@@ -1865,7 +1865,31 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
         phi[21 + d] = to_f3(h[d] * h[24 + d]);
         phi[28 + d] = to_f3(h[8 + d]);              // Retained Residual lane (sites 8..14)
         phi[35 + d] = to_f3(h[8 + d] * h[24 + d]);  // Residual x Context interaction
-        phi[42 + d] = to_f3(h[144 + d]);            // Block 6 long-range context
+    }
+    // Dynamic ternary content-addressed block attention over blocks 4..15
+    let mut best_blk = 4usize;
+    let mut best_attn = i32::MIN;
+    for blk in 4..16usize {
+        let b = blk * 24;
+        let mut nz = 0i32;
+        let mut sc = 0i32;
+        for d in 0..7usize {
+            let hb = h[b + d];
+            let hr = h[b + 8 + d];
+            if hb != 0 || hr != 0 {
+                nz += 1;
+            }
+            sc += h[d] * hb + h[8 + d] * hr;
+        }
+        let total = if nz > 0 { sc * 2 + nz } else { -1000 };
+        if total > best_attn {
+            best_attn = total;
+            best_blk = blk;
+        }
+    }
+    let ab = best_blk * 24;
+    for d in 0..7usize {
+        phi[42 + d] = to_f3(h[ab + d]);             // Attended block lexical/state trits
     }
     phi[49] = to_f3(h[15]);                         // Residual lane bit 15
     phi[50] = to_f3(h[0] * h[8] * h[16]);           // Intra-block triadic face
@@ -1877,10 +1901,10 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
     phi[56] = to_f3(h[2] * h[10] * h[18]);          // Intra-block triadic face d=2
     phi[57] = to_f3(h[3] * h[11] * h[19]);          // Intra-block triadic face d=3
     phi[58] = to_f3(h[4] * h[12] * h[20]);          // Intra-block triadic face d=4
-    phi[59] = to_f3(h[192]);                        // Block 8 long-range anchor
-    phi[60] = to_f3(h[240]);                        // Block 10 long-range anchor
-    phi[61] = to_f3(h[288]);                        // Block 12 long-range anchor
-    phi[62] = to_f3(h[336]);                        // Block 14 long-range anchor
+    phi[59] = to_f3(h[ab + 8]);                     // Attended block Residual 0
+    phi[60] = to_f3(h[ab + 9]);                     // Attended block Residual 1
+    phi[61] = to_f3(h[ab + 10]);                    // Attended block Residual 2
+    phi[62] = to_f3(bal(best_blk as i32 - 9));      // Attended distance trit
     phi[63] = 1;
     phi
 }
