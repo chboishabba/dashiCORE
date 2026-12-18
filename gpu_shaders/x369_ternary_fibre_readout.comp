@@ -30,6 +30,55 @@ uint probe(uint klo, uint khi, uint want_tag) {
     return 0xffffffffu;
 }
 
+uint probe_raw(uint klo, uint khi, uint want_tag) {
+    uint slot = (klo ^ (khi * 2654435761u)) & p.mask;
+    for (uint step = 0u; step < 32u; step++) {
+        uint base = slot * 4u;
+        uint v1 = table[base + 2u];
+        if (v1 == 0u) return 0xffffffffu;
+        if (table[base + 0u] == klo && table[base + 1u] == khi && table[base + 3u] == want_tag) {
+            return v1;
+        }
+        slot = (slot + 1u) & p.mask;
+    }
+    return 0xffffffffu;
+}
+
+uint eval_f3_mat(uint row, uint mat_off) {
+    int phi[32];
+    for (uint d = 0u; d < 7u; d++) {
+        int h0 = read_trit(row, d);
+        int h24 = read_trit(row, 24u + d);
+        int h48 = read_trit(row, 48u + d);
+        int h72 = read_trit(row, 72u + d);
+        phi[d] = (h24 + 3) % 3;
+        phi[7u + d] = (h48 + 3) % 3;
+        phi[14u + d] = (h72 + 3) % 3;
+        phi[21u + d] = ((h0 * h24) + 3) % 3;
+    }
+    phi[28] = ((read_trit(row, 0u) * read_trit(row, 8u) * read_trit(row, 16u)) + 3) % 3;
+    phi[29] = ((read_trit(row, 24u) * read_trit(row, 32u) * read_trit(row, 40u)) + 3) % 3;
+    phi[30] = ((read_trit(row, 0u) - read_trit(row, 1u) + 3001) % 3 + 2) % 3; // to_f3(bal(h[0]-h[1]))
+    // Actually bal(x) = ((x + 3001) % 3) - 1, and to_f3(bal(x)) = (bal(x) + 3) % 3 = (x + 3000) % 3!
+    phi[30] = (read_trit(row, 0u) - read_trit(row, 1u) + 3000) % 3;
+    phi[31] = 1;
+    uint tok = 0u;
+    uint pow3 = 1u;
+    for (uint o = 0u; o < 7u; o++) {
+        uint acc = 0u;
+        for (uint f = 0u; f < 32u; f++) {
+            uint idx = f * 7u + o;
+            uint w = (table[mat_off + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
+            acc += uint(phi[f]) * w;
+        }
+        uint d = acc % 3u;
+        uint bdig = (d == 2u) ? 0u : (d + 1u);
+        tok += bdig * pow3;
+        pow3 *= 3u;
+    }
+    return tok < 2048u ? tok : 0xffffffffu;
+}
+
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint gid = gl_GlobalInvocationID.x;
@@ -75,14 +124,24 @@ void main() {
         pred = probe(k_lo[5], k_hi[5], 7u);
         if (p.domain_id != 0u) {
             uint dbase = p.domain_id * 8u;
-            for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
+            for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
                 pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
             }
+            if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k_lo[0], k_hi[0], 128u + p.domain_id);
+                if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
+            }
+            if (pred == 0xffffffffu) pred = probe(k_lo[0], k_hi[0], dbase + 1u);
             if (pred == 0xffffffffu) pred = probe(flo, fhi, dbase + 7u);
         }
-        for (int lvl = 5; lvl >= 0 && pred == 0xffffffffu; lvl--) {
+        for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
         }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k_lo[0], k_hi[0], 128u);
+            if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
+        }
+        if (pred == 0xffffffffu) pred = probe(k_lo[0], k_hi[0], 1u);
         if (pred == 0xffffffffu) pred = probe(flo, fhi, 8u);
         if (pred == 0xffffffffu) pred = p.fallback_tok;
         if (pred == targets[row]) exact += 1u;
