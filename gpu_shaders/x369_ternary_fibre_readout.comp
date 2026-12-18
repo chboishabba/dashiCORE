@@ -128,6 +128,10 @@ void main() {
                 pred = probe(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
             }
             if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k_lo[1], k_hi[1], 160u + p.domain_id);
+                if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
+            }
+            if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lo[0], k_hi[0], 128u + p.domain_id);
                 if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
             }
@@ -136,6 +140,10 @@ void main() {
         }
         for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
             pred = probe(k_lo[lvl], k_hi[lvl], uint(lvl + 1));
+        }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k_lo[1], k_hi[1], 160u);
+            if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[0], k_hi[0], 128u);

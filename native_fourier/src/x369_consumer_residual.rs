@@ -1260,14 +1260,27 @@ pub struct F3LocalReadoutBank {
     pub samples: HashMap<(u32, u32, u32), Vec<([u8; 32], u32)>>,
     pub max_fibres: usize,
     pub max_per_fibre: usize,
+    pub min_samples: usize,
+    pub min_margin: usize,
 }
 
 impl F3LocalReadoutBank {
     pub fn new(max_fibres: usize, max_per_fibre: usize) -> Self {
+        Self::with_thresholds(max_fibres, max_per_fibre, 16, 1)
+    }
+
+    pub fn with_thresholds(
+        max_fibres: usize,
+        max_per_fibre: usize,
+        min_samples: usize,
+        min_margin: usize,
+    ) -> Self {
         Self {
             samples: HashMap::new(),
             max_fibres,
             max_per_fibre,
+            min_samples,
+            min_margin,
         }
     }
 
@@ -1291,16 +1304,18 @@ impl F3LocalReadoutBank {
         let mut slots = Vec::new();
         let mut packed_buf = Vec::new();
         for (&(did, klo, khi), rows) in &self.samples {
-            if rows.len() < 16 {
+            if rows.len() < self.min_samples {
                 continue;
             }
+            let mid = rows.len() / 2;
+            let (train_rows, val_rows) = rows.split_at(mid);
             let mut counts: HashMap<u32, usize> = HashMap::new();
-            for &(_, y) in rows {
+            for &(_, y) in val_rows {
                 *counts.entry(y).or_insert(0) += 1;
             }
             let uni_hits = counts.values().copied().max().unwrap_or(0);
-            let phi_vec: Vec<Vec<u8>> = rows.iter().map(|(p, _)| p.to_vec()).collect();
-            let y_vec: Vec<Vec<u8>> = rows.iter().map(|&(_, y)| encode_token_f3(y, 7)).collect();
+            let phi_vec: Vec<Vec<u8>> = train_rows.iter().map(|(p, _)| p.to_vec()).collect();
+            let y_vec: Vec<Vec<u8>> = train_rows.iter().map(|&(_, y)| encode_token_f3(y, 7)).collect();
             let (coeffs, _) = solve_f3_linear(&phi_vec, &y_vec);
             let mut mat = [0u32; 14];
             for f in 0..32 {
@@ -1310,8 +1325,8 @@ impl F3LocalReadoutBank {
                     mat[idx / 16] |= w << ((idx % 16) * 2);
                 }
             }
-            let f3_hits = rows.iter().filter(|(p, y)| eval_packed_f3_mat(p, &mat, vocab) == *y).count();
-            if f3_hits > uni_hits {
+            let f3_hits = val_rows.iter().filter(|(p, y)| eval_packed_f3_mat(p, &mat, vocab) == *y).count();
+            if f3_hits >= uni_hits + self.min_margin {
                 let mat_off = base_offset + (packed_buf.len() as u32);
                 packed_buf.extend_from_slice(&mat);
                 mats_map.insert((did, klo, khi), mat);
@@ -1439,6 +1454,176 @@ impl FibreSplitCounts {
             }
         }
         (table, mask, Self::argmax_map(&self.mg), mats_map)
+    }
+
+    pub fn domain_vocab_masks(&self, vocab: u32) -> HashMap<u32, Vec<u16>> {
+        let words = ((vocab + 15) / 16) as usize;
+        let mut out = HashMap::new();
+        for (&did, dm) in &self.domain_maps {
+            let mut mask = vec![0u16; words];
+            for entry in dm[0].values() {
+                match &entry.counts {
+                    InlineCounts::Single(y, _) => {
+                        if *y < vocab {
+                            mask[(*y >> 4) as usize] |= 1u16 << (*y & 15);
+                        }
+                    }
+                    InlineCounts::Multi(v) => {
+                        for &(y, _) in v.iter() {
+                            if y < vocab {
+                                mask[(y >> 4) as usize] |= 1u16 << (y & 15);
+                            }
+                        }
+                    }
+                }
+            }
+            out.insert(did, mask);
+        }
+        out
+    }
+
+    #[inline]
+    pub fn predict_indexed_with_f3_levels(
+        &self,
+        h: &[i32; STATE_WIDTH],
+        domain_id: u32,
+        mats_k2: &HashMap<(u32, u32, u32), [u32; 14]>,
+        mats_k1: &HashMap<(u32, u32, u32), [u32; 14]>,
+        vocab: u32,
+    ) -> u32 {
+        let ks = Self::keys_u32(h);
+        let fk = Self::face_key_u32(h);
+        let phi = phi32_f3(h);
+        if domain_id != 0 {
+            if let Some(dm) = self.domain_maps.get(&domain_id) {
+                for lvl in (1..6).rev() {
+                    if let Some(entry) = dm[lvl].get(&ks[lvl]) {
+                        return entry.counts.argmax();
+                    }
+                }
+            }
+            if let Some(mat) = mats_k2.get(&(domain_id, ks[1].0, ks[1].1)) {
+                let tok = eval_packed_f3_mat(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
+            if let Some(mat) = mats_k1.get(&(domain_id, ks[0].0, ks[0].1)) {
+                let tok = eval_packed_f3_mat(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
+            if let Some(dm) = self.domain_maps.get(&domain_id) {
+                if let Some(entry) = dm[0].get(&ks[0]) {
+                    return entry.counts.argmax();
+                }
+            }
+            if let Some(dfm) = self.domain_face_maps.get(&domain_id) {
+                if let Some(c) = dfm.get(&fk) {
+                    return c.argmax();
+                }
+            }
+        }
+        for lvl in (1..6).rev() {
+            if let Some(entry) = self.maps[lvl].get(&ks[lvl]) {
+                return entry.counts.argmax();
+            }
+        }
+        if let Some(mat) = mats_k2.get(&(0, ks[1].0, ks[1].1)) {
+            let tok = eval_packed_f3_mat(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
+            }
+        }
+        if let Some(mat) = mats_k1.get(&(0, ks[0].0, ks[0].1)) {
+            let tok = eval_packed_f3_mat(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
+            }
+        }
+        if let Some(entry) = self.maps[0].get(&ks[0]) {
+            return entry.counts.argmax();
+        }
+        if let Some(c) = self.face_maps.get(&fk) {
+            return c.argmax();
+        }
+        Self::argmax_map(&self.mg)
+    }
+
+    pub fn export_gpu_table_round9(
+        &self,
+        overrides: &[((u32, u32), u32)],
+        f3_k1: &F3LocalReadoutBank,
+        f3_k2: &F3LocalReadoutBank,
+        vocab: u32,
+    ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 14]>, HashMap<(u32, u32, u32), [u32; 14]>) {
+        let dom_masks = self.domain_vocab_masks(vocab);
+        let mask_entries: usize = dom_masks.values().map(|v| v.len()).sum();
+        let total_entries = self.total_entries() + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + mask_entries;
+        let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
+        let mask = (cap - 1) as u32;
+        let (mats_k1, slots_k1, buf_k1) = f3_k1.fit_and_pack((cap * 4) as u32, vocab);
+        let (mats_k2, slots_k2, buf_k2) = f3_k2.fit_and_pack((cap * 4 + buf_k1.len()) as u32, vocab);
+        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len()];
+        table[cap * 4..cap * 4 + buf_k1.len()].copy_from_slice(&buf_k1);
+        table[cap * 4 + buf_k1.len()..].copy_from_slice(&buf_k2);
+        let mut insert_raw = |klo: u32, khi: u32, raw_v: u32, tag: u32| {
+            let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
+            for _ in 0..32 {
+                let base = (slot as usize) * 4;
+                if table[base + 2] == 0 {
+                    table[base] = klo;
+                    table[base + 1] = khi;
+                    table[base + 2] = raw_v;
+                    table[base + 3] = tag;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        };
+        for &((klo, khi), val) in overrides {
+            insert_raw(klo, khi, val + 1, 7u32);
+        }
+        for &((klo, khi), did, mat_off) in &slots_k1 {
+            insert_raw(klo, khi, mat_off, 128u32 + did);
+        }
+        for &((klo, khi), did, mat_off) in &slots_k2 {
+            insert_raw(klo, khi, mat_off, 160u32 + did);
+        }
+        for (&did, mvec) in &dom_masks {
+            for (widx, &bits) in mvec.iter().enumerate() {
+                insert_raw(widx as u32, did, (bits as u32) | 0x10000u32, 192u32);
+            }
+        }
+        for (lvl, m) in self.maps.iter().enumerate() {
+            let tag = (lvl + 1) as u32;
+            for (&(klo, khi), entry) in m {
+                let (v1, v2) = entry.counts.top2();
+                insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
+            }
+        }
+        for (&did, dm) in &self.domain_maps {
+            for (lvl, m) in dm.iter().enumerate() {
+                let tag = did * 8 + (lvl + 1) as u32;
+                for (&(klo, khi), entry) in m {
+                    let (v1, v2) = entry.counts.top2();
+                    insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
+                }
+            }
+        }
+        for (&(klo, khi), counts) in &self.face_maps {
+            let (v1, v2) = counts.top2();
+            insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), 8u32);
+        }
+        for (&did, dfm) in &self.domain_face_maps {
+            let tag = did * 8 + 7u32;
+            for (&(klo, khi), counts) in dfm {
+                let (v1, v2) = counts.top2();
+                insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
+            }
+        }
+        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2)
     }
 }
 
@@ -1574,5 +1759,36 @@ mod tests {
         let mut h_test = h;
         h_test[24] = -1;
         assert_eq!(acc.predict_indexed_with_f3(&h_test, 4, &mats, 2048), 5);
+    }
+
+    #[test]
+    fn round9_k2_self_indexed_f3_and_domain_pullback_mask_work() {
+        let mut bank_k1 = F3LocalReadoutBank::new(64, 64);
+        let mut bank_k2 = F3LocalReadoutBank::new(64, 64);
+        let mut acc = FibreSplitCounts::new();
+        let mut h = [0i32; STATE_WIDTH];
+        h[0] = 1;
+        h[24] = 1;
+        let k2 = FibreSplitCounts::keys_u32(&h)[1];
+        for i in 0..20 {
+            let mut hi = h;
+            hi[48] = if i % 2 == 0 { 1 } else { -1 };
+            let y = if i % 2 == 0 { 7 } else { 11 };
+            acc.observe_indexed(&hi, 2, y);
+            bank_k2.observe(2, k2, &hi, y);
+        }
+        let (_tbl, _mask, _fb, mats_k1, mats_k2) = acc.export_gpu_table_round9(&[], &bank_k1, &bank_k2, 2048);
+        assert!(!mats_k2.is_empty());
+        let dom_masks = acc.domain_vocab_masks(2048);
+        let m2 = dom_masks.get(&2).unwrap();
+        assert_ne!(m2[0] & (1 << 7), 0);
+        assert_ne!(m2[0] & (1 << 11), 0);
+        assert_eq!(m2[0] & (1 << 5), 0);
+        let mut h_test = h;
+        h_test[48] = -1;
+        // Clear dm[1] / dm[0] in a clone to verify k2 F3 self-indexed fallback directly
+        let acc_empty = FibreSplitCounts::new();
+        assert_eq!(acc_empty.predict_indexed_with_f3_levels(&h_test, 2, &mats_k2, &mats_k1, 2048), 11);
+        let _ = bank_k1.samples.len();
     }
 }
