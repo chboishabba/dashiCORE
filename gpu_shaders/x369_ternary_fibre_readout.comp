@@ -113,13 +113,13 @@ uint eval_f3_mat64(uint row, uint mat_off) {
     pv[63] = 1;
     uint best_tok = 0xffffffffu;
     int best_score = -2147483647;
-    for (uint m = 0u; m < 4u; m++) {
+    for (uint m = 0u; m < 8u; m++) {
         uint cand = (table[mat_off + m / 2u] >> ((m % 2u) * 16u)) & 0xffffu;
         if (cand == 0xffffu) continue;
         int score = 0;
         for (uint f = 0u; f < 64u; f++) {
             uint idx = m * 64u + f;
-            uint wc = (table[mat_off + 2u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
+            uint wc = (table[mat_off + 4u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
             int w = (wc == 1u) ? 1 : ((wc == 2u) ? -1 : 0);
             score += w * pv[f];
         }
@@ -184,6 +184,10 @@ void main() {
                 if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
             }
             if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k_lo[1], k_hi[1], 176u + p.domain_id);
+                if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
+            }
+            if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lo[0], k_hi[0], 144u + p.domain_id);
                 if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
             }
@@ -200,6 +204,10 @@ void main() {
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[1], k_hi[1], 160u);
             if (moff != 0xffffffffu) pred = eval_f3_mat(row, moff);
+        }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k_lo[1], k_hi[1], 176u);
+            if (moff != 0xffffffffu) pred = eval_f3_mat64(row, moff);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[0], k_hi[0], 144u);

@@ -1813,12 +1813,12 @@ mod tests {
             };
             bank.observe(1, k1, &hi, y);
         }
-        let (_tbl, _mask, _fb, mats64) = acc.export_gpu_compositional_f3(&[], &bank, 2048);
+        let (_tbl, _mask, _fb, mats64, _mats64_k2) = acc.export_gpu_compositional_f3(&[], &bank, &bank, 2048);
         assert!(!mats64.is_empty());
         let mut h_test = h;
         h_test[24] = -1;
         h_test[48] = 1;
-        assert_eq!(acc.predict_compositional_f3(&h_test, 1, &mats64, 2048), 7);
+        assert_eq!(acc.predict_compositional_f3(&h_test, 1, &mats64, &mats64, 2048), 7);
     }
 }
 
@@ -1855,11 +1855,11 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
 
 #[inline]
 pub fn eval_packed_f3_mat64(phi: &[u8; 64], packed: &[u32], _vocab: u32) -> u32 {
-    // packed[0..2]: 4 candidate u16 token IDs (packed[0] low/high, packed[1] low/high)
-    // packed[2..18]: 4 x 64 ternary weights {-1, 0, +1} encoded as 2-bit (0->0, 1->+1, 2->-1)
+    // packed[0..4]: 8 candidate u16 token IDs
+    // packed[4..36]: 8 x 64 ternary weights {-1, 0, +1} encoded as 2-bit (0->0, 1->+1, 2->-1)
     let mut best_tok = u32::MAX;
     let mut best_score = i32::MIN;
-    for m in 0..4usize {
+    for m in 0..8usize {
         let cand = (packed[m / 2] >> ((m % 2) * 16)) & 0xffff;
         if cand == 0xffff {
             continue;
@@ -1867,7 +1867,7 @@ pub fn eval_packed_f3_mat64(phi: &[u8; 64], packed: &[u32], _vocab: u32) -> u32 
         let mut score = 0i32;
         for f in 0..64usize {
             let idx = m * 64 + f;
-            let w_code = (packed[2 + idx / 16] >> ((idx % 16) * 2)) & 3;
+            let w_code = (packed[4 + idx / 16] >> ((idx % 16) * 2)) & 3;
             let w = if w_code == 1 { 1i32 } else if w_code == 2 { -1i32 } else { 0i32 };
             let pv = from_f3(phi[f]) as i32;
             score += w * pv;
@@ -1914,7 +1914,7 @@ impl F3QuotientReadoutBank {
         }
     }
 
-    pub fn fit_and_pack(&self, base_offset: u32, vocab: u32) -> (HashMap<(u32, u32, u32), [u32; 18]>, Vec<((u32, u32), u32, u32)>, Vec<u32>) {
+    pub fn fit_and_pack(&self, base_offset: u32, vocab: u32) -> (HashMap<(u32, u32, u32), [u32; 36]>, Vec<((u32, u32), u32, u32)>, Vec<u32>) {
         let mut mats_map = HashMap::new();
         let mut slots = Vec::new();
         let mut packed_buf = Vec::new();
@@ -1933,7 +1933,7 @@ impl F3QuotientReadoutBank {
             }
             let mut top_cands: Vec<(u32, usize)> = tr_counts.into_iter().collect();
             top_cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            top_cands.truncate(4);
+            top_cands.truncate(8);
 
             let mut val_counts: HashMap<u32, usize> = HashMap::new();
             for &(_, y) in val_rows {
@@ -1941,9 +1941,11 @@ impl F3QuotientReadoutBank {
             }
             let uni_hits = val_counts.values().copied().max().unwrap_or(0);
 
-            let mut mat = [0u32; 18];
+            let mut mat = [0u32; 36];
             mat[0] = 0xFFFF_FFFF;
             mat[1] = 0xFFFF_FFFF;
+            mat[2] = 0xFFFF_FFFF;
+            mat[3] = 0xFFFF_FFFF;
             for (m, &(cand, _)) in top_cands.iter().enumerate() {
                 let shift = (m % 2) * 16;
                 mat[m / 2] = (mat[m / 2] & !(0xFFFFu32 << shift)) | ((cand & 0xFFFFu32) << shift);
@@ -1957,7 +1959,7 @@ impl F3QuotientReadoutBank {
                     }
                     let w_code = if corr > 1 { 1u32 } else if corr < -1 { 2u32 } else { 0u32 };
                     let idx = m * 64 + f;
-                    mat[2 + idx / 16] |= w_code << ((idx % 16) * 2);
+                    mat[4 + idx / 16] |= w_code << ((idx % 16) * 2);
                 }
             }
 
@@ -1979,13 +1981,20 @@ impl FibreSplitCounts {
         &self,
         h: &[i32; STATE_WIDTH],
         domain_id: u32,
-        mats64: &HashMap<(u32, u32, u32), [u32; 18]>,
+        mats_k2: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
         vocab: u32,
     ) -> u32 {
         let ks = Self::keys_u32(h);
         let phi = phi64_f3(h);
         if domain_id != 0 {
-            if let Some(mat) = mats64.get(&(domain_id, ks[0].0, ks[0].1)) {
+            if let Some(mat) = mats_k2.get(&(domain_id, ks[1].0, ks[1].1)) {
+                let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
+            if let Some(mat) = mats_k1.get(&(domain_id, ks[0].0, ks[0].1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
                     return tok;
@@ -1997,7 +2006,13 @@ impl FibreSplitCounts {
                 }
             }
         }
-        if let Some(mat) = mats64.get(&(0, ks[0].0, ks[0].1)) {
+        if let Some(mat) = mats_k2.get(&(0, ks[1].0, ks[1].1)) {
+            let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
+            }
+        }
+        if let Some(mat) = mats_k1.get(&(0, ks[0].0, ks[0].1)) {
             let tok = eval_packed_f3_mat64(&phi, mat, vocab);
             if tok < vocab {
                 return tok;
@@ -2012,18 +2027,21 @@ impl FibreSplitCounts {
     pub fn export_gpu_compositional_f3(
         &self,
         overrides: &[((u32, u32), u32)],
-        f3_bank: &F3QuotientReadoutBank,
+        f3_k1: &F3QuotientReadoutBank,
+        f3_k2: &F3QuotientReadoutBank,
         vocab: u32,
-    ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 18]>) {
+    ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>) {
         let dom_masks = self.domain_vocab_masks(vocab);
         let mask_entries: usize = dom_masks.values().map(|v| v.len()).sum();
         let k1_entries = self.maps[0].len() + self.domain_maps.values().map(|dm| dm[0].len()).sum::<usize>();
-        let total_entries = k1_entries + overrides.len() + f3_bank.max_fibres + mask_entries;
+        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + mask_entries;
         let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
-        let (mats64, slots64, buf64) = f3_bank.fit_and_pack((cap * 4) as u32, vocab);
-        let mut table = vec![0u32; cap * 4 + buf64.len()];
-        table[cap * 4..].copy_from_slice(&buf64);
+        let (mats_k1, slots_k1, buf_k1) = f3_k1.fit_and_pack((cap * 4) as u32, vocab);
+        let (mats_k2, slots_k2, buf_k2) = f3_k2.fit_and_pack((cap * 4 + buf_k1.len()) as u32, vocab);
+        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len()];
+        table[cap * 4..cap * 4 + buf_k1.len()].copy_from_slice(&buf_k1);
+        table[cap * 4 + buf_k1.len()..].copy_from_slice(&buf_k2);
         let mut insert_raw = |klo: u32, khi: u32, raw_v: u32, tag: u32| {
             let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
             for _ in 0..32 {
@@ -2041,8 +2059,11 @@ impl FibreSplitCounts {
         for &((klo, khi), val) in overrides {
             insert_raw(klo, khi, val + 1, 7u32);
         }
-        for &((klo, khi), did, mat_off) in &slots64 {
+        for &((klo, khi), did, mat_off) in &slots_k1 {
             insert_raw(klo, khi, mat_off, 144u32 + did);
+        }
+        for &((klo, khi), did, mat_off) in &slots_k2 {
+            insert_raw(klo, khi, mat_off, 176u32 + did);
         }
         for (&did, mvec) in &dom_masks {
             for (widx, &bits) in mvec.iter().enumerate() {
@@ -2060,6 +2081,6 @@ impl FibreSplitCounts {
                 insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
             }
         }
-        (table, mask, Self::argmax_map(&self.mg), mats64)
+        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2)
     }
 }
