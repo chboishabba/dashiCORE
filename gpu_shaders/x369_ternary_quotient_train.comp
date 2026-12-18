@@ -1,0 +1,113 @@
+#version 450
+// GPU-resident streaming ternary perceptron trainer for QuotientCode F3 matrices.
+// Accumulates mistake-driven signed updates over phi64_f3 into grad_buf[mat_idx * 512 + m * 64 + f].
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer States { uvec2 swar_states[]; };
+layout(std430, binding = 1) readonly buffer Targets { uint targets[]; };
+layout(std430, binding = 2) readonly buffer HashTable { uint table[]; };
+layout(std430, binding = 3) buffer GradBuf { int grad_buf[]; };
+layout(push_constant) uniform Params { uint rows; uint mask; uint table_cap_u32; uint domain_id; } p;
+
+int read_trit(uint row, uint site) {
+    uvec2 w = swar_states[row * 12u + site / 32u];
+    uint bit = 1u << (site % 32u);
+    return ((w.x & bit) == 0u) ? 0 : (((w.y & bit) != 0u) ? 1 : -1);
+}
+
+uint probe_raw(uint klo, uint khi, uint want_tag) {
+    uint slot = (klo ^ (khi * 2654435761u)) & p.mask;
+    for (uint step = 0u; step < 32u; step++) {
+        uint base = slot * 4u;
+        uint v1 = table[base + 2u];
+        if (v1 == 0u) return 0xffffffffu;
+        if (table[base + 0u] == klo && table[base + 1u] == khi && table[base + 3u] == want_tag) {
+            return v1;
+        }
+        slot = (slot + 1u) & p.mask;
+    }
+    return 0xffffffffu;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint row = gid; row < p.rows; row += stride) {
+        uint y = targets[row];
+        if (y == 0u || y >= 2048u) continue;
+        uint h_lo = 2166136261u;
+        uint h_hi = 2166136261u;
+        for (uint i = 0u; i < 24u; i++) {
+            uint tv = uint(read_trit(row, i) + 2);
+            h_lo = (h_lo * 16777619u) ^ tv;
+            h_hi = (h_hi * 2246822519u) ^ (tv * 2654435761u);
+        }
+        uint moff = 0xffffffffu;
+        if (p.domain_id != 0u) moff = probe_raw(h_lo, h_hi, 144u + p.domain_id);
+        if (moff == 0xffffffffu) moff = probe_raw(h_lo, h_hi, 144u);
+        if (moff == 0xffffffffu || moff < p.table_cap_u32) continue;
+
+        uint mat_idx = (moff - p.table_cap_u32) / 36u;
+        int pv[64];
+        for (uint d = 0u; d < 7u; d++) {
+            int h0 = read_trit(row, d);
+            int h8 = read_trit(row, 8u + d);
+            int h24 = read_trit(row, 24u + d);
+            int h48 = read_trit(row, 48u + d);
+            int h72 = read_trit(row, 72u + d);
+            int h96 = read_trit(row, 96u + d);
+            pv[d] = h24;
+            pv[7u + d] = h48;
+            pv[14u + d] = h72;
+            pv[21u + d] = h0 * h24;
+            pv[28u + d] = h8;
+            pv[35u + d] = h8 * h24;
+            pv[42u + d] = h96;
+        }
+        pv[49] = read_trit(row, 15u);
+        pv[50] = read_trit(row, 0u) * read_trit(row, 8u) * read_trit(row, 16u);
+        pv[51] = read_trit(row, 24u) * read_trit(row, 32u) * read_trit(row, 40u);
+        pv[52] = read_trit(row, 0u) * read_trit(row, 24u) * read_trit(row, 48u);
+        pv[53] = read_trit(row, 1u) * read_trit(row, 25u) * read_trit(row, 49u);
+        pv[54] = read_trit(row, 2u) * read_trit(row, 26u) * read_trit(row, 50u);
+        pv[55] = read_trit(row, 0u) * read_trit(row, 48u);
+        pv[56] = read_trit(row, 1u) * read_trit(row, 49u);
+        pv[57] = read_trit(row, 8u) * read_trit(row, 48u);
+        pv[58] = read_trit(row, 9u) * read_trit(row, 49u);
+        pv[59] = read_trit(row, 24u) * read_trit(row, 48u);
+        pv[60] = ((read_trit(row, 0u) - read_trit(row, 1u) + 3001) % 3) - 1;
+        pv[61] = ((read_trit(row, 24u) - read_trit(row, 25u) + 3001) % 3) - 1;
+        pv[62] = ((read_trit(row, 8u) - read_trit(row, 9u) + 3001) % 3) - 1;
+        pv[63] = 1;
+
+        uint best_m = 0u;
+        uint best_tok = 0xffffffffu;
+        int best_score = -2147483647;
+        uint y_m = 0xffffffffu;
+        for (uint m = 0u; m < 8u; m++) {
+            uint cand = (table[moff + m / 2u] >> ((m % 2u) * 16u)) & 0xffffu;
+            if (cand == 0xffffu) continue;
+            if (cand == y) y_m = m;
+            int score = 0;
+            for (uint f = 0u; f < 64u; f++) {
+                uint idx = m * 64u + f;
+                uint wc = (table[moff + 4u + idx / 16u] >> ((idx % 16u) * 2u)) & 3u;
+                int w = (wc == 1u) ? 1 : ((wc == 2u) ? -1 : 0);
+                score += w * pv[f];
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_tok = cand;
+                best_m = m;
+            }
+        }
+        if (y_m != 0xffffffffu && best_tok != y) {
+            uint gbase = mat_idx * 512u;
+            for (uint f = 0u; f < 64u; f++) {
+                if (pv[f] != 0) {
+                    atomicAdd(grad_buf[gbase + y_m * 64u + f], pv[f]);
+                    atomicAdd(grad_buf[gbase + best_m * 64u + f], -pv[f]);
+                }
+            }
+        }
+    }
+}

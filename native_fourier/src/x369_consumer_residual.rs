@@ -1820,6 +1820,38 @@ mod tests {
         h_test[48] = 1;
         assert_eq!(acc.predict_compositional_f3(&h_test, 1, &mats64, &mats64, 2048), 7);
     }
+
+    #[test]
+    fn radix_padic_path_mod9_and_coarsen_match_formalism() {
+        let mut h = [0i32; STATE_WIDTH];
+        h[24] = 1;
+        h[25] = -1; // (1+1)*3 + (-1+1) = 6 -> base-9 digit 6
+        h[48] = -1;
+        h[49] = 1;  // (-1+1)*3 + (1+1) = 2 -> base-9 digit 2
+        let p = radix_path_base9(&h, 2);
+        assert_eq!(p % 9, 2);
+        assert_eq!(coarsen_base9(p) % 9, 6);
+    }
+}
+
+/// Base-9 p-adic path encoding over blocks 1..=depth (RecursiveRadixHypervoxel: mod 9 = local branch, div 9 = coarsen).
+#[inline]
+pub fn radix_path_base9(h: &[i32; STATE_WIDTH], depth: usize) -> u64 {
+    let mut path = 0u64;
+    let d_max = depth.min(15);
+    for blk in 1..=d_max {
+        let b = blk * 24;
+        let t0 = (h[b] + 1) as u64;
+        let t1 = (h[b + 1] + 1) as u64;
+        let digit = t0 * 3 + t1; // 0..8 in Fin 9
+        path = path * 9 + digit;
+    }
+    path
+}
+
+#[inline]
+pub fn coarsen_base9(path: u64) -> u64 {
+    path / 9
 }
 
 /// 64-feature compositional F3 basis over all 3x8 lanes, retained Residual (8..15), and 27-term trialectic faces.
@@ -1841,10 +1873,10 @@ pub fn phi64_f3(h: &[i32; STATE_WIDTH]) -> [u8; 64] {
     phi[52] = to_f3(h[0] * h[24] * h[48]);          // 3-step temporal triadic face d=0
     phi[53] = to_f3(h[1] * h[25] * h[49]);          // 3-step temporal triadic face d=1
     phi[54] = to_f3(h[2] * h[26] * h[50]);          // 3-step temporal triadic face d=2
-    phi[55] = to_f3(h[0] * h[48]);
-    phi[56] = to_f3(h[1] * h[49]);
-    phi[57] = to_f3(h[8] * h[48]);
-    phi[58] = to_f3(h[9] * h[49]);
+    phi[55] = to_f3(h[1] * h[9] * h[17]);           // Intra-block triadic face d=1
+    phi[56] = to_f3(h[2] * h[10] * h[18]);          // Intra-block triadic face d=2
+    phi[57] = to_f3(h[3] * h[11] * h[19]);          // Intra-block triadic face d=3
+    phi[58] = to_f3(h[4] * h[12] * h[20]);          // Intra-block triadic face d=4
     phi[59] = to_f3(h[24] * h[48]);
     phi[60] = to_f3(bal(h[0] - h[1]));
     phi[61] = to_f3(bal(h[24] - h[25]));
@@ -1880,9 +1912,136 @@ pub fn eval_packed_f3_mat64(phi: &[u8; 64], packed: &[u32], _vocab: u32) -> u32 
     best_tok
 }
 
-/// Compositional QuotientCode ternary classifier bank (phi64_f3, split-half validated, handles noisy text).
+/// Streaming mistake-driven ternary perceptron fibre (no 128-sample cap; trains across all 27.5M+ transitions).
+pub struct StreamingQuotientFibre {
+    pub cands: [u32; 8],
+    pub cand_counts: [u32; 8],
+    pub weights: [i32; 512], // 8 x 64 signed accumulators
+    pub total_seen: u32,
+    pub val_f3_hits: u32,
+    pub val_uni_hits: u32,
+}
+
+impl Default for StreamingQuotientFibre {
+    fn default() -> Self {
+        Self {
+            cands: [u32::MAX; 8],
+            cand_counts: [0; 8],
+            weights: [0; 512],
+            total_seen: 0,
+            val_f3_hits: 0,
+            val_uni_hits: 0,
+        }
+    }
+}
+
+impl StreamingQuotientFibre {
+    #[inline]
+    fn score_cands(&self, phi: &[u8; 64]) -> (usize, u32) {
+        let mut best_m = 0usize;
+        let mut best_tok = u32::MAX;
+        let mut best_score = i32::MIN;
+        for m in 0..8usize {
+            let c = self.cands[m];
+            if c == u32::MAX {
+                continue;
+            }
+            let mut s = 0i32;
+            let base = m * 64;
+            for f in 0..64usize {
+                let w = self.weights[base + f];
+                let ws = if w > 1 { 1i32 } else if w < -1 { -1i32 } else { 0i32 };
+                let pv = from_f3(phi[f]) as i32;
+                s += ws * pv;
+            }
+            if s > best_score {
+                best_score = s;
+                best_tok = c;
+                best_m = m;
+            }
+        }
+        (best_m, best_tok)
+    }
+
+    #[inline]
+    pub fn update(&mut self, phi: &[u8; 64], y: u32) {
+        // Space-saving / top-8 candidate tracking
+        let mut y_m = None;
+        let mut empty_m = None;
+        let mut min_m = 0usize;
+        for m in 0..8usize {
+            if self.cands[m] == y {
+                y_m = Some(m);
+                break;
+            }
+            if self.cands[m] == u32::MAX && empty_m.is_none() {
+                empty_m = Some(m);
+            }
+            if self.cand_counts[m] < self.cand_counts[min_m] {
+                min_m = m;
+            }
+        }
+        let slot_m = if let Some(m) = y_m {
+            self.cand_counts[m] = self.cand_counts[m].saturating_add(1);
+            Some(m)
+        } else if let Some(m) = empty_m {
+            self.cands[m] = y;
+            self.cand_counts[m] = 1;
+            Some(m)
+        } else {
+            // Replace weakest slot if it has <= 1 count, otherwise decrement
+            if self.cand_counts[min_m] <= 1 {
+                self.cands[min_m] = y;
+                self.cand_counts[min_m] = 1;
+                let base = min_m * 64;
+                self.weights[base..base + 64].fill(0);
+                Some(min_m)
+            } else {
+                self.cand_counts[min_m] -= 1;
+                None
+            }
+        };
+
+        // Find current unigram argmax
+        let mut uni_tok = self.cands[0];
+        let mut uni_cnt = self.cand_counts[0];
+        for m in 1..8usize {
+            if self.cands[m] != u32::MAX && self.cand_counts[m] > uni_cnt {
+                uni_cnt = self.cand_counts[m];
+                uni_tok = self.cands[m];
+            }
+        }
+
+        let (pred_m, pred_tok) = self.score_cands(phi);
+        self.total_seen = self.total_seen.saturating_add(1);
+        if self.total_seen % 8 == 0 && self.total_seen >= 16 {
+            if pred_tok == y {
+                self.val_f3_hits += 1;
+            }
+            if uni_tok == y {
+                self.val_uni_hits += 1;
+            }
+        } else if let Some(ym) = slot_m {
+            if pred_tok != y {
+                let ybase = ym * 64;
+                let pbase = pred_m * 64;
+                for f in 0..64usize {
+                    let pv = from_f3(phi[f]) as i32;
+                    if pv != 0 {
+                        self.weights[ybase + f] = self.weights[ybase + f].saturating_add(pv);
+                        if pred_tok != u32::MAX && pred_m != ym {
+                            self.weights[pbase + f] = self.weights[pbase + f].saturating_sub(pv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compositional QuotientCode ternary classifier bank (streaming mistake-driven perceptron, unlimited samples).
 pub struct F3QuotientReadoutBank {
-    pub samples: HashMap<(u32, u32, u32), Vec<([u8; 64], u32)>>,
+    pub samples: HashMap<(u32, u32, u32), StreamingQuotientFibre>,
     pub max_fibres: usize,
     pub max_per_fibre: usize,
     pub min_samples: usize,
@@ -1903,73 +2062,50 @@ impl F3QuotientReadoutBank {
     #[inline]
     pub fn observe(&mut self, domain_id: u32, k1: (u32, u32), h: &[i32; STATE_WIDTH], y: u32) {
         let key = (domain_id, k1.0, k1.1);
-        if let Some(v) = self.samples.get_mut(&key) {
-            if v.len() < self.max_per_fibre {
-                v.push((phi64_f3(h), y));
-            }
+        let phi = phi64_f3(h);
+        if let Some(fibre) = self.samples.get_mut(&key) {
+            fibre.update(&phi, y);
         } else if self.samples.len() < self.max_fibres {
-            let mut v = Vec::with_capacity(self.max_per_fibre.min(16));
-            v.push((phi64_f3(h), y));
-            self.samples.insert(key, v);
+            let mut fibre = StreamingQuotientFibre::default();
+            fibre.update(&phi, y);
+            self.samples.insert(key, fibre);
         }
     }
 
-    pub fn fit_and_pack(&self, base_offset: u32, vocab: u32) -> (HashMap<(u32, u32, u32), [u32; 36]>, Vec<((u32, u32), u32, u32)>, Vec<u32>) {
+    pub fn fit_and_pack(&self, base_offset: u32, _vocab: u32) -> (HashMap<(u32, u32, u32), [u32; 36]>, Vec<((u32, u32), u32, u32)>, Vec<u32>) {
         let mut mats_map = HashMap::new();
         let mut slots = Vec::new();
         let mut packed_buf = Vec::new();
-        for (&(did, klo, khi), rows) in &self.samples {
-            if rows.len() < self.min_samples {
+        for (&(did, klo, khi), fibre) in &self.samples {
+            if (fibre.total_seen as usize) < self.min_samples {
                 continue;
             }
-            let mid = rows.len() / 2;
-            let (train_rows, val_rows) = rows.split_at(mid);
-            let mut tr_counts: HashMap<u32, usize> = HashMap::new();
-            for &(_, y) in train_rows {
-                *tr_counts.entry(y).or_insert(0) += 1;
-            }
-            if tr_counts.len() < 2 {
+            if (fibre.val_f3_hits as usize) < (fibre.val_uni_hits as usize) + self.min_margin {
                 continue;
             }
-            let mut top_cands: Vec<(u32, usize)> = tr_counts.into_iter().collect();
-            top_cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            top_cands.truncate(8);
-
-            let mut val_counts: HashMap<u32, usize> = HashMap::new();
-            for &(_, y) in val_rows {
-                *val_counts.entry(y).or_insert(0) += 1;
-            }
-            let uni_hits = val_counts.values().copied().max().unwrap_or(0);
-
             let mut mat = [0u32; 36];
             mat[0] = 0xFFFF_FFFF;
             mat[1] = 0xFFFF_FFFF;
             mat[2] = 0xFFFF_FFFF;
             mat[3] = 0xFFFF_FFFF;
-            for (m, &(cand, _)) in top_cands.iter().enumerate() {
+            for m in 0..8usize {
+                let cand = fibre.cands[m];
+                if cand == u32::MAX {
+                    continue;
+                }
                 let shift = (m % 2) * 16;
                 mat[m / 2] = (mat[m / 2] & !(0xFFFFu32 << shift)) | ((cand & 0xFFFFu32) << shift);
                 for f in 0..64usize {
-                    let mut corr = 0i32;
-                    for (phi, y) in train_rows {
-                        let pv = from_f3(phi[f]) as i32;
-                        if pv != 0 {
-                            corr += if *y == cand { pv } else { -pv };
-                        }
-                    }
-                    let w_code = if corr > 1 { 1u32 } else if corr < -1 { 2u32 } else { 0u32 };
+                    let w = fibre.weights[m * 64 + f];
+                    let w_code = if w > 1 { 1u32 } else if w < -1 { 2u32 } else { 0u32 };
                     let idx = m * 64 + f;
                     mat[4 + idx / 16] |= w_code << ((idx % 16) * 2);
                 }
             }
-
-            let f3_hits = val_rows.iter().filter(|(p, y)| eval_packed_f3_mat64(p, &mat, vocab) == *y).count();
-            if f3_hits >= uni_hits + self.min_margin {
-                let mat_off = base_offset + (packed_buf.len() as u32);
-                packed_buf.extend_from_slice(&mat);
-                mats_map.insert((did, klo, khi), mat);
-                slots.push(((klo, khi), did, mat_off));
-            }
+            let mat_off = base_offset + (packed_buf.len() as u32);
+            packed_buf.extend_from_slice(&mat);
+            mats_map.insert((did, klo, khi), mat);
+            slots.push(((klo, khi), did, mat_off));
         }
         (mats_map, slots, packed_buf)
     }
@@ -1985,9 +2121,30 @@ impl FibreSplitCounts {
         mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
         vocab: u32,
     ) -> u32 {
+        let empty_r9 = HashMap::new();
+        self.predict_compositional_f3_r9(h, domain_id, &empty_r9, mats_k2, mats_k1, vocab)
+    }
+
+    #[inline]
+    pub fn predict_compositional_f3_r9(
+        &self,
+        h: &[i32; STATE_WIDTH],
+        domain_id: u32,
+        mats_r9: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k2: &HashMap<(u32, u32, u32), [u32; 36]>,
+        mats_k1: &HashMap<(u32, u32, u32), [u32; 36]>,
+        vocab: u32,
+    ) -> u32 {
         let ks = Self::keys_u32(h);
+        let rpath = radix_path_base9(h, 3) as u32;
         let phi = phi64_f3(h);
         if domain_id != 0 {
+            if let Some(mat) = mats_r9.get(&(domain_id, ks[0].0, rpath)) {
+                let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+                if tok < vocab {
+                    return tok;
+                }
+            }
             if let Some(mat) = mats_k2.get(&(domain_id, ks[1].0, ks[1].1)) {
                 let tok = eval_packed_f3_mat64(&phi, mat, vocab);
                 if tok < vocab {
@@ -2004,6 +2161,12 @@ impl FibreSplitCounts {
                 if let Some(entry) = dm[0].get(&ks[0]) {
                     return entry.counts.argmax();
                 }
+            }
+        }
+        if let Some(mat) = mats_r9.get(&(0, ks[0].0, rpath)) {
+            let tok = eval_packed_f3_mat64(&phi, mat, vocab);
+            if tok < vocab {
+                return tok;
             }
         }
         if let Some(mat) = mats_k2.get(&(0, ks[1].0, ks[1].1)) {
@@ -2031,17 +2194,32 @@ impl FibreSplitCounts {
         f3_k2: &F3QuotientReadoutBank,
         vocab: u32,
     ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>) {
+        let r9_empty = F3QuotientReadoutBank::new(0, 0, 16, 1);
+        let (t, m, fb, mk1, mk2, _mr9) = self.export_gpu_compositional_f3_r9(overrides, f3_k1, f3_k2, &r9_empty, vocab);
+        (t, m, fb, mk1, mk2)
+    }
+
+    pub fn export_gpu_compositional_f3_r9(
+        &self,
+        overrides: &[((u32, u32), u32)],
+        f3_k1: &F3QuotientReadoutBank,
+        f3_k2: &F3QuotientReadoutBank,
+        f3_r9: &F3QuotientReadoutBank,
+        vocab: u32,
+    ) -> (Vec<u32>, u32, u32, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>, HashMap<(u32, u32, u32), [u32; 36]>) {
         let dom_masks = self.domain_vocab_masks(vocab);
         let mask_entries: usize = dom_masks.values().map(|v| v.len()).sum();
         let k1_entries = self.maps[0].len() + self.domain_maps.values().map(|dm| dm[0].len()).sum::<usize>();
-        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + mask_entries;
+        let total_entries = k1_entries + overrides.len() + f3_k1.max_fibres + f3_k2.max_fibres + f3_r9.max_fibres + mask_entries;
         let cap = (total_entries * 2).next_power_of_two().max(1 << 20).min(1 << 26);
         let mask = (cap - 1) as u32;
         let (mats_k1, slots_k1, buf_k1) = f3_k1.fit_and_pack((cap * 4) as u32, vocab);
         let (mats_k2, slots_k2, buf_k2) = f3_k2.fit_and_pack((cap * 4 + buf_k1.len()) as u32, vocab);
-        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len()];
+        let (mats_r9, slots_r9, buf_r9) = f3_r9.fit_and_pack((cap * 4 + buf_k1.len() + buf_k2.len()) as u32, vocab);
+        let mut table = vec![0u32; cap * 4 + buf_k1.len() + buf_k2.len() + buf_r9.len()];
         table[cap * 4..cap * 4 + buf_k1.len()].copy_from_slice(&buf_k1);
-        table[cap * 4 + buf_k1.len()..].copy_from_slice(&buf_k2);
+        table[cap * 4 + buf_k1.len()..cap * 4 + buf_k1.len() + buf_k2.len()].copy_from_slice(&buf_k2);
+        table[cap * 4 + buf_k1.len() + buf_k2.len()..].copy_from_slice(&buf_r9);
         let mut insert_raw = |klo: u32, khi: u32, raw_v: u32, tag: u32| {
             let mut slot = (klo ^ khi.wrapping_mul(2654435761u32)) & mask;
             for _ in 0..32 {
@@ -2065,6 +2243,9 @@ impl FibreSplitCounts {
         for &((klo, khi), did, mat_off) in &slots_k2 {
             insert_raw(klo, khi, mat_off, 176u32 + did);
         }
+        for &((klo, khi), did, mat_off) in &slots_r9 {
+            insert_raw(klo, khi, mat_off, 208u32 + did);
+        }
         for (&did, mvec) in &dom_masks {
             for (widx, &bits) in mvec.iter().enumerate() {
                 insert_raw(widx as u32, did, (bits as u32) | 0x10000u32, 192u32);
@@ -2081,6 +2262,6 @@ impl FibreSplitCounts {
                 insert_raw(klo, khi, (v1 + 1) | (v2.map(|v| (v + 1) << 12).unwrap_or(0)), tag);
             }
         }
-        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2)
+        (table, mask, Self::argmax_map(&self.mg), mats_k1, mats_k2, mats_r9)
     }
 }

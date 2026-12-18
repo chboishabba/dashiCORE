@@ -106,10 +106,18 @@ void main() {
             uvec2 h_cross0 = uvec2((oh0.x & 0xFFu) << 24u, (oh0.y & 0xFFu) << 24u);
             uvec2 b0 = scaleWord(y0, t1);
             if (e == 0u && experts > 1u) {
-                // State = (Full x Residual) x Index: carry Expert 1's retained Residual in block 0 sites 8..15.
+                // State = (Full x Residual) x Index: multi-timescale Residual experts h[1..3] in sites 8..23.
                 uint res_nz = (h[1][0].x & 0xFFu) << 8u;
                 uint res_pos = (h[1][0].y & 0xFFu) << 8u;
-                b0 = uvec2((b0.x & 0x00FF00FFu) | res_nz, (b0.y & 0x00FF00FFu) | res_pos);
+                if (experts > 2u) {
+                    res_nz |= ((h[2][0].x & 0x0Fu) << 16u);
+                    res_pos |= ((h[2][0].y & 0x0Fu) << 16u);
+                }
+                if (experts > 3u) {
+                    res_nz |= ((h[3][0].x & 0x0Fu) << 20u);
+                    res_pos |= ((h[3][0].y & 0x0Fu) << 20u);
+                }
+                b0 = uvec2((b0.x & 0x000000FFu) | res_nz, (b0.y & 0x000000FFu) | res_pos);
             }
             uvec2 b1_head = addWord(scaleWord(h_anti0, t0), scaleWord(h_cross0, t2));
             next_h[0] = orientWord(uvec2((b0.x & 0x00FFFFFFu) | (b1_head.x & 0xFF000000u),

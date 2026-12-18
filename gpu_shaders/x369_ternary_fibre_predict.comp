@@ -100,10 +100,10 @@ uint eval_f3_mat64_packed(uint row, uint mat_off) {
     pv[52] = read_trit(row, 0u) * read_trit(row, 24u) * read_trit(row, 48u);
     pv[53] = read_trit(row, 1u) * read_trit(row, 25u) * read_trit(row, 49u);
     pv[54] = read_trit(row, 2u) * read_trit(row, 26u) * read_trit(row, 50u);
-    pv[55] = read_trit(row, 0u) * read_trit(row, 48u);
-    pv[56] = read_trit(row, 1u) * read_trit(row, 49u);
-    pv[57] = read_trit(row, 8u) * read_trit(row, 48u);
-    pv[58] = read_trit(row, 9u) * read_trit(row, 49u);
+    pv[55] = read_trit(row, 1u) * read_trit(row, 9u) * read_trit(row, 17u);
+    pv[56] = read_trit(row, 2u) * read_trit(row, 10u) * read_trit(row, 18u);
+    pv[57] = read_trit(row, 3u) * read_trit(row, 11u) * read_trit(row, 19u);
+    pv[58] = read_trit(row, 4u) * read_trit(row, 12u) * read_trit(row, 20u);
     pv[59] = read_trit(row, 24u) * read_trit(row, 48u);
     pv[60] = ((read_trit(row, 0u) - read_trit(row, 1u) + 3001) % 3) - 1;
     pv[61] = ((read_trit(row, 24u) - read_trit(row, 25u) + 3001) % 3) - 1;
@@ -194,11 +194,23 @@ void main() {
             }
         }
 
+        uint rpath = 0u;
+        for (uint blk = 1u; blk <= 3u; blk++) {
+            uint b = blk * 24u;
+            uint d0 = uint(read_trit(row, b) + 1);
+            uint d1 = uint(read_trit(row, b + 1u) + 1);
+            rpath = rpath * 9u + (d0 * 3u + d1);
+        }
+
         uint pred = probe_packed(k_lo[5], k_hi[5], 7u);
         if (p.domain_id != 0u) {
             uint dbase = p.domain_id * 8u;
             for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
-                pred = probe_packed(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1));
+                pred = filter_domain_packed(probe_packed(k_lo[lvl], k_hi[lvl], dbase + uint(lvl + 1)), p.domain_id);
+            }
+            if (pred == 0xffffffffu) {
+                uint moff = probe_raw(k_lo[0], rpath, 208u + p.domain_id);
+                if (moff != 0xffffffffu) pred = filter_domain_packed(eval_f3_mat64_packed(row, moff), p.domain_id);
             }
             if (pred == 0xffffffffu) {
                 uint moff = probe_raw(k_lo[1], k_hi[1], 160u + p.domain_id);
@@ -221,6 +233,10 @@ void main() {
         }
         for (int lvl = 5; lvl >= 1 && pred == 0xffffffffu; lvl--) {
             pred = filter_domain_packed(probe_packed(k_lo[lvl], k_hi[lvl], uint(lvl + 1)), p.domain_id);
+        }
+        if (pred == 0xffffffffu) {
+            uint moff = probe_raw(k_lo[0], rpath, 208u);
+            if (moff != 0xffffffffu) pred = filter_domain_packed(eval_f3_mat64_packed(row, moff), p.domain_id);
         }
         if (pred == 0xffffffffu) {
             uint moff = probe_raw(k_lo[1], k_hi[1], 160u);
